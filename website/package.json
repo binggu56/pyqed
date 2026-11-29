@@ -12,7 +12,7 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "3dmol": "2.5.5",
+    "3dmol": "3.0.0",
     "next": "16.4.6",
     "react": "19.3.1",
     "react-dom": "19.3.1"
