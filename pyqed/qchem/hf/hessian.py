@@ -97,6 +97,27 @@ def _eri_veff(eri, dm, *index):
     return _veff_from_eri(block, dm)
 
 
+def _fitted_orbital_matrix(factors, co, cv, hybrid):
+    """Occupied–virtual response to J - hybrid K/2, in auxiliary blocks."""
+    from ..basis import PackedRIFactors, mo_pair_factors
+
+    size = co.shape[1] * cv.shape[1]
+    matrix = np.zeros((size, size))
+    blocks = matrix.reshape(cv.shape[1], co.shape[1], cv.shape[1], co.shape[1])
+    rows = factors.pair_factors if isinstance(factors, PackedRIFactors) else factors
+    for start in range(0, len(rows), 32):
+        block = rows[start:start + 32]
+        vo = mo_pair_factors(block, cv, co)
+        pairs = vo.reshape(len(block), size)
+        matrix += 4 * (pairs.T @ pairs)
+        if hybrid:
+            vv = mo_pair_factors(block, cv, cv)
+            oo = mo_pair_factors(block, co, co)
+            blocks -= hybrid * np.einsum('Pab,Pij->aibj', vv, oo, optimize=True)
+            blocks -= hybrid * np.einsum('Paj,Pbi->aibj', vo, vo, optimize=True)
+    return matrix
+
+
 class RHFHessian:
     """
     Cartesian Hessian for native ``pyqed.qchem.hf.RHF``.

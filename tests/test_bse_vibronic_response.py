@@ -499,3 +499,17 @@ def test_direct_mixed_reuses_all_first_response(monkeypatch, screening):
     # Enriched first responses remain readable after pair scratch files close.
     np.testing.assert_allclose(ref.hessian(modes=modes, method='mixed'), expected, atol=2e-10)
     assert response._mixed_response.get() is False
+
+
+def test_response_store_owns_anonymous_mapping(monkeypatch):
+    from tempfile import TemporaryFile
+    from pyqed.gw import response_storage
+
+    monkeypatch.setattr(response_storage, '_ARRAY_MEMORY_BYTES', 0)
+    store = response_storage.ResponseStore()
+    with TemporaryFile() as scratch:
+        values = np.memmap(scratch, dtype='d', mode='w+', shape=(3,))
+        values[:] = [2., 3., 5.]
+        retained = store.put(values)
+        values[:] = 0
+    np.testing.assert_array_equal(response_storage.read(retained), [2., 3., 5.])

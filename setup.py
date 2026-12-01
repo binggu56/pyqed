@@ -306,6 +306,17 @@ def _extensions_to_build():
         casscf_macros = []
         extensions.append(
             Extension(
+                "pyqed.qchem._gaussian_grid",
+                ["pyqed/qchem/gaussian_grid.cpp"],
+                include_dirs=cpp_include_dirs,
+                language="c++",
+                extra_compile_args=cpp_compile_args + qchem_openmp_compile,
+                extra_link_args=qchem_openmp_link,
+                optional=False,
+            )
+        )
+        extensions.append(
+            Extension(
                 "pyqed.qchem._integrals_cpp",
                 ["pyqed/qchem/_integrals.cpp"],
                 depends=["pyqed/qchem/_boys.hpp", "pyqed/qchem/ri_derivatives.hpp"],

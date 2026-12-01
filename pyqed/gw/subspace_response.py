@@ -41,7 +41,7 @@ def orbital_first(first, groups):
     return mask,e1
 
 
-def orbital_second(driver, first, second, mask, e1):
+def orbital_second(driver, first, second, mask, e1, *, projected=False):
     """Second block-gauge normalization and projected eigen-equations."""
     e,u,s,f = (first[k] for k in ('mo_energy','full_response','overlap_mo','fock_total_mo'))
     n,nmo = len(u),len(e)
@@ -51,6 +51,11 @@ def orbital_second(driver, first, second, mask, e1):
         s2 = second['overlap_mo'][a,b]
         norm = driver._second_normalization(u[x],u[y],s[x],s[y],s2)
         value = -.5*norm
+        if projected:
+            # In the local reference-projected frame C0.T S(Q) C(Q) has
+            # symmetric occupied/virtual blocks through second order.
+            connection = s[x]@u[y]+s[y]@u[x]
+            value -= .5*(connection-connection.T)*mask
         known = (second['fock_total_mo'][a,b]+f[x]@u[y]+f[y]@u[x]
                  -(s2+s[x]@u[y]+s[y]@u[x])*e[None,:]
                  -(s[x]+u[x])@e1[y]-(s[y]+u[y])@e1[x])
@@ -177,20 +182,30 @@ def self_energy(omega, energy, poles, couplings, no, group):
 @_response_stage
 def _self_energy_region(omega, internal, poles, couplings, sign):
     m = _contract('rpL->rLp',couplings)
-    y = resolvent_action(omega,internal,poles,m,sign)
-    sigma = 2*_contract('rLp,rLq->pq',m,y)
+    # Contract the resolvent curvature before forming a second response.
+    # For Y=D^-1 M, Sigma=2 M.T Y: Sigma_xy only needs Y, Y_x, Y_y.
+    # This is the same resolvent pullback used in the adjoint path; retain
+    # matrix external indices so split Dyson blocks are differentiated too.
+    mf = _FirstJet(m.v,m.d)
+    y = resolvent_action(omega, _FirstJet(internal.v,internal.d),
+                         _FirstJet(poles.v,poles.d), mf, sign)
+    first = 2*_contract('rLp,rLq->pq',mf,y)
     denominator = omega-np.diag(internal.v)[:,None]+sign*np.diag(poles.v)[None,:]
-    slope = _cached_first('frequency_slope', lambda: reference_value('slope', lambda: -2*np.einsum(
-        'rLp,rLq->pq',m.v,y.v/denominator[:,:,None],optimize=True)))
+    slope = _cached_first('frequency_slope', lambda: reference_value('slope', lambda:
+        -2*np.einsum('rLp,rLq->pq',y.v,y.v,optimize=True)))
     if internal.h is None:
-        return sigma, _FirstJet(slope, np.zeros_like(sigma.d)), np.zeros_like(slope)
-    # These mixed nuclear/frequency terms are needed only for the Hessian.
-    # A first-order jet avoids computing unused third total-order derivatives.
-    y2 = resolvent_action(omega, _FirstJet(internal.v, internal.d),
-                         _FirstJet(poles.v, poles.d), _FirstJet(y.v, y.d), sign)
-    frequency = -2*_contract('rLp,rLq->pq',_FirstJet(m.v,m.d),y2)
-    curvature = 4*np.einsum('rLp,rLq->pq',m.v,y2.v/denominator[:,:,None],optimize=True)
-    return sigma, frequency, curvature
+        return first, _FirstJet(slope,np.zeros_like(first.d)), np.zeros_like(slope)
+    def second(a,b,x,z):
+        explicit = np.einsum('rs,sLq->rLq',internal.h[a,b],y.v,optimize=True)
+        explicit -= sign*np.einsum('LK,rKq->rLq',poles.h[a,b],y.v,optimize=True)
+        linear = np.einsum('rLp,rLq->pq',m.h[a,b],y.v,optimize=True)
+        cross = np.einsum('rLp,rL,rLq->pq',y.d[x],denominator,y.d[z],optimize=True)
+        return 2*(linear+linear.T+cross+cross.T+
+                  np.einsum('rLp,rLq->pq',y.v,explicit,optimize=True))
+    sigma = _Jet(first.v,first.d,_second_array(internal.n,second))
+    frequency = -2*_contract('rLp,rLq->pq',y,y)
+    curvature = 4*np.einsum('rLp,rLq->pq',y.v,y.v/denominator[:,:,None],optimize=True)
+    return sigma,frequency,curvature
 
 
 @_response_stage

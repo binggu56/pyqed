@@ -329,8 +329,8 @@ class BSE(object):
                  screening='TDH', eta=1e-2, orbital_window=None, *, threads=1,
                  screening_energies='qp'):
 
-        if screening_energies not in ('qp', 'hf'):
-            raise ValueError("screening_energies must be 'qp' or 'hf'")
+        if screening_energies not in ('qp', 'mf', 'hf'):
+            raise ValueError("screening_energies must be 'qp', 'mf' or 'hf'")
         self.screening_energies = screening_energies
 
         if isinstance(threads, (bool, np.bool_)) or not isinstance(threads, (int, np.integer)) or threads < 1:
@@ -418,13 +418,13 @@ class BSE(object):
         self.e_rpa = None
         self._static_screening = None
         contour = getattr(gw_ref, '_ac_screening', None) or getattr(gw_ref, '_contour', None)
-        if (screening_energies == 'hf' and screening == 'TDH' and contour is not None
+        if (screening_energies != 'qp' and screening == 'TDH' and contour is not None
                 and contour.factors is self._pair_factors
                 and np.array_equal(contour.energy, self.e_mf)
                 and np.array_equal(contour.mo_coeff, self.mo_coeff)):
             self._static_screening = contour.static_screening
         charge = getattr(gw_ref, '_charge_screening', None)
-        if (screening_energies == 'hf' and screening == 'TDH' and charge is not None
+        if (screening_energies != 'qp' and screening == 'TDH' and charge is not None
                 and np.array_equal(charge['energy'], self.e_mf)
                 and np.array_equal(charge['mo_coeff'], self.mo_coeff)):
             self.e_rpa = charge['poles'].copy()
@@ -495,6 +495,8 @@ class BSE(object):
         Davidson iteration history. Does not checkpoint RHF/GW or scanners.
         The destination must not exist; large arrays are stored as NPY files.
         """
+        if getattr(self, "qp_blocks", None) is not None:
+            raise NotImplementedError("Static checkpoints do not store block-Dyson references.")
         from .checkpoint import save_checkpoint
         return save_checkpoint(self, path)
 
@@ -632,6 +634,8 @@ class BSE(object):
         return_vectors=False,
         batch_columns='auto',
     ):
+        if not use_qp and getattr(self, "qp_blocks", None) is not None:
+            raise ValueError("Block Dyson requires use_qp=True.")
         if not use_qp or self.e_qp is None:
             self.e_qp = self.e_mf.copy()
             if hasattr(self, "_screening_mf_energy"):
@@ -694,6 +698,8 @@ class BSE(object):
         '''
         if eigensolver not in (None, "arpack", "davidson", "response", "lanczos"):
             raise ValueError("eigensolver must be response, lanczos, arpack or davidson")
+        if not use_qp and getattr(self, "qp_blocks", None) is not None:
+            raise ValueError("Block Dyson requires use_qp=True.")
         if not use_qp or self.e_qp is None:
             self.e_qp = self.e_mf.copy()
             if hasattr(self, "_screening_mf_energy"):
@@ -948,9 +954,30 @@ class BSE(object):
             from .response import energy_derivatives
             return energy_derivatives(self, state_ids, modes, hessian_method=method, **kwargs)[1]
 
-    def vibronic_couplings(self, state_ids=None, modes=None, frame='relaxed',
-                           *, backend='auto', max_memory=None, degeneracy_tol=1e-7):
+    def block_quasiparticles(self, tolerance=1e-4):
+        """Prepare coupled matrix-Dyson orbital blocks, then call run().
+
+        Groups occupied and virtual orbitals separately by mean-field energy spread
+        (Hartree). Reuses the full frequency-dependent spectral self-energy,
+        including off-diagonal terms within each group. Distinct groups are
+        uncoupled in the local reference-projected orbital frame. This is an
+        explicit block-GW approximation, not a frozen-QP correction or SCGW.
+        Requires RHF or PBE0 RKS, exact spectral GW, full orbitals and
+        mean-field screening gaps.
+        See gw.block_dyson for construction and references.
+        """
+        from .block_dyson import prepare
+        return prepare(self, tolerance)
+
+    def vibronic_couplings(self, state_ids=None, modes=None, frame=None, *,
+                           order=2, method="forward", **kwargs):
         r"""Analytic relaxed local Hamiltonian derivatives F and G.
+
+        With block_quasiparticles(), frame defaults to 'projected': occupied
+        and virtual orbitals are polar-aligned via C0.T S(Q) C(Q), a local
+        AO-coefficient projection. Diagonal-QP references default to 'relaxed'.
+        order=1 returns F alone. order=2 returns (F, G). The default
+        method='forward' uses analytic response.
 
         Forward first/second differentiation of RHF CPHF, charge RPA,
         zero-broadening diagonal G0W0 Dyson roots and static singlet BSE.
@@ -960,7 +987,14 @@ class BSE(object):
         their Lagrangian. Integral response reuses PyQED's analytic Gaussian
         and fixed-rank RI/CD implementations. No finite differences.
 
-        Builtin real closed-shell RHF, exact spectral G0W0, TDH screening
+        Projected forward response also supports builtin closed-shell PBE0
+        (Adamo and Barone, JCP 110, 6158, doi:10.1063/1.478522) with
+        mean-field screening gaps. It differentiates the discrete moving-grid
+        hybrid KS equations and the block-local exchange minus XC shift.
+        This adapts Johnson and Frisch, JCP 100, 7429, doi:10.1063/1.466887,
+        with Libxc third derivatives for the second KS potential response.
+
+        Builtin real closed-shell orbitals, exact spectral G0W0, TDH screening
         and complete orbital spaces are required. Degenerate orbital blocks
         use a parallel subspace gauge; repeated screening poles use analytic
         matrix square roots/resolvents. ``degeneracy_tol`` groups reference
@@ -990,8 +1024,8 @@ class BSE(object):
         (nstates,nstates,nmodes,nmodes); without modes the trailing axes are
         (natom,3) and (natom,3,natom,3). Modes are dR/dQ in bohr.
         State indices are zero-based EXCITATIONS; no ground state is included.
-        Total energies use E_RHF + excitation energy, with the corresponding
-        common relaxed RHF derivatives. For isolated states diagonal F equals surface gradients;
+        Total energies include the mean-field ground energy and its common
+        relaxed derivatives. For isolated states diagonal F equals surface gradients;
         diagonal G is not a surface Hessian. ``self.energy_gradient`` and
         ``self.energy_hessian`` store mode-space surface derivatives, including
         response through ALL excitation states. Surface gradients/Hessians are NaN at electronic
@@ -1002,10 +1036,27 @@ class BSE(object):
         F supplies LVC coefficients, G supplies QVC coefficients in this
         effective frame. Keep entire electronic multiplets in a vibronic model.
         """
-        from .response import vibronic_couplings
-        return vibronic_couplings(self, state_ids, modes, frame,
-                                  backend=backend, max_memory=max_memory,
-                                  degeneracy_tol=degeneracy_tol)
+        if frame is None:
+            frame = 'projected' if getattr(self, 'qp_blocks', None) is not None else 'relaxed'
+        if order not in (1, 2):
+            raise ValueError('order must be 1 or 2')
+        if method != 'forward':
+            raise ValueError("Matrix vibronic couplings require method='forward'.")
+        if order == 2:
+            from .response import _derivatives
+            return _derivatives(self, state_ids, modes, frame, order=2, **kwargs)
+        from pyqed.qchem.geometric import _as_cartesian_mode_matrix
+        from .response import _derivatives
+        directions = (np.eye(3*self.mol.natom) if modes is None else
+                      _as_cartesian_mode_matrix(modes, self.mol.natom))
+        with self.derivative_workspace():
+            blocks = [_derivatives(self, state_ids, direction[None], frame,
+                                   order=1, matrix_first=True, **kwargs)
+                      for direction in directions]
+        self.F = np.concatenate(blocks, axis=-1)
+        self.G = None
+        return (self.F.reshape(*self.F.shape[:2], self.mol.natom, 3)
+                if modes is None else self.F)
 
     @property
     def e_tot(self):
@@ -1081,6 +1132,8 @@ class GWBSEScanner:
         return_object=False,
         solver_cls=BSE,
     ):
+        if getattr(base, "qp_blocks", None) is not None:
+            raise NotImplementedError("Block-Dyson scanners require orbital block tracking.")
         self.base = base
         self.mol = base.mol
         self.mf = base._scf
@@ -1305,6 +1358,7 @@ def bse_AB_matrices(gw):
     #assert np.allclose(A, A.transpose())
     #assert np.allclose(B, B.transpose())
 
+    A += _qp_matrix_action(gw, np.eye(len(A)))
     return A, B
 
 
@@ -1316,6 +1370,17 @@ def _bse_tda_diag(gw):
 
 def _bse_tda_matvec(gw, x):
     return _bse_tda_matmat(gw, np.asarray(x).reshape(-1, 1), 1)[:, 0]
+
+
+def _qp_matrix_action(gw, vectors):
+    matrix = getattr(gw, 'qp_matrix', None)
+    if matrix is None:
+        return np.zeros_like(vectors)
+    no, nv = gw.nocc, gw.nso-gw.nocc
+    delta = matrix-np.diag(gw.e_qp)
+    x = np.asarray(vectors).reshape(no,nv,-1)
+    return (np.einsum('ab,ibk->iak',delta[no:,no:],x,optimize=True)
+            -np.einsum('ji,jak->iak',delta[:no,:no],x,optimize=True)).reshape(vectors.shape)
 
 
 def _factorized_bse_action(gw, vectors, batch_columns, kind):
@@ -1371,10 +1436,13 @@ def _factorized_bse_action(gw, vectors, batch_columns, kind):
     diagonal = _bse_tda_diag(gw)[:, None]
     if kind == 'a':
         out += diagonal*vectors
+        out += _qp_matrix_action(gw, vectors)
     elif kind == 'full':
         dim = no*nv
         out[:dim] += diagonal*vectors[:dim]
         out[dim:] -= diagonal*vectors[dim:]
+        out[:dim] += _qp_matrix_action(gw, vectors[:dim])
+        out[dim:] -= _qp_matrix_action(gw, vectors[dim:])
     return out
 
 
@@ -1448,7 +1516,7 @@ def _bse_tda_matmat(gw, vectors, batch_columns=8):
                     "abL,Libk->iak", gw._M[nocc:, nocc:, s], projected, optimize=True
                 )
         out[:, start:stop] = y.reshape(nocc * nvir, -1)
-    return out
+    return out + _qp_matrix_action(gw, vectors)
 
 
 def _bse_b_matmat(gw, vectors, batch_columns=8):

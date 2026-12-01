@@ -63,7 +63,8 @@ class ResponseStore:
 
     def put(self, value):
         # Full mappings returned by read() already belong to a live store.
-        if isinstance(value, np.memmap) and isinstance(value.base, mmap.mmap):
+        if (isinstance(value, np.memmap) and isinstance(value.base, mmap.mmap)
+                and value.filename is not None and value.mode == 'r'):
             return _DiskArray(str(value.filename), value.offset, value)
         if isinstance(value, np.ndarray) and value.nbytes > _ARRAY_MEMORY_BYTES:
             with open(self.path, 'ab') as stream:

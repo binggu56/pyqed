@@ -4,17 +4,63 @@
 Numerical integration helpers for AO-based DFT.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+try:
+    from pyqed.qchem import _gaussian_grid
+except ImportError:
+    _gaussian_grid = None
 from periodictable import elements
 from scipy.integrate._lebedev import get_lebedev_sphere
 
 from pyqed.qchem.basis import ContractedGaussian
 from pyqed.units import au2angstrom
+from pyqed.parallel import resolve_workers
 
 
 BOHR_TO_ANGSTROM = au2angstrom
 DEFAULT_N_RADIAL = 50
 DEFAULT_N_ANGULAR = 110
+
+
+_GRAD_ORDERS = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+_HESS_ORDERS = (
+    ((0, 0), (2, 0, 0)),
+    ((0, 1), (1, 1, 0)),
+    ((0, 2), (1, 0, 1)),
+    ((1, 1), (0, 2, 0)),
+    ((1, 2), (0, 1, 1)),
+    ((2, 2), (0, 0, 2)),
+)
+
+
+def _grid_partials(contract, points, block_size, workers, bytes_per_point, result_bytes):
+    """Reduce contiguous grid ranges in order, sharing the scratch budget across workers."""
+    budget = 64 * 1024**2
+    # Small grids run faster serially. Reserve space for each private reduction.
+    workers = max(1, min(workers, points // 2048, budget // (result_bytes + bytes_per_point)))
+    scratch = budget if workers == 1 else budget // workers - result_bytes
+    block_size = min(block_size, max(1, scratch // bytes_per_point))
+
+    def partial(i):
+        start = i * points // workers
+        stop = (i + 1) * points // workers
+        return contract(slice(j, min(j + block_size, stop)) for j in range(start, stop, block_size))
+
+    if workers == 1:
+        yield partial(0)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            yield from pool.map(partial, range(workers))
+
+
+def _symmetric_ao_hessian(values):
+    """Assemble both Cartesian triangles from the six independent AO derivatives."""
+    hessian = np.empty((3, 3, *values[0].shape), dtype=float)
+    for ((i, j), _), value in zip(_HESS_ORDERS, values):
+        hessian[i, j] = hessian[j, i] = value
+    return hessian
 
 
 def _is_native_basis(basis):
@@ -57,8 +103,13 @@ def _gaussian_axis_derivative_poly(values, exponents, power, order):
             - 2.0 * exponents * (2 * power + 1) * _pow_nonnegative(values, power)
             + 4.0 * exponents * exponents * _pow_nonnegative(values, power + 2)
         )
+    elif order == 3:
+        poly = (power*(power-1)*(power-2)*_pow_nonnegative(values, power-3)
+                - 6*exponents*power*power*_pow_nonnegative(values, power-1)
+                + 12*exponents**2*(power+1)*_pow_nonnegative(values, power+1)
+                - 8*exponents**3*_pow_nonnegative(values, power+3))
     else:
-        raise NotImplementedError("Native AO grid derivatives are implemented up to second order.")
+        raise NotImplementedError("Native AO grid derivatives are implemented up to third order.")
     return poly
 
 
@@ -66,42 +117,66 @@ def _evaluate_native_basis_derivative(basis, coords, orders):
     return _evaluate_native_basis_derivatives(basis, coords, [orders])[0]
 
 
-def _evaluate_native_basis_derivatives(basis, coords, orders_list):
+def _evaluate_native_basis_derivatives(basis, coords, orders_list, threads=None):
+    """Evaluate exact contracted AOs through third derivatives in point blocks.
+
+    Functions sharing centers/exponents reuse primitive exponentials and
+    Cartesian polynomials; their individual contraction weights are retained.
+    Grouping changes neither normalization nor derivative formulas. The compiled
+    evaluator fuses powers, Gaussian factors and all requested derivatives per
+    radial shell; the NumPy evaluator implements the same exact polynomials.
+    Large point batches use OpenMP with the central worker budget (or explicit
+    ``threads``); each point retains its serial primitive accumulation order.
+    """
+    threads = resolve_workers(threads)
     coords = np.asarray(coords, dtype=float)
     orders_list = [tuple(int(order) for order in orders) for orders in orders_list]
     for orders in orders_list:
         if len(orders) != 3 or any(order < 0 for order in orders):
             raise ValueError("orders must be a length-3 non-negative derivative order.")
-        if sum(orders) > 2:
-            raise NotImplementedError("Native AO grid derivatives are implemented up to second order.")
+        if sum(orders) > 3:
+            raise NotImplementedError("Native AO grid derivatives are implemented up to third order.")
 
     outputs = [
         np.empty((len(basis), coords.shape[0]), dtype=float)
         for _orders in orders_list
     ]
+    groups = {}
     for idx, fn in enumerate(basis):
-        rel = coords - np.asarray(fn.origin, dtype=float)
-        shell = tuple(int(v) for v in fn.shell)
-        exponents = np.asarray(fn.exps, dtype=float)
-        radial = np.exp(
-            -exponents[:, None] * np.einsum('gi,gi->g', rel, rel)[None, :]
-        )
-        axis_poly = {}
-        for axis in range(3):
-            for order in {orders[axis] for orders in orders_list}:
-                axis_poly[axis, order] = _gaussian_axis_derivative_poly(
-                    rel[:, axis],
-                    exponents,
-                    shell[axis],
-                    order,
-                )
-
-        weights = np.asarray(fn.prim_weights, dtype=float)
-        for out, orders in zip(outputs, orders_list):
-            primitive_values = radial.copy()
-            for axis in range(3):
-                primitive_values *= axis_poly[axis, orders[axis]]
-            out[idx] = weights @ primitive_values
+        key = (tuple(fn.origin), tuple(fn.exps))
+        groups.setdefault(key, []).append((idx, fn))
+    for (origin, exps), functions in groups.items():
+        exponents = np.asarray(exps, dtype=float)
+        if _gaussian_grid is not None and orders_list:
+            indices=np.array([idx for idx,fn in functions])
+            shells=np.array([fn.shell for idx,fn in functions],dtype=np.int64)
+            weights=np.array([fn.prim_weights for idx,fn in functions])
+            for start in range(0,len(coords),8192):
+                stop=min(start+8192,len(coords))
+                values=_gaussian_grid.derivatives(coords[start:stop],origin,exponents,
+                    weights,shells,np.asarray(orders_list,dtype=np.int64),threads)
+                for out,value in zip(outputs,values):
+                    out[indices,start:stop]=value
+            continue
+        for start in range(0, len(coords), 2048):
+            stop = min(start+2048, len(coords))
+            rel = coords[start:stop] - np.asarray(origin)
+            radial = np.exp(-exponents[:, None] * np.einsum('gi,gi->g', rel, rel)[None, :])
+            axis_poly = {}
+            for idx, fn in functions:
+                shell = tuple(int(v) for v in fn.shell)
+                for axis in range(3):
+                    for order in {orders[axis] for orders in orders_list}:
+                        key = (axis, shell[axis], order)
+                        if key not in axis_poly:
+                            axis_poly[key] = _gaussian_axis_derivative_poly(
+                                rel[:, axis], exponents, shell[axis], order)
+                weights = np.asarray(fn.prim_weights, dtype=float)
+                for out, orders in zip(outputs, orders_list):
+                    primitive_values = radial.copy()
+                    for axis in range(3):
+                        primitive_values *= axis_poly[axis, shell[axis], orders[axis]]
+                    out[idx, start:stop] = weights @ primitive_values
     return outputs
 
 
@@ -136,10 +211,23 @@ def _evaluate_ao_derivatives(mol, coords, orders_list, screen_basis=True, tol_sc
     if _is_native_basis(basis):
         return [
             _transform_native_ao(values, transform).T
-            for values in _evaluate_native_basis_derivatives(basis, coords, orders_list)
+            for values in _evaluate_native_basis_derivatives(
+                basis, coords, orders_list, threads=getattr(mol, 'workers', None))
         ]
 
     raise ValueError("AO-grid evaluation requires a built molecule.")
+
+
+def _moving_grid_context(mol, settings, with_grad):
+    """Content-based provenance for geometry-dependent atom-centered grids."""
+    basis = tuple((tuple(fn.shell), np.asarray(fn.origin).tobytes(),
+                   np.asarray(fn.exps).tobytes(), np.asarray(fn.prim_weights).tobytes())
+                  for fn in mol._bas)
+    transform = getattr(mol, '_ao_cart2sph', None)
+    return (tuple(mol.atom_symbols()), np.asarray(mol.atom_coords()).tobytes(),
+            repr(mol.basis), basis,
+            None if transform is None else (np.shape(transform), np.asarray(transform).tobytes()),
+            repr(sorted(settings.items())), bool(with_grad))
 
 
 class AOGrid:
@@ -159,10 +247,11 @@ class AOGrid:
     def __init__(self, ao, weights, coords=None, ao_grad=None, ao_hess=None,
                  owners=None, local_weights=None, kind='custom',
                  moves_with_atoms=False, settings=None):
-        self.ao = np.asarray(ao, dtype=float)
+        # SCF contracts point blocks repeatedly; keep each block contiguous.
+        self.ao = np.ascontiguousarray(ao, dtype=float)
         self.weights = np.asarray(weights, dtype=float)
         self.coords = None if coords is None else np.asarray(coords, dtype=float)
-        self.ao_grad = None if ao_grad is None else np.asarray(ao_grad, dtype=float)
+        self.ao_grad = None if ao_grad is None else np.ascontiguousarray(ao_grad, dtype=float)
         self.ao_hess = None if ao_hess is None else np.asarray(ao_hess, dtype=float)
         self.owners = None if owners is None else np.asarray(owners, dtype=int)
         self.local_weights = (
@@ -222,19 +311,10 @@ class AOGrid:
         coords = np.asarray(coords, dtype=float)
         weights = np.asarray(weights, dtype=float)
         requested_orders = [(0, 0, 0)]
-        grad_orders = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
         if with_grad:
-            requested_orders.extend(grad_orders)
-        hess_orders = (
-            ((0, 0), (2, 0, 0)),
-            ((0, 1), (1, 1, 0)),
-            ((0, 2), (1, 0, 1)),
-            ((1, 1), (0, 2, 0)),
-            ((1, 2), (0, 1, 1)),
-            ((2, 2), (0, 0, 2)),
-        )
+            requested_orders.extend(_GRAD_ORDERS)
         if with_hess:
-            requested_orders.extend(orders for _indices, orders in hess_orders)
+            requested_orders.extend(orders for _indices, orders in _HESS_ORDERS)
 
         evaluated = _evaluate_ao_derivatives(
             mol,
@@ -247,15 +327,11 @@ class AOGrid:
         ao = values_by_order[(0, 0, 0)]
         ao_grad = None
         if with_grad:
-            ao_grad = np.stack([values_by_order[orders] for orders in grad_orders], axis=0)
+            ao_grad = np.stack([values_by_order[orders] for orders in _GRAD_ORDERS], axis=0)
         ao_hess = None
         if with_hess:
-            ao_hess = np.empty((3, 3, coords.shape[0], ao.shape[1]), dtype=float)
-            for (i, j), orders in hess_orders:
-                values = values_by_order[orders]
-                ao_hess[i, j] = values
-                ao_hess[j, i] = values
-        return cls(
+            ao_hess = _symmetric_ao_hessian([values_by_order[order] for _, order in _HESS_ORDERS])
+        grid = cls(
             ao=ao,
             weights=weights,
             coords=coords,
@@ -267,6 +343,9 @@ class AOGrid:
             moves_with_atoms=moves_with_atoms,
             settings=settings,
         )
+        if moves_with_atoms:
+            grid._build_context = _moving_grid_context(mol, grid.settings, with_grad)
+        return grid
 
     @classmethod
     def atom_centered(cls, mol, n_radial=DEFAULT_N_RADIAL,
@@ -328,17 +407,16 @@ class AOGrid:
         if self.coords is None:
             raise ValueError("Grid coordinates are required to build AO gradients.")
 
-        grad_orders = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
-        self.ao_grad = np.stack(
+        self.ao_grad = np.ascontiguousarray(np.stack(
             _evaluate_ao_derivatives(
                 mol,
                 self.coords,
-                grad_orders,
+                _GRAD_ORDERS,
                 screen_basis=screen_basis,
                 tol_screen=tol_screen,
             ),
             axis=0,
-        )
+        ))
         return self
 
     def attach_hessians(self, mol, screen_basis=True, tol_screen=1e-8):
@@ -348,25 +426,14 @@ class AOGrid:
         if self.coords is None:
             raise ValueError("Grid coordinates are required to build AO Hessians.")
 
-        self.ao_hess = np.empty((3, 3, self.coords.shape[0], self.ao.shape[1]), dtype=float)
-        hess_orders = (
-            ((0, 0), (2, 0, 0)),
-            ((0, 1), (1, 1, 0)),
-            ((0, 2), (1, 0, 1)),
-            ((1, 1), (0, 2, 0)),
-            ((1, 2), (0, 1, 1)),
-            ((2, 2), (0, 0, 2)),
-        )
         evaluated = _evaluate_ao_derivatives(
             mol,
             self.coords,
-            [orders for _indices, orders in hess_orders],
+            [orders for _indices, orders in _HESS_ORDERS],
             screen_basis=screen_basis,
             tol_screen=tol_screen,
         )
-        for ((i, j), _orders), values in zip(hess_orders, evaluated):
-            self.ao_hess[i, j] = values
-            self.ao_hess[j, i] = values
+        self.ao_hess = _symmetric_ao_hessian(evaluated)
         return self
 
     @property
@@ -378,19 +445,94 @@ class AOGrid:
         return self.ao.shape[1]
 
 
+def occupied_density_on_grid(coefficients, ao, ao_grad=None):
+    """Closed-shell density and gradient from occupied AO coefficients.
+
+    Exact identities rho=2 sum |psi|² and grad(rho)=4 Re sum psi* grad(psi).
+    Real AO products use real BLAS, with bounded grid workspace.
+    """
+    c = np.asarray(coefficients)
+    rho = np.zeros(len(ao))
+    grad = None if ao_grad is None else np.zeros((3, len(ao)))
+    real_ao = np.isrealobj(ao) and (ao_grad is None or np.isrealobj(ao_grad))
+    # Real/imaginary columns combine into one real contraction with the same density.
+    parts = np.ascontiguousarray(np.concatenate((c.real, c.imag), axis=1) if real_ao and np.iscomplexobj(c) else c)
+    for start in range(0, len(ao), 2048):
+        stop = min(start + 2048, len(ao))
+        psi = ao[start:stop] @ parts
+        rho[start:stop] = 2*np.einsum('gi,gi->g', psi.conj(), psi).real
+        if grad is not None:
+            if real_ao:
+                weighted = psi @ parts.T
+                grad[:, start:stop] = 4*np.einsum('kgu,gu->kg', ao_grad[:, start:stop], weighted)
+            else:
+                for axis in range(3):
+                    derivative = ao_grad[axis, start:stop] @ parts
+                    grad[axis, start:stop] = 4*np.einsum('gi,gi->g', psi.conj(), derivative).real
+    return rho, grad
+
+
+def density_variables(dm, ao, ao_grad):
+    """Density and three gradient components for a real symmetric AO density."""
+    weighted = ao @ dm
+    return np.vstack((np.einsum('gi,gi->g', ao, weighted),
+                      2 * np.einsum('kgi,gi->kg', ao_grad, weighted)))
+
+
+def _weighted_gradient(weights, gradients):
+    """Contract three Cartesian components, including batched grid weights."""
+    if _gaussian_grid is not None:
+        return _gaussian_grid.weighted_gradient(weights, gradients)
+    out = weights[..., 0, :, None] * gradients[..., 0, :, :]
+    for axis in (1, 2):
+        out += weights[..., axis, :, None] * gradients[..., axis, :, :]
+    return out
+
+
+def potential(v, ao, ao_grad):
+    """AO matrix of a quadrature-weighted potential in Cartesian density variables."""
+    weighted = 0.5 * v[0, :, None] * ao + _weighted_gradient(v[1:], ao_grad)
+    matrix = ao.T @ weighted
+    return matrix + matrix.T
+
+
+def density_and_gradient_on_grid(dm, ao, ao_grad=None):
+    """Real density and optional gradient, sharing one AO-density product.
+
+    Real AO functions make the antisymmetric/imaginary density components
+    cancel exactly. Symmetrizing here also handles non-Hermitian inputs.
+    """
+    if not np.isrealobj(ao) or (ao_grad is not None and not np.isrealobj(ao_grad)):
+        rho = density_on_grid(dm, ao)
+        grad = None if ao_grad is None else density_gradient_on_grid(dm, ao, ao_grad)
+        return rho, grad
+    dm = np.asarray(dm)
+    symmetric_dm = np.ascontiguousarray(0.5 * (dm.real + dm.real.T))
+    rho = np.empty(ao.shape[0])
+    grad = None if ao_grad is None else np.empty((3, ao.shape[0]))
+    for start in range(0, ao.shape[0], 2048):
+        stop = min(start + 2048, ao.shape[0])
+        values = ao[start:stop]
+        weighted = values @ symmetric_dm
+        rho[start:stop] = np.einsum('gu,gu->g', values, weighted)
+        if grad is not None:
+            grad[:, start:stop] = 2 * np.einsum('kgu,gu->kg', ao_grad[:, start:stop], weighted)
+    return rho, grad
+
+
 def density_on_grid(dm, ao):
     """
     Electron density on a numerical grid.
     """
-    return np.einsum('gu,uv,gv->g', ao, dm, ao, optimize=True).real
+    return np.einsum('gu,uv,gv->g', ao, dm, ao.conj(), optimize=True).real
 
 
 def density_gradient_on_grid(dm, ao, ao_grad):
     """
     Density gradient on a numerical grid.
     """
-    term1 = np.einsum('kgu,uv,gv->kg', ao_grad, dm, ao, optimize=True)
-    term2 = np.einsum('gu,uv,kgv->kg', ao, dm, ao_grad, optimize=True)
+    term1 = np.einsum('kgu,uv,gv->kg', ao_grad, dm, ao.conj(), optimize=True)
+    term2 = np.einsum('gu,uv,kgv->kg', ao, dm, ao_grad.conj(), optimize=True)
     return (term1 + term2).real
 
 
@@ -409,18 +551,28 @@ def build_local_potential_matrix(values, weights, ao):
     """
     Build AO matrix for a local potential V(r).
     """
-    return np.einsum('g,gu,gv->uv', weights * values, ao, ao, optimize=True)
+    return np.einsum('g,gu,gv->uv', weights * values, ao.conj(), ao, optimize=True)
 
 
 def build_gga_potential_matrix(vrho, vsigma, rho_grad, weights, ao, ao_grad):
     """
     Build AO matrix for a restricted GGA potential.
     """
-    mat = build_local_potential_matrix(vrho, weights, ao)
-    weighted_grad = 2.0 * rho_grad * (weights * vsigma)[None, :]
-    mat += np.einsum('kg,gu,kgv->uv', weighted_grad, ao, ao_grad, optimize=True)
-    mat += np.einsum('kg,kgu,gv->uv', weighted_grad, ao_grad, ao, optimize=True)
-    return mat
+    # The two gradient terms are transposes; assemble their weighted AO
+    # combination once, then use one matrix product per bounded grid block.
+    from .grid_contractions import weighted_gga_block
+    dtype = np.result_type(ao, ao_grad, vrho, vsigma, weights, rho_grad)
+    mat = np.zeros((ao.shape[1], ao.shape[1]), dtype=dtype)
+    workspace = np.empty((min(2048, len(weights)), ao.shape[1]), dtype=dtype)
+    for start in range(0, len(weights), 2048):
+        stop = min(start + 2048, len(weights))
+        values = ao[start:stop]
+        weighted = workspace[:stop-start]
+        weighted_gga_block(values, ao_grad[:, start:stop], weights[start:stop],
+                           vrho[start:stop], vsigma[start:stop],
+                           rho_grad[:, start:stop], weighted)
+        mat += values.conj().T @ weighted
+    return mat + mat.conj().T
 
 
 def xc_energy_from_grid(rho, eps_xc, weights):
@@ -651,7 +803,95 @@ def becke_partition(coords, atom_coords):
     return p / denom
 
 
-def becke_weight_response(coords, atom_coords, owners, local_weights):
+def becke_weight_response(coords, atom_coords, owners, local_weights, *, values=None):
+    """Analytic Becke response, optionally summed against point ``values``.
+
+    Exact reverse-product adaptation of Becke, JCP 88, 2547 (1988),
+    doi:10.1063/1.454033, without atom-size corrections. Includes owned-point
+    motion and retains clipping/coincident-center conventions. Returns
+    (natom,npts,3), or (natom,3) when values of shape (npts,) are supplied.
+    The latter avoids materializing the full response tensor.
+    """
+    coords = np.asarray(coords, dtype=float)
+    atom_coords = np.asarray(atom_coords, dtype=float)
+    owners = np.asarray(owners, dtype=np.int64)
+    local_weights = np.asarray(local_weights, dtype=float)
+    if coords.ndim != 2 or coords.shape[1] != 3 or atom_coords.ndim != 2 or atom_coords.shape[1] != 3:
+        raise ValueError('Grid and atom coordinates must have shape (n,3).')
+    npts = len(coords)
+    if owners.shape != (npts,) or local_weights.shape != (npts,):
+        raise ValueError('owners and local_weights must have shape (npts,).')
+    if np.any(owners < 0) or np.any(owners >= len(atom_coords)):
+        raise ValueError('Grid owner is outside the atom list.')
+    contracted = values is not None
+    values = np.asarray(values, dtype=float) if contracted else np.empty(0)
+    if contracted and values.shape != (npts,):
+        raise ValueError('values must have shape (npts,).')
+    try:
+        from .becke import weight_response
+    except ImportError:
+        response = _numpy_becke_weight_response(coords, atom_coords, owners, local_weights)
+        return np.einsum('agx,g->ax', response, values) if contracted else response
+    response = weight_response(coords, atom_coords, owners, local_weights, values, contracted)
+    return response[:, 0] if contracted else response
+
+
+def _numpy_becke_weight_response(coords, atom_coords, owners, local_weights):
+    """Analytic Becke-weight response by blocked reverse product contraction.
+
+    Exact reorganization of the existing three-stage Becke partition
+    (A. D. Becke, JCP 88, 2547, 1988, doi:10.1063/1.454033), with the same
+    clipping and coincident-center conventions, without atom-size corrections.
+    Product pullbacks avoid
+    division by saturated switch factors. Includes motion of owned points.
+    Returns (natom,npts,3); intermediate storage is bounded by point blocks.
+    """
+    coords, atom_coords = np.asarray(coords, dtype=float), np.asarray(atom_coords, dtype=float)
+    owners, local_weights = np.asarray(owners, dtype=int), np.asarray(local_weights, dtype=float)
+    natom, npts = len(atom_coords), len(coords)
+    if owners.shape != (npts,) or local_weights.shape != (npts,):
+        raise ValueError('owners and local_weights must have shape (npts,).')
+    if np.any(owners < 0) or np.any(owners >= natom):
+        raise ValueError('Grid owner is outside the atom list.')
+    output = np.zeros((natom, npts, 3))
+    for start in range(0, npts, 1024):
+        stop = min(start+1024, npts)
+        owner, weight = owners[start:stop], local_weights[start:stop]
+        indices = np.arange(stop-start)
+        diff = coords[None, start:stop]-atom_coords[:, None]
+        dist = np.linalg.norm(diff, axis=2)
+        unit = np.divide(diff, dist[:, :, None], out=np.zeros_like(diff), where=dist[:, :, None] > 1e-14)
+        product = np.ones((natom, stop-start))
+        tape = []
+        for a in range(natom):
+            for b in range(a+1, natom):
+                separation = atom_coords[a]-atom_coords[b]
+                distance = np.linalg.norm(separation)
+                if distance < 1e-14:
+                    continue
+                mu = (dist[a]-dist[b])/distance
+                g, gp = becke_switch_with_derivative(mu)
+                switch = .5*(1-g)
+                tape.append((a, b, distance, separation/distance, mu, switch, gp,
+                             product[a].copy(), product[b].copy()))
+                product[a] *= switch
+                product[b] *= 1-switch
+        denominator = product.sum(axis=0)
+        denominator[denominator == 0] = 1.
+        bar = np.broadcast_to(-weight*product[owner, indices]/denominator**2, product.shape).copy()
+        bar[owner, indices] += weight/denominator
+        block = output[:, start:stop]
+        for a, b, distance, direction, mu, switch, gp, pa, pb in reversed(tape):
+            factor = -.5*gp*(bar[a]*pa-bar[b]*pb)/distance
+            block[a] -= factor[:, None]*(unit[a]+mu[:, None]*direction)
+            block[b] += factor[:, None]*(unit[b]+mu[:, None]*direction)
+            block[owner, indices] += factor[:, None]*(unit[a]-unit[b])
+            bar[a] *= switch
+            bar[b] *= 1-switch
+    return output
+
+
+def _forward_becke_weight_response(coords, atom_coords, owners, local_weights):
     """
     Derivative of atom-centered Becke weights with respect to nuclear positions.
 

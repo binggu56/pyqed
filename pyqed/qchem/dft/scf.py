@@ -7,16 +7,20 @@ Shared KS-SCF helpers for AO-based DFT.
 import logging
 import numpy as np
 from scipy.linalg import eigh
+from pyqed.parallel import resolve_workers
 
 from .grid import (
     AOGrid,
+    _grid_partials,
     build_gga_potential_matrix,
     build_local_potential_matrix,
-    density_gradient_on_grid,
-    density_on_grid,
+    density_and_gradient_on_grid,
+    occupied_density_on_grid,
     xc_energy_from_grid,
 )
 from .xc import eval_xc, hybrid_coeff, needs_gradients, xc_type
+
+
 
 
 def make_rdm1(mo_coeff, mo_occ):
@@ -33,8 +37,13 @@ def get_j(mol, dm):
     Coulomb matrix in the AO basis.
     """
     from pyqed.qchem.hf.rhf import get_jk
-
-    return get_jk(mol, dm, eri_factors=getattr(mol, 'eri_factors', None))[0]
+    factors = getattr(mol, 'eri_factors', None)
+    if factors is not None:
+        from pyqed.qchem.basis import contract_j_ri
+        return contract_j_ri(factors, dm, mol.nao)
+    if getattr(mol, 'eri', None) is not None:
+        return np.einsum('ijkl,lk->ij', mol.eri, dm, optimize=True)
+    return get_jk(mol, dm)[0]
 
 
 def get_k(mol, dm):
@@ -46,28 +55,80 @@ def get_k(mol, dm):
     return get_jk(mol, dm, eri_factors=getattr(mol, 'eri_factors', None))[1]
 
 
-def build_xc(dm, grid, xc='lda_x'):
+def get_dft_jk(mol, dm, xc, *, coulomb_only=False, orbitals=None, jk=None):
+    """Build J and the exchange matrix normalized to the functional's HF fraction.
+
+    Precomputed full-range J/K and real occupied factor contractions are used
+    for global hybrids.
+    """
+    if jk is not None:
+        return jk
+    if coulomb_only:
+        return get_j(mol, dm), None
+    if orbitals is not None and getattr(mol, 'eri_factors', None) is not None:
+        coefficients, occupations = orbitals
+        if np.isrealobj(coefficients):
+            from pyqed.qchem.basis import contract_jk_ri_mo
+            return contract_jk_ri_mo(mol.eri_factors, coefficients, occupations, mol.nao)
+
+    from pyqed.qchem.hf.rhf import get_jk
+    j, k = get_jk(mol, dm)
+    return j, k
+
+
+def assemble_fock(hcore, j, k, vxc, hyb):
+    fock = hcore + j + vxc
+    if k is not None:
+        fock = fock - 0.5 * hyb * k
+    return fock
+
+
+def scf_settings(mf):
+    """Iteration controls to carry to a new geometry or SCF run."""
+    names = ('max_cycle', 'conv_tol', 'conv_tol_grad', 'damping', 'diis',
+             'diis_start_cycle', 'diis_space', 'verbose')
+    return {name: getattr(mf, name) for name in names}
+
+
+def build_xc(dm, grid, xc='lda_x', *, occupied=None, workers=None):
     """
     Build grid density, XC potential matrix, and XC energy.
     """
-    rho = density_on_grid(dm, grid.ao)
-    if xc_type(xc) == 'LDA':
-        eps_xc, v_xc = eval_xc(rho, xc=xc)
-        vxc_mat = build_local_potential_matrix(v_xc, grid.weights, grid.ao)
-    else:
-        if getattr(grid, 'ao_grad', None) is None:
-            raise ValueError(f"XC functional '{xc}' requires AO gradients on the grid.")
-        rho_grad = density_gradient_on_grid(dm, grid.ao, grid.ao_grad)
-        eps_xc, (vrho, vsigma) = eval_xc(rho, xc=xc, grad_rho=rho_grad)
-        vxc_mat = build_gga_potential_matrix(
-            vrho,
-            vsigma,
-            rho_grad,
-            grid.weights,
-            grid.ao,
-            grid.ao_grad,
-        )
-    exc = xc_energy_from_grid(rho, eps_xc, grid.weights)
+    is_lda = xc_type(xc) == 'LDA'
+    ao_grad = None if is_lda else getattr(grid, 'ao_grad', None)
+    if not is_lda and ao_grad is None:
+        raise ValueError(f"XC functional '{xc}' requires AO gradients on the grid.")
+    ao = grid.ao
+    rho = np.empty(len(ao))
+    nao = ao.shape[1]
+    dtype = np.result_type(ao, ao_grad, np.float64)
+
+    def contract(slices):
+        energy = 0.0
+        potential = np.zeros((nao, nao), dtype=dtype)
+        for sl in slices:
+            values, weights = ao[sl], grid.weights[sl]
+            gradients = None if is_lda else ao_grad[:, sl]
+            if occupied is None:
+                density, grad = density_and_gradient_on_grid(dm, values, gradients)
+            else:
+                density, grad = occupied_density_on_grid(occupied, values, gradients)
+            rho[sl] = density
+            if is_lda:
+                eps, vrho = eval_xc(density, xc=xc)
+                potential += build_local_potential_matrix(vrho, weights, values)
+            else:
+                eps, (vrho, vsigma) = eval_xc(density, xc=xc, grad_rho=grad)
+                potential += build_gga_potential_matrix(vrho, vsigma, grad, weights, values, gradients)
+            energy += xc_energy_from_grid(density, eps, weights)
+        return energy, potential
+
+    partials = _grid_partials(contract, len(ao), 8192, resolve_workers(workers),
+                              dtype.itemsize * (8 * nao + 16), dtype.itemsize * nao**2)
+    exc, vxc_mat = next(partials)
+    for energy, potential in partials:
+        exc += energy
+        vxc_mat += potential
     return rho, exc, vxc_mat
 
 
@@ -125,16 +186,36 @@ def ks_energy(dm, hcore, j, exc, vxc_mat, e_nuc=0.0, k=None, hyb=0.0):
 
 
 def run_rks(mol, grid, dm0=None, init_guess='hcore', xc='lda_x',
-            max_cycle=50, conv_tol=1e-8, damping=0.25, verbose=0):
+            max_cycle=50, conv_tol=1e-8, damping=0.25, verbose=0,
+            diis=True, diis_start_cycle=2, diis_space=8, conv_tol_grad=None):
     """
     Restricted Kohn-Sham SCF using AO integrals and a precomputed numerical grid.
+
+    Convergence requires total-energy change below ``conv_tol`` and the
+    maximum orthonormal-AO physical Fock commutator below ``conv_tol_grad``.
+    Density change is diagnostic only. ``conv_tol_grad=None`` conservatively
+    uses ``conv_tol``; it does not use PySCF's square-root energy threshold
+    or occupied-virtual gradient norm. Physical-Fock canonicalization is
+    retained for response calculations.
+    Uses finite-history commutator Pulay DIIS (P. Pulay, J. Comput. Chem.
+    3, 556–560, 1982, doi:10.1002/jcc.540030413), adapted with density
+    damping during startup or singular extrapolation. This is not energy
+    DIIS and does not guarantee convergence. Set ``diis=False`` for damping
+    throughout. DIIS history is local to this run, never shared by geometries.
     """
     if grid.nao != mol.nao:
         raise ValueError("grid.nao must match mol.nao.")
+    conv_tol_grad = conv_tol if conv_tol_grad is None else conv_tol_grad
+    if conv_tol <= 0 or conv_tol_grad <= 0:
+        raise ValueError('SCF convergence tolerances must be positive.')
 
     grid = ensure_grid_for_xc(mol, grid, xc)
 
     overlap = mol.overlap
+    from pyqed.qchem.hf.rhf import make_scf_diis_extrapolator
+    eigenvalues, eigenvectors = eigh(overlap)
+    orth = eigenvectors / np.sqrt(eigenvalues)
+    extrapolate = make_scf_diis_extrapolator(diis_space, diis_start_cycle) if diis else None
     hcore = mol.hcore
     e_nuc = getattr(mol, 'e_nuc', None)
     if e_nuc is None and hasattr(mol, 'energy_nuc'):
@@ -161,19 +242,24 @@ def run_rks(mol, grid, dm0=None, init_guess='hcore', xc='lda_x',
     if verbose:
         logging.info("\n {:4s} {:16s} {:12s}".format('iter', 'total energy', 'de'))
 
+    scf_iter = -1
+    reuse_potential = False
     for scf_iter in range(max_cycle):
-        j = get_j(mol, dm)
-        k = get_k(mol, dm) if hyb != 0.0 else None
-        rho, exc, vxc_mat = build_xc(dm, grid, xc=xc)
-        fock = hcore + j + vxc_mat
-        if k is not None:
-            fock = fock - 0.5 * hyb * k
+        if not reuse_potential:
+            j, k = get_dft_jk(mol, dm, xc, coulomb_only=(hyb == 0.0))
+            rho, exc, vxc_mat = build_xc(dm, grid, xc=xc, workers=mol.workers)
+        fock = assemble_fock(hcore, j, k, vxc_mat, hyb)
 
-        mo_energy, mo_coeff = diagonalize(fock, overlap)
+        effective_fock = fock
+        if extrapolate is not None:
+            effective_fock, _ = extrapolate(fock, dm, overlap, orth, scf_iter+1)
+        used_diis = effective_fock is not fock
+        mo_energy, mo_coeff = diagonalize(effective_fock, overlap)
         dm_new = make_rdm1(mo_coeff, mo_occ)
-        j_new = get_j(mol, dm_new)
-        k_new = get_k(mol, dm_new) if hyb != 0.0 else None
-        rho_new, exc_new, vxc_mat_new = build_xc(dm_new, grid, xc=xc)
+        j_new, k_new = get_dft_jk(mol, dm_new, xc, coulomb_only=(hyb == 0.0),
+                                  orbitals=(mo_coeff, mo_occ))
+        rho_new, exc_new, vxc_mat_new = build_xc(
+            dm_new, grid, xc=xc, occupied=mo_coeff[:, :nocc], workers=mol.workers)
         e_tot = ks_energy(
             dm_new,
             hcore,
@@ -190,24 +276,36 @@ def run_rks(mol, grid, dm0=None, init_guess='hcore', xc='lda_x',
             logging.info("{:3d} {:16.10f} {:12.4e}".format(
                 scf_iter, e_tot, 0.0 if de is None else de))
 
-        if e_last is not None and abs(de) < conv_tol:
+        # A stationary output energy alone can hide an unconverged mixed
+        # density and stale orbital energies, especially after a geometry step.
+        density_error = np.max(np.abs(dm_new - dm))
+        physical_fock = assemble_fock(hcore, j_new, k_new, vxc_mat_new, hyb)
+        residual = physical_fock @ dm_new @ overlap - overlap @ dm_new @ physical_fock
+        residual_error = np.max(np.abs(orth.T @ residual @ orth))
+        if (e_last is not None and abs(de) < conv_tol
+                and residual_error < conv_tol_grad):
             converged = True
             dm = dm_new
-            j = j_new
-            k = k_new
-            rho = rho_new
-            exc = exc_new
-            vxc_mat = vxc_mat_new
-            fock = hcore + j + vxc_mat
-            if k is not None:
-                fock = fock - 0.5 * hyb * k
+            j, k, rho, exc, vxc_mat = j_new, k_new, rho_new, exc_new, vxc_mat_new
+            fock = physical_fock
+            # Response uses physical canonical orbital energies, not DIIS
+            # eigenvalues (which can be stale even for a stationary density).
+            mo_energy, mo_coeff = diagonalize(fock, overlap)
             break
 
-        dm = (1.0 - damping) * dm_new + damping * dm
+        mixing = 0.0 if used_diis else damping
+        dm = (1.0 - mixing) * dm_new + mixing * dm
+        reuse_potential = mixing == 0.0
+        if reuse_potential:
+            j, k, rho, exc, vxc_mat = j_new, k_new, rho_new, exc_new, vxc_mat_new
         e_last = e_tot
 
     return {
         'converged': converged,
+        'iterations': scf_iter+1,
+        'energy_change': de,
+        'density_change': density_error,
+        'residual': residual_error,
         'e_tot': e_tot,
         'mo_energy': mo_energy,
         'mo_coeff': mo_coeff,

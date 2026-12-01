@@ -1034,7 +1034,7 @@ class GW(object):
             v_mf = mf.get_veff() - mf.get_j()
         except AttributeError:
             # HF
-            v_mf = -_get_k(mf)
+            v_mf = -0.5 * _get_k(mf)
         if mf.mo_occ[0] == 2:
             # RHF, convert to spin-orbitals
             nso = 2*len(mf.mo_energy)
@@ -1044,7 +1044,7 @@ class GW(object):
             self.e_mf[0::2] = self.e_mf[1::2] = mf.mo_energy
             b = np.zeros((nso//2,nso))
             b[:,0::2] = b[:,1::2] = mf.mo_coeff
-            self.v_mf = 0.5 * reduce(np.dot, (b.T, v_mf, b))
+            self.v_mf = reduce(np.dot, (b.T, v_mf, b))
             self.v_mf[::2,1::2] = self.v_mf[1::2,::2] = 0
             self.eri = None
             self._pair_factors = None

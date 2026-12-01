@@ -1102,7 +1102,7 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
                 continue
             response_start = perf_counter()
             with response_storage(store), reference_scope(reference, shared['store']), first_columns(packed_first):
-                energy, integrals, ground, factorized = _reference_response(
+                energy, integrals, ground, factorized, _ = _reference_response(
                     bse, direction[None], backend, groups, order=1, orbital_solver=orbital)
                 cache = bse._first_response_cache
                 first = read(cache['orbital_first'])[0]
@@ -1272,6 +1272,8 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
 def _setup(bse, state_ids, modes, max_memory, degeneracy_tol):
     from pyqed.qchem.geometric import _as_cartesian_mode_matrix
     mf, mol, gw = bse._scf, bse.mol, bse.gw
+    if getattr(bse, 'qp_blocks', None) is not None:
+        raise NotImplementedError('Use forward response for block-Dyson references.')
     if (gw is None or getattr(gw, 'method', None) != 'g0w0' or gw.freq_int != 'exact'
             or bse.screening != 'TDH' or bse.orbital_window is not None or hasattr(mf, 'xc')):
         raise NotImplementedError('Adjoints require full-space RHF exact G0W0 with TDH screening.')

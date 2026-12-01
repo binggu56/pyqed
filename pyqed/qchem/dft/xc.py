@@ -6,7 +6,7 @@ Local exchange-correlation functionals.
 
 import numpy as np
 
-from pyqed.qchem._libxc import get_restricted_functional, has_libxc_backend
+from pyqed.qchem._libxc import LIBXC_NAMES, get_restricted_functional, has_libxc_backend as has_libxc_backend
 
 
 RHO_CUTOFF = 1e-15
@@ -14,14 +14,10 @@ VWN_A = 0.0310907
 VWN_B = 3.72744
 VWN_C = 12.9352
 VWN_X0 = -0.10498
-_LIBXC_NAMES = {
-    'pbe',
-    'gga_xc_pbe',
-    'blyp',
-    'gga_xc_blyp',
-    'b3lyp',
-    'hyb_gga_xc_b3lyp',
-}
+_LDA_EXCHANGE = {'lda_x', 'lda'}
+_LDA_CORRELATION = {'lda_c_vwn', 'vwn'}
+_LDA_XC = {'svwn', 'lda_vwn', 'lda_xc_vwn', 'lda_x,vwn', 'lda,vwn', 'slater,vwn', 'slater,vwn5'}
+_LDA_NAMES = _LDA_EXCHANGE | _LDA_CORRELATION | _LDA_XC
 
 
 def _clip_density(rho):
@@ -34,12 +30,10 @@ def xc_type(xc):
     """
     name = xc.lower()
 
-    if name in ('lda_x', 'lda', 'lda_c_vwn', 'vwn', 'svwn', 'lda_vwn',
-                'lda_xc_vwn', 'lda_x,vwn', 'lda,vwn', 'slater,vwn',
-                'slater,vwn5'):
+    if name in _LDA_NAMES:
         return 'LDA'
 
-    if name in _LIBXC_NAMES:
+    if name in LIBXC_NAMES:
         return get_restricted_functional(name).xctype
 
     raise NotImplementedError(f"XC functional '{xc}' is not implemented.")
@@ -57,7 +51,7 @@ def hybrid_coeff(xc):
     Fraction of exact exchange used by the functional.
     """
     name = xc.lower()
-    if name in _LIBXC_NAMES:
+    if name in LIBXC_NAMES:
         return get_restricted_functional(name).hyb
     return 0.0
 
@@ -114,6 +108,10 @@ def _vwn_eps_from_x(x):
 def lda_c_vwn_energy_density(rho):
     """
     VWN correlation energy per particle for spin-restricted LDA.
+
+    Unpolarized parameterization of Vosko, Wilk, and Nusair, Can. J. Phys.
+    58, 1200 (1980), doi:10.1139/p80-159; no spin interpolation. The potential
+    and higher kernels analytically differentiate this same parameterization.
     """
     rho = _clip_density(rho)
     rs = (3.0 / (4.0 * np.pi * rho)) ** (1.0 / 3.0)
@@ -125,19 +123,24 @@ def lda_c_vwn_potential(rho):
     """
     VWN correlation potential for spin-restricted LDA.
 
-    The potential is evaluated from v_c = d(rho * eps_c)/d rho using a
-    central finite difference with respect to x = sqrt(r_s).
+    Evaluated analytically from v_c = d(rho * eps_c)/d rho.
+    """
+    return _vwn_energy_potential(rho)[1]
+
+
+def _vwn_energy_potential(rho):
+    """Shared unpolarized VWN energy/potential; no unused higher derivatives.
+
+    Same parameterization and density clipping as lda_c_vwn_energy_density;
+    an algebraic reorganization, not a change of functional.
     """
     rho = _clip_density(rho)
-    rs = (3.0 / (4.0 * np.pi * rho)) ** (1.0 / 3.0)
-    x = np.sqrt(rs)
-
-    eps_c = _vwn_eps_from_x(x)
-    dx = 1e-6 * np.maximum(1.0, np.abs(x))
-    x_minus = np.maximum(x - dx, 1e-12)
-    x_plus = x + dx
-    deps_dx = (_vwn_eps_from_x(x_plus) - _vwn_eps_from_x(x_minus)) / (x_plus - x_minus)
-    return eps_c - x * deps_dx / 6.0
+    x = np.sqrt((3.0 / (4.0 * np.pi * rho)) ** (1.0 / 3.0))
+    energy = _vwn_eps_from_x(x)
+    c = VWN_B * VWN_X0 / (VWN_X0**2 + VWN_B*VWN_X0 + VWN_C)
+    numerator = (c-1) * (x+VWN_B) + c*VWN_X0
+    derivative = 2*VWN_A*(1/x-c/(x-VWN_X0)+numerator/(x*x+VWN_B*x+VWN_C))
+    return energy, energy-x*derivative/6.0
 
 
 def lda_c_vwn_fxc(rho):
@@ -145,12 +148,40 @@ def lda_c_vwn_fxc(rho):
     Derivative of the VWN correlation potential with respect to density.
     """
     rho = _clip_density(rho)
-    drho = 1e-6 * np.maximum(1.0, rho)
-    rho_minus = np.maximum(rho - drho, RHO_CUTOFF)
-    rho_plus = rho + drho
-    return (
-        lda_c_vwn_potential(rho_plus) - lda_c_vwn_potential(rho_minus)
-    ) / (rho_plus - rho_minus)
+    x = (3.0 / (4.0 * np.pi * rho)) ** (1.0 / 6.0)
+    e1, e2, _ = _vwn_x_derivatives(x)
+    return -x * (5 * e1 - x * e2) / (36 * rho)
+
+
+def _vwn_x_derivatives(x):
+    """First three analytic x derivatives of the unpolarized VWN energy."""
+    denominator = x*x + VWN_B*x + VWN_C
+    slope = 2*x + VWN_B
+    c = VWN_B * VWN_X0 / (VWN_X0**2 + VWN_B*VWN_X0 + VWN_C)
+    a = c - 1
+    numerator = a * (x + VWN_B) + c * VWN_X0
+    e1 = 1/x - c/(x-VWN_X0) + numerator/denominator
+    e2 = -1/x**2 + c/(x-VWN_X0)**2 + a/denominator - numerator*slope/denominator**2
+    e3 = (2/x**3 - 2*c/(x-VWN_X0)**3 - 2*a*slope/denominator**2
+          - 2*numerator/denominator**2 + 2*numerator*slope**2/denominator**3)
+    return 2*VWN_A*e1, 2*VWN_A*e2, 2*VWN_A*e3
+
+
+def eval_kxc(rho, xc='lda_x'):
+    """Analytic third derivative of the LDA XC energy density."""
+    name = xc.lower()
+    rho = _clip_density(rho)
+    exchange = (2.0 / 9.0) * (3.0 / np.pi)**(1.0 / 3.0) * rho**(-5.0 / 3.0)
+    if name in _LDA_EXCHANGE:
+        return exchange
+    x = (3.0 / (4.0 * np.pi * rho)) ** (1.0 / 6.0)
+    e1, e2, e3 = _vwn_x_derivatives(x)
+    correlation = x * (35*e1 - 3*x*e2 - x*x*e3) / (216*rho*rho)
+    if name in _LDA_CORRELATION:
+        return correlation
+    if name in _LDA_XC:
+        return exchange + correlation
+    raise NotImplementedError(f"Third-order XC kernel for '{xc}' is not implemented.")
 
 
 def eval_fxc(rho, xc='lda_x'):
@@ -159,14 +190,13 @@ def eval_fxc(rho, xc='lda_x'):
     """
     name = xc.lower()
 
-    if name in ('lda_x', 'lda'):
+    if name in _LDA_EXCHANGE:
         return lda_x_fxc(rho)
 
-    if name in ('lda_c_vwn', 'vwn'):
+    if name in _LDA_CORRELATION:
         return lda_c_vwn_fxc(rho)
 
-    if name in ('svwn', 'lda_vwn', 'lda_xc_vwn', 'lda_x,vwn', 'lda,vwn',
-                'slater,vwn', 'slater,vwn5'):
+    if name in _LDA_XC:
         return lda_x_fxc(rho) + lda_c_vwn_fxc(rho)
 
     raise NotImplementedError(
@@ -180,29 +210,40 @@ def eval_xc(rho, xc='lda_x', grad_rho=None):
     """
     name = xc.lower()
 
-    if name in ('lda_x', 'lda'):
+    if name in _LDA_EXCHANGE:
         eps_xc = lda_x_energy_density(rho)
         v_xc = lda_x_potential(rho)
         return eps_xc, v_xc
 
-    if name in ('lda_c_vwn', 'vwn'):
-        eps_xc = lda_c_vwn_energy_density(rho)
-        v_xc = lda_c_vwn_potential(rho)
-        return eps_xc, v_xc
+    if name in _LDA_CORRELATION:
+        return _vwn_energy_potential(rho)
 
-    if name in ('svwn', 'lda_vwn', 'lda_xc_vwn', 'lda_x,vwn', 'lda,vwn',
-                'slater,vwn', 'slater,vwn5'):
+    if name in _LDA_XC:
         eps_x = lda_x_energy_density(rho)
         v_x = lda_x_potential(rho)
-        eps_c = lda_c_vwn_energy_density(rho)
-        v_c = lda_c_vwn_potential(rho)
+        eps_c, v_c = _vwn_energy_potential(rho)
         return eps_x + eps_c, v_x + v_c
 
-    if name in _LIBXC_NAMES:
+    if name in LIBXC_NAMES:
         exc, vrho, vsigma = get_restricted_functional(name).eval(rho, grad_rho=grad_rho)
         return exc, (vrho, vsigma)
 
-    raise NotImplementedError(
-        "Supported functionals are 'lda'/'lda_x', 'lda_c_vwn'/'vwn', "
-        "'svwn'/'lda,vwn', 'pbe', 'blyp', and 'b3lyp'."
-    )
+    raise NotImplementedError(f"XC functional '{xc}' is not implemented.")
+
+
+def xc_kernel(rho, grad, xc):
+    """Energy density and its first two derivatives in Cartesian density variables."""
+    n = len(rho)
+    potential = np.zeros((4, n))
+    kernel = np.zeros((4, 4, n))
+    if xc_type(xc) == 'LDA':
+        eps, potential[0] = eval_xc(rho, xc=xc)
+        kernel[0, 0] = eval_fxc(rho, xc=xc)
+    else:
+        eps, vr, vs, frr, frs, fss = get_restricted_functional(xc).eval_second(rho, grad)
+        potential[0] = vr
+        potential[1:] = 2 * vs * grad
+        kernel[0, 0] = frr
+        kernel[0, 1:] = kernel[1:, 0] = 2 * frs * grad
+        kernel[1:, 1:] = 4 * fss * grad[:, None] * grad[None, :] + 2 * vs * np.eye(3)[:, :, None]
+    return rho * eps, potential, kernel

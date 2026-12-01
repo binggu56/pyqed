@@ -2496,9 +2496,10 @@ using it for dynamics, especially near crossings.
 Supported scope and checks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The current implementation requires builtin, real closed-shell RHF,
+The diagonal-QP derivative implementation requires builtin, real closed-shell RHF,
 ``GW(..., freq_int="exact").run(method="g0w0")``, TDH screening and the
-complete orbital space. It supports TDA and stable full BSE. DFT starting
+complete orbital space. It supports TDA and stable full BSE. For the projected block-QP PBE0 path, see
+“Molecular PBE0/G0W0/BSE vibronic couplings” below. In the diagonal-QP path, DFT starting
 points, evGW/qsGW, contour/AC/Lanczos GW derivatives, orbital windows,
 complex orbitals and occupied/virtual gap closures are rejected. Degenerate
 canonical orbitals and screening poles are supported by the block response
@@ -4784,3 +4785,40 @@ changing that runtime or installing PyTorch. An explicit
 compatible with other libraries used in the process. For a pip source build alongside PyTorch, install the build dependencies in
 the target environment and use ``pip install --no-build-isolation .`` so runtime
 discovery sees that environment.
+
+Molecular PBE0/G0W0/BSE vibronic couplings
+-------------------------------------------
+
+Run the compact five-state pyrazine example from the repository root::
+
+    PYTHONPATH=. python examples/qchem/gw/pyrazine_6a.py
+
+It embeds the optimized PBE0/6-31G* geometry and normalized 6a displacement.
+It calculates five full singlet BSE roots at each of five geometries and the
+aligned five-by-five F and G matrices at equilibrium. The companion
+``pyrazine_6a_scan.py`` writes the point energies, equilibrium matrices,
+and plots (``--point Q``, then ``--plot``). The separate
+``pyrazine_fg.py`` example covers the 22 bath modes of pyrazine/cc-pVDZ.
+A standalone Libxc installation with GGA third derivatives is required
+for the hybrid response. Set ``PYQED_LIBXC_LIBRARY`` to its library path if
+it is outside the standard search directories. Build the qchem extensions
+with OpenMP for multiworker BSE.
+
+Use builtin closed-shell PBE0 RKS, exact spectral G0W0 with zero broadening,
+mean-field TDH screening gaps, and the complete orbital space. Call
+``block_quasiparticles()`` before solving the excitations and request vectors.
+In the projected frame, occupied and virtual orbitals are polar-aligned
+using the moving-geometry AO metric. The reference exciton amplitudes are
+held fixed. The forward analytic response includes moving Becke weights,
+orbital relaxation, Libxc potential response, and block-local exchange minus
+the starting hybrid XC potential. Interblock self-energy corrections and
+the transverse kinetic connection are omitted. Diagonal F includes the
+PBE0 ground-energy gradient. G differentiates the local Hamiltonian matrix;
+individual excited-surface Hessians additionally contain state-mixing terms.
+
+This implementation adapts the PBE0 functional of Adamo and Barone
+(doi:10.1063/1.478522), molecular CPKS response of Johnson and Frisch
+(doi:10.1063/1.466887), and relaxed GW/BSE gradients of Tölle, Kitsaras and
+Loos (doi:10.1021/acs.jpclett.5c02219) to the local block-Dyson model and
+its second-order response. The tests compare projected first and mixed
+second derivatives against independent displaced full-BSE and TDA solves.

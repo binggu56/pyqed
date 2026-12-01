@@ -7,15 +7,19 @@ This module intentionally exposes only the small subset of functionality
 needed by pyqed's native AO-based DFT layer.
 """
 
-from ctypes import c_char_p, c_double, c_int, c_void_p, cdll
+from ctypes import c_char_p, c_double, c_int, c_void_p, c_size_t, cdll
 from functools import lru_cache
-from importlib.util import find_spec
+from ctypes.util import find_library
+import os
 from pathlib import Path
 
 import numpy as np
 
 
 _SUPPORTED_XC = {
+    'pbe0': {'libxc_name': 'HYB_GGA_XC_PBEH', 'xctype': 'GGA', 'hyb': 0.25},
+    'pbe1pbe': {'libxc_name': 'HYB_GGA_XC_PBEH', 'xctype': 'GGA', 'hyb': 0.25},
+    'hyb_gga_xc_pbeh': {'libxc_name': 'HYB_GGA_XC_PBEH', 'xctype': 'GGA', 'hyb': 0.25},
     'pbe': {
         'libxc_names': ('GGA_X_PBE', 'GGA_C_PBE'),
         'xctype': 'GGA',
@@ -49,73 +53,95 @@ _SUPPORTED_XC = {
 }
 
 
+LIBXC_NAMES = frozenset(_SUPPORTED_XC)
+
+
 def _find_libxc_backend():
-    """
-    Locate a local libxc interface shared library.
-    """
-    candidates = []
-
-    spec = find_spec('pyscf')
-    if spec is not None and spec.origin is not None:
-        root = Path(spec.origin).resolve().parent
-        candidates.extend([
-            root / 'lib' / 'libxc_itrf.dylib',
-            root / 'lib' / 'libxc_itrf.so',
-        ])
-
-    for path in candidates:
-        if path.exists():
-            return path
-
-    raise OSError(
-        "Could not locate a local libxc interface shared library. "
-        "Install libxc or a local package that bundles libxc."
-    )
+    """Locate standalone Libxc, optionally selected by PYQED_LIBXC_LIBRARY."""
+    explicit = os.environ.get('PYQED_LIBXC_LIBRARY')
+    if explicit:
+        return explicit
+    library = find_library('xc')
+    if library:
+        return library
+    for root in ('/opt/homebrew/lib', '/usr/local/lib', '/usr/lib'):
+        for name in ('libxc.dylib', 'libxc.so'):
+            path = Path(root)/name
+            if path.is_file():
+                return str(path)
+    raise OSError('Standalone Libxc not found; install libxc or set PYQED_LIBXC_LIBRARY.')
 
 
 class _LibXC:
+    """Restricted densities through the public Libxc C API; no PySCF interface."""
     def __init__(self):
         self._lib = cdll.LoadLibrary(str(_find_libxc_backend()))
-        self._lib.LIBXC_xc_func_init.restype = c_void_p
-        self._lib.LIBXC_xc_func_end.argtypes = (c_int, c_void_p)
-        self._lib.LIBXC_eval_xc.argtypes = (
-            c_int, c_void_p, c_void_p, c_int, c_int, c_int, c_int, c_int,
-            c_void_p, c_void_p,
-        )
-        self._lib.xc_functional_get_number.argtypes = (c_char_p,)
-        self._lib.xc_functional_get_number.restype = c_int
+        signatures = {
+            'xc_func_alloc': ([], c_void_p),
+            'xc_func_init': ([c_void_p, c_int, c_int], c_int),
+            'xc_func_end': ([c_void_p], None),
+            'xc_func_free': ([c_void_p], None),
+            'xc_functional_get_number': ([c_char_p], c_int),
+            'xc_lda_exc_vxc': ([c_void_p, c_size_t]+[c_void_p]*3, None),
+            'xc_lda_fxc': ([c_void_p, c_size_t]+[c_void_p]*2, None),
+            'xc_gga_exc_vxc': ([c_void_p, c_size_t]+[c_void_p]*5, None),
+            'xc_gga_fxc': ([c_void_p, c_size_t]+[c_void_p]*5, None),
+            'xc_gga_kxc': ([c_void_p, c_size_t]+[c_void_p]*6, None),
+        }
+        for name, (args, result) in signatures.items():
+            function = getattr(self._lib, name)
+            function.argtypes, function.restype = args, result
 
     def functional_number(self, name):
         return int(self._lib.xc_functional_get_number(name.encode()))
 
     def init_functional(self, numbers):
-        numbers = tuple(int(num) for num in numbers)
-        numbers_array = (c_int * len(numbers))(*numbers)
-        return self._lib.LIBXC_xc_func_init(len(numbers), numbers_array, 0)
+        handles = []
+        try:
+            for number in numbers:
+                handle = self._lib.xc_func_alloc()
+                if not handle:
+                    raise MemoryError('Libxc allocation failed')
+                if self._lib.xc_func_init(handle, int(number), 1) != 0:
+                    self._lib.xc_func_free(handle)
+                    raise ValueError(f'Libxc initialization failed: {number}')
+                handles.append(handle)
+        except Exception:
+            self.end_functional(handles)
+            raise
+        return tuple(handles)
 
-    def end_functional(self, handle):
-        self._lib.LIBXC_xc_func_end(1, handle)
+    def end_functional(self, handles):
+        for handle in handles:
+            self._lib.xc_func_end(handle)
+            self._lib.xc_func_free(handle)
 
-    def eval_xc(self, handle, facs, rho, nvar, deriv=1):
-        ngrids = int(rho.shape[-1])
-        outlen = 2 if nvar == 1 else 3
-        rho = np.asarray(rho, dtype=np.double, order='C').reshape(1, nvar, ngrids)
-        out = np.zeros((outlen, ngrids), dtype=np.double, order='C')
-        facs = tuple(float(fac) for fac in facs)
-        factors = (c_double * len(facs))(*facs)
-        self._lib.LIBXC_eval_xc(
-            len(facs),
-            handle,
-            factors,
-            0,
-            deriv,
-            nvar,
-            ngrids,
-            outlen,
-            rho.ctypes.data_as(c_void_p),
-            out.ctypes.data_as(c_void_p),
-        )
-        return out
+    def eval_xc(self, handles, facs, rho, nvar, deriv=1):
+        if deriv not in (1, 2, 3) or nvar not in (1, 4) or (deriv == 3 and nvar != 4):
+            raise ValueError('Require LDA order <= 2 or GGA order <= 3')
+        rho = np.ascontiguousarray(rho, dtype=np.float64).reshape(nvar, -1)
+        n = rho.shape[1]
+        rows = (2 if nvar == 1 else 3) if deriv == 1 else (3 if nvar == 1 else 6)
+        if deriv == 3:
+            rows = 10
+        result = np.zeros((rows, n))
+        sigma = np.ascontiguousarray(np.sum(rho[1:]**2, axis=0))
+        ptr = lambda array: array.ctypes.data_as(c_void_p)
+        for handle, factor in zip(handles, facs):
+            out = np.zeros_like(result)
+            if nvar == 1:
+                self._lib.xc_lda_exc_vxc(handle, n, ptr(rho[0]), ptr(out[0]), ptr(out[1]))
+                if deriv == 2:
+                    self._lib.xc_lda_fxc(handle, n, ptr(rho[0]), ptr(out[2]))
+            else:
+                args = (handle, n, ptr(rho[0]), ptr(sigma))
+                self._lib.xc_gga_exc_vxc(*args, *(ptr(row) for row in out[:3]))
+                if deriv >= 2:
+                    self._lib.xc_gga_fxc(*args, *(ptr(row) for row in out[3:6]))
+                if deriv == 3:
+                    self._lib.xc_gga_kxc(*args, *(ptr(row) for row in out[6:10]))
+            result += factor*out
+        return result
 
 
 _LIBXC = None
@@ -156,6 +182,7 @@ class RestrictedLibXCFunctional:
         self.nvar = 1 if self.xctype == 'LDA' else 4
         self.hyb = info['hyb']
         self.facs = (1.0,) * len(numbers)
+        self._pbe_derivatives_validated = 0
 
     def eval(self, rho, grad_rho=None):
         """
@@ -181,6 +208,45 @@ class RestrictedLibXCFunctional:
         )
         return out[0], out[1], out[2]
 
+    def eval_second(self, rho, grad_rho):
+        """Return exc, vrho, vsigma, f_rhorho, f_rhosigma, f_sigmasigma."""
+        self._validate_pbe_derivatives(2)
+        return self._libxc.eval_xc(self.handle, self.facs,
+            np.vstack((rho, grad_rho)), nvar=4, deriv=2)
+
+    def eval_third(self, rho, grad_rho):
+        """GGA derivatives through kxc in Libxc order.
+
+        Adds rho-rho-rho, rho-rho-sigma, rho-sigma-sigma, sigma-sigma-sigma
+        to eval_second. Uses the public xc_gga_kxc API, with no numerical
+        differentiation: https://libxc.gitlab.io/manual/libxc-5.1.x/.
+        """
+        self._validate_pbe_derivatives(3)
+        return self._libxc.eval_xc(self.handle, self.facs,
+            np.vstack((rho, grad_rho)), nvar=4, deriv=3)
+
+    def _validate_pbe_derivatives(self, order):
+        """Reject cancellation-prone builds at the analytic zero-gradient limit.
+
+        PBE (doi:10.1103/PhysRevLett.77.3865) is smooth in sigma at positive
+        density. Some Libxc builds lose this limit in fxc/kxc. This cached
+        backend check changes neither the input density nor its derivatives;
+        there is no clipping, numerical derivative, or replacement functional.
+        """
+        if self.name not in ('pbe', 'gga_xc_pbe') or self._pbe_derivatives_validated >= order:
+            return
+        probe = np.zeros((4, 4))
+        probe[0] = .005
+        probe[1] = np.sqrt([0., 1e-28, 1e-24, 1e-20])
+        values = self._libxc.eval_xc(self.handle, self.facs, probe, nvar=4, deriv=order)
+        error = np.max(abs(values-values[:, :1])/np.maximum(1., abs(values[:, :1])))
+        if not np.isfinite(values).all() or error > 1e-6:
+            raise RuntimeError(
+                'Selected Libxc build fails PBE zero-gradient fxc/kxc continuity. '
+                'Select a validated library with PYQED_LIBXC_LIBRARY; '
+                'no derivative fallback is used.')
+        self._pbe_derivatives_validated = order
+
     def __del__(self):
         handle = getattr(self, 'handle', None)
         libxc = getattr(self, '_libxc', None)
@@ -195,7 +261,7 @@ def get_restricted_functional(xc):
 
 def has_libxc_backend():
     try:
-        _find_libxc_backend()
+        _get_libxc()
         return True
     except OSError:
         return False

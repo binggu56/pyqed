@@ -4437,3 +4437,60 @@ if __name__ == '__main__':
     # hartree_fock(mol)
     hf = RHF(mol)
     hf.run()
+
+
+def make_scf_diis_extrapolator(max_diis=8, start_cycle=2):
+    """Finite-history commutator Pulay DIIS for real AO SCF matrices.
+
+    Adapted from P. Pulay, J. Comput. Chem. 3, 556–560 (1982),
+    doi:10.1002/jcc.540030413. Uses orthonormal-basis commutator errors,
+    FIFO history and an unregularized constrained solve, not energy DIIS.
+    Singular/nonfinite solves return the input Fock for caller-side damping;
+    convergence is not guaranteed. Each factory call owns fresh history.
+    """
+    errors = []
+    focks = []
+    max_diis = max(1, int(max_diis))
+    start_cycle = max(1, int(start_cycle))
+
+    def extrapolate(fock, density, overlap, orth, cycle):
+        fock = np.asarray(fock, dtype=float)
+        density = np.asarray(density, dtype=float)
+
+        error = fock @ density @ overlap - overlap @ density @ fock
+        error = dagger(orth) @ error @ orth
+        error = 0.5 * (error - dagger(error))
+        diis_error = float(np.max(np.abs(error)))
+
+        errors.append(error)
+        focks.append(fock.copy())
+        if len(errors) > max_diis:
+            del errors[0]
+            del focks[0]
+
+        if cycle < start_cycle or len(errors) < 2:
+            return fock, diis_error
+
+        n = len(errors)
+        bmat = -np.ones((n + 1, n + 1), dtype=float)
+        bmat[n, n] = 0.0
+        rhs = np.zeros(n + 1, dtype=float)
+        rhs[n] = -1.0
+        for i in range(n):
+            for j in range(n):
+                bmat[i, j] = np.vdot(errors[i], errors[j]).real
+
+        try:
+            coeff = np.linalg.solve(bmat, rhs)[:n]
+        except np.linalg.LinAlgError:
+            return fock, diis_error
+
+        if not np.all(np.isfinite(coeff)):
+            return fock, diis_error
+
+        fock_diis = np.zeros_like(fock)
+        for c, hist_fock in zip(coeff, focks):
+            fock_diis += c * hist_fock
+        return 0.5 * (fock_diis + dagger(fock_diis)), diis_error
+
+    return extrapolate
