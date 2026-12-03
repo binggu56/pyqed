@@ -21,8 +21,8 @@ def test_lrtddft_lda_smoke():
     tda = TDA(mf).run(nstates=1)
     tddft = TDDFT(mf).run(nstates=1)
 
-    assert tda.a.shape == (1, 1, 1, 1)
-    assert tddft.a.shape == (1, 1, 1, 1)
+    assert tda.a is None
+    assert tddft.a is None
     assert np.isfinite(tda.e[0])
     assert np.isfinite(tddft.e[0])
     assert tda.e[0] > 0.0
@@ -69,15 +69,15 @@ def test_native_tddft_excited_state_gradients_match_pyscf():
     assert np.allclose(g_tddft, g_tddft_ref, atol=1e-6, rtol=1e-6)
 
 
-def test_native_tddft_native_gradient_backend_is_not_implemented():
+def test_native_tddft_native_gradient_backend_is_default():
     mol = Molecule(atom='H 0 0 0; H 0 0 1.4', unit='bohr', basis='sto-3g')
     mol.build()
 
     mf = RKS(mol, xc='lda').run()
     tddft = TDDFT(mf).run(nstates=1)
 
-    with pytest.raises(NotImplementedError):
-        tddft.nuc_grad_method(backend='native').kernel(state=1)
+    np.testing.assert_allclose(tddft.nuc_grad(backend='native').run(state=1),
+                               tddft.nuc_grad().run(state=1))
 
 
 def _align_transition_rows(reference, values):

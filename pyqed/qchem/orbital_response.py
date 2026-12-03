@@ -1,6 +1,7 @@
 """RHF and pure-LDA orbital operators with shared adjoint solves."""
 import numpy as np
 from scipy.linalg import lu_factor, lu_solve
+from scipy.linalg.blas import dsyrk
 from scipy.sparse.linalg import LinearOperator, gmres
 
 
@@ -25,33 +26,49 @@ class OrbitalResponse:
         self.matrix = None
         if gap.size > dense_limit:
             return
-        self.matrix = np.diag(gap.ravel())
-        self.matrix += 4 * eri.transform(self.cv, self.co, self.cv, self.co).reshape(gap.size, gap.size)
+        coulomb = eri.transform(self.cv, self.co, self.cv, self.co)
+        self.matrix = np.asfortranarray(4 * coulomb.reshape(gap.size, gap.size))
+        self.matrix.flat[::gap.size+1] += gap.ravel()
         for section, phi, weight in self.blocks():
             pairs = np.einsum('ga,gi->gai', phi @ self.cv, phi @ self.co).reshape(len(phi), -1)
-            self.matrix += 4 * pairs.T @ ((weight * fxc[section])[:, None] * pairs)
+            # Signed Gram updates for the symmetric XC kernel, as in the RKS Hessian.
+            kernel = weight * fxc[section]
+            pairs *= np.sqrt(np.abs(kernel))[:, None]
+            for sign in (-1., 1.):
+                rows = pairs[sign * kernel > 0]
+                if len(rows):
+                    self.matrix = dsyrk(4*sign, rows.T, beta=1., c=self.matrix,
+                                        lower=1, overwrite_c=1)
+        lower = np.tril_indices(gap.size, -1)
+        self.matrix[lower[1], lower[0]] = self.matrix[lower]
         if np.linalg.cond(self.matrix) > 1e12:
             raise ValueError('Singular CPKS response: ground-state reference is unstable or degenerate.')
         self.factor = lu_factor(self.matrix)
 
     @classmethod
-    def rhf(cls, mf):
+    def rhf(cls, mf, *, mo_factors=None):
         """Dense RHF orbital operator, reusing the analytic CPHF builder.
 
         Uses the RHFHessian sign convention (occupied minus virtual gaps).
         The shared solve method checks both ordinary and transpose residuals.
+        Optional MO pair factors must correspond to this RHF reference with
+        occupied columns first, followed by the virtual columns.
         """
         from .hf.hessian import RHFHessian
         obj = cls.__new__(cls)
         obj.mf = mf
         obj.occ, obj.vir = np.flatnonzero(mf.mo_occ > 0), np.flatnonzero(mf.mo_occ == 0)
+        if mo_factors is not None and (mo_factors.ndim != 3 or
+                mo_factors.shape[1:] != (len(mf.mo_occ), len(mf.mo_occ)) or
+                not np.array_equal(obj.occ, np.arange(len(obj.occ)))):
+            raise ValueError('CPHF MO factors require the full occupied-first orbital frame.')
         obj.co, obj.cv = mf.mo_coeff[:, obj.occ], mf.mo_coeff[:, obj.vir]
         obj.shape = (len(obj.vir), len(obj.occ))
         obj.gap = mf.mo_energy[obj.occ] - mf.mo_energy[obj.vir, None]
         driver = RHFHessian(mf)
         driver._require_scf()
         obj.matrix = driver._build_cphf_matrix(mf.mo_coeff, obj.co, obj.occ,
-            obj.vir, mf.mo_energy[obj.occ], mf.mo_energy[obj.vir])
+            obj.vir, mf.mo_energy[obj.occ], mf.mo_energy[obj.vir], mo_factors=mo_factors)
         if np.linalg.cond(obj.matrix) > 1e12:
             raise ValueError('Singular RHF orbital response.')
         obj.factor = lu_factor(obj.matrix)

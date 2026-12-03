@@ -178,6 +178,8 @@ class PointChargeEmbeddedSCF:
         self.mol.hcore = hcore0 + point_charge_hcore(self.mol, pc_coords, self.charges)
 
         kwargs = {} if run_kwargs is None else dict(run_kwargs)
+        self.mf._embedding_coords = pc_coords.copy()
+        self.mf._embedding_charges = self.charges.copy()
         self.mf.run(**kwargs)
         e_ext_nuc = nuclear_point_charge_energy(self.mol, pc_coords, self.charges)
         energy = float(np.real(self.mf.e_tot + e_ext_nuc))

@@ -2,6 +2,8 @@ import os
 
 
 if os.environ.get("PYQED_LIGHTWEIGHT_IMPORTS") != "1":
+    from .tsh import (FSSH, FewestSwitchesSurfaceHopping, TullyDualAvoidedCrossing,
+                      TullyExtendedCoupling, TullySimpleAvoidedCrossing, diabatic_to_adiabatic)
     from .bh import BornHuang2, BornHuang
     from .ehrenfest import (
         AbInitioEhrenfest,
@@ -231,6 +233,8 @@ __all__ = [
     "solvent_point_charges_from_frame",
     "solute_bond_distance_geometry_builder",
     "TDDFTDriver",
+    "FSSH", "FewestSwitchesSurfaceHopping", "TullyDualAvoidedCrossing",
+    "TullyExtendedCoupling", "TullySimpleAvoidedCrossing", "diabatic_to_adiabatic",
     "TDDFTEhrenfest",
     "TDDFTTrajectory",
     "WavepacketScattering",

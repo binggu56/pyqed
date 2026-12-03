@@ -18,6 +18,7 @@ import sys
 import math
 import tqdm
 from copy import deepcopy
+from time import perf_counter
 from pyqed import au2k, au2angstrom, au2wavenumber, ket2dm
 from opt_einsum import contract
 from scipy.linalg import expm
@@ -337,18 +338,29 @@ class TDDFTTrajectory(EhrenfestTrajectory, Molecule):
     # def evolve_x(self, dt):
     #     pass
 
-class TDDFTDriver:
+class _TDDFTScanner:
     def __init__(
         self,
         mol,
         nstates,
         xc='lda,vwn',
-        nac_method='none',
+        method='tddft',
+        nac_method='analytic',
+        nac_approximation='pwa',
+        nac_validation_backend=None,
         point_charge_coords=None,
         point_charges=None,
+        reference=None,
     ):
         """
-        Thin backend adapter for TDDFT state data used by ``TDDFTEhrenfest``.
+        Private repeated-geometry engine used by native TDA/TDDFT objects.
+
+        Native LDA forces analytically differentiate native total state energies
+        using CPKS and moving-grid response. Embedded and TDHF paths retain
+        central differences (``fd_step=1e-3`` Bohr) with overlap-matched roots.
+        Exact degeneracies are unsupported.
+        Native sampling uses the ground-state RKS Hessian. PWA forces and
+        couplings share the native adjoint response and its documented restrictions.
 
         Public responsibilities are:
         - ``evaluate(coords)`` / ``single_point(coords)``
@@ -357,18 +369,56 @@ class TDDFTDriver:
 
         ``point_charge_coords`` and ``point_charges`` provide a fixed MM
         electrostatic embedding bath in Bohr and electron-charge units.
+
+        ``nac_method='analytic'`` uses pyqed's CPU PWA
+        equations.  The required integral, grid, and orbital-response
+        derivatives are built internally from ``td`` and ``ks``.
+        GPU4PySCF is never required; ``nac_validation_backend='gpu4pyscf'``
+        requests an optional independent TDA/PWA cross-check.  The response
+        equations follow Zhang and Herbert, J. Chem. Phys. 142, 064109 (2015),
+        doi:10.1063/1.4907376. ``nac_method='overlap_fd'`` is explicitly the
+        numerical-overlap alternative, restricted to TDA. Molecular QRA is
+        unavailable. Root/phase tracking uses orbital-transported X/Y matching
+        scores; these scores are not full-TDDFT wavefunction overlaps.
         """
         self.mol = mol
+        self.reference = reference
+        self.frame = None
+        self.timings = {}
         self.xc = xc
-        self.nstates = nstates
-        self.nexc = max(0, nstates - 1)
+        self.nstates = int(nstates)
+        if self.nstates < 1:
+            raise ValueError("nstates must be positive.")
+        self.nexc = self.nstates - 1
+        self.method = str(method).lower()
+        if self.method not in {'tda', 'tddft'}:
+            raise ValueError("method must be 'tda' or 'tddft'.")
         self.fd_step = 1e-3
         self.nac_fd_step = 1e-3
-        self.nac_method = nac_method
+        self.nac_method = str(nac_method).lower()
+        if self.nac_method not in {'none', 'overlap_fd', 'analytic'}:
+            raise ValueError("nac_method must be 'none', 'overlap_fd', or 'analytic'.")
+        if self.nac_method == 'analytic' and self.nstates < 2:
+            raise ValueError("Analytic NACs require at least two electronic states.")
+        self.nac_approximation = str(nac_approximation).lower()
+        if self.nac_approximation not in {'pwa', 'quadratic'}:
+            raise ValueError("nac_approximation must be 'pwa' or 'quadratic'.")
+        if self.nac_method == 'analytic' and self.nac_approximation == 'quadratic':
+            raise NotImplementedError("Molecular quadratic-response NACs are unavailable; use PWA.")
+        if self.nac_method == 'overlap_fd' and self.method != 'tda':
+            raise NotImplementedError("overlap_fd requires TDA; use analytic PWA for full TDDFT.")
+        self.nac_validation_backend = nac_validation_backend
+        if nac_validation_backend not in {None, 'gpu4pyscf'}:
+            raise ValueError("nac_validation_backend must be None or 'gpu4pyscf'.")
+        self.nac_validation = None
         self.point_charge_coords, self.point_charges = _as_point_charges(
             point_charge_coords,
             point_charges,
         )
+        if self.nac_method == 'analytic' and self.point_charge_coords is not None:
+            raise NotImplementedError(
+                "Analytic TDA NACs with fixed point-charge embedding are not supported."
+            )
         self.backend = None
         self.ks = None
         self.td = None
@@ -388,7 +438,7 @@ class TDDFTDriver:
             self.ks, self.td = self._build_pyqed_point(self.mol)
             return
 
-        raise TypeError("TDDFTDriver expects a PySCF Molecule or a pyqed Molecule.")
+        raise TypeError("The TDDFT scanner expects a PySCF or pyqed molecule.")
     
     def _reshape_coords(self, coords):
         coords = np.asarray(coords, dtype=float)
@@ -396,7 +446,7 @@ class TDDFTDriver:
 
     def _copy_with_coords(self, coords):
         coords = self._reshape_coords(coords)
-        if self.backend == 'pyscf':
+        if self.backend in {'pyscf', 'gpu4pyscf'}:
             mol = self.mol.copy()
             mol.set_geom_(coords, unit='Bohr')
             return mol
@@ -407,13 +457,14 @@ class TDDFTDriver:
             spin=self.mol.spin,
             basis=self.mol.basis,
             unit='bohr',
+            cart=getattr(self.mol, 'cart', False),
         )
         mol.set_geom(coords)
-        mol.build()
+        mol.build(options=self.mol.builtin_options)
         return mol
 
     def _build_pyscf_point(self, mol):
-        ks = mol.RKS()
+        ks = mol.RHF() if self.xc is None else mol.RKS()
         if self.point_charge_coords is not None:
             from pyscf import qmmm
 
@@ -423,20 +474,38 @@ class TDDFTDriver:
                 self.point_charges,
                 unit='Bohr',
             )
-        ks.xc = self.xc
+        if self.xc is not None:
+            ks.xc = self.xc
+        self._configure_scf(ks)
         ks.kernel()
-        td = ks.apply("TDRKS")
+        if not ks.converged:
+            raise RuntimeError('SCF did not converge at the trajectory geometry.')
+        td = ks.TDA() if self.method == 'tda' else (ks.TDHF() if self.xc is None else ks.TDDFT())
         td.nstates = self.nexc
         if self.nexc > 0:
             td.kernel()
+            if not np.all(td.converged):
+                raise RuntimeError('TDDFT did not converge at the trajectory geometry.')
         else:
             td = None
         return ks, td
 
-    def _build_pyqed_point(self, mol):
+    def _build_pyqed_point(self, mol, previous=None):
         from pyqed.qchem.dft import RKS
 
-        ks = RKS(mol, xc=self.xc)
+        started = perf_counter()
+
+        if self.xc is None:
+            from pyqed.qchem.hf.rhf import RHF
+            ks = RHF(mol)
+        else:
+            from pyqed.qchem.dft.grid import AOGrid
+            settings = getattr(getattr(self.reference, 'grid', None), 'settings', None)
+            grid = AOGrid.atom_centered(mol, **settings) if settings else None
+            ks = RKS(mol, xc=self.xc, grid=grid)
+        self._configure_scf(ks)
+        self.timings['grid_setup'] = perf_counter()-started
+        started = perf_counter()
         if self.point_charge_coords is not None:
             from pyqed.qchem import embed_point_charges
 
@@ -449,18 +518,50 @@ class TDDFTDriver:
             embedded.run()
             ks = embedded.mf
         else:
-            ks.run(verbose=0)
-        td = ks.TDDFT().run(nstates=self.nexc) if self.nexc > 0 else None
+            source = self.reference if previous is None else previous['ks']
+            guess = self._transport_density(source, mol)
+            self.timings['guess_transport'] = perf_counter()-started
+            started = perf_counter()
+            ks.run(dm0=guess, verbose=0)
+        self.timings['scf'] = perf_counter()-started
+        if not ks.converged:
+            raise RuntimeError('SCF did not converge at the trajectory geometry.')
+        if self.nexc > 0:
+            from pyqed.qchem.tddft import TDA, TDDFT
+            started = perf_counter()
+            td = (TDA(ks) if self.method == 'tda' else TDDFT(ks)).run(nstates=self.nexc)
+            self.timings['tddft'] = perf_counter()-started
+        else:
+            td = None
         return ks, td
 
-    def _build_state_point(self, coords):
-        coords = self._reshape_coords(coords)
-        mol = self._copy_with_coords(coords)
+    @staticmethod
+    def _transport_density(reference, mol):
+        """Project occupied orbitals into the new AO metric, then reorthonormalize.
 
-        if self.backend == 'pyscf':
+        This is only an SCF guess; all electronic equations are reconverged.
+        A rank-deficient projection uses the normal SCF initial guess instead.
+        """
+        from pyqed.qchem.dft.scf import project_density
+        return project_density(reference, mol)
+
+    def _configure_scf(self, ks):
+        if self.reference is not None:
+            for name in ('conv_tol', 'conv_tol_grad', 'max_cycle', 'damping', 'init_guess',
+                         'diis', 'diis_start_cycle', 'diis_space'):
+                if hasattr(self.reference, name):
+                    setattr(ks, name, getattr(self.reference, name))
+
+    def _build_state_point(self, coords, previous=None):
+        coords = self._reshape_coords(coords)
+        started = perf_counter()
+        mol = self._copy_with_coords(coords)
+        self.timings = {'integral_build': perf_counter()-started}
+
+        if self.backend in {'pyscf', 'gpu4pyscf'}:
             ks, td = self._build_pyscf_point(mol)
         else:
-            ks, td = self._build_pyqed_point(mol)
+            ks, td = self._build_pyqed_point(mol, previous=previous)
 
         self.ks = ks
         self.td = td
@@ -470,7 +571,7 @@ class TDDFTDriver:
         energies = np.empty(self.nstates, dtype=float)
         energies[0] = float(ks.e_tot)
         if self.nexc > 0:
-            ex = np.asarray(td.e, dtype=float)
+            ex = _device_to_numpy(td.e)
             if ex.shape[0] < self.nexc:
                 raise ValueError(
                     f"Requested {self.nexc} excited states but TDDFT returned {ex.shape[0]}."
@@ -480,18 +581,20 @@ class TDDFTDriver:
 
     def _pyscf_gradients(self, ks, td):
         grads = np.zeros((self.nstates, _get_natom(self.mol) * 3), dtype=float)
-        grads[0] = np.asarray(ks.nuc_grad_method().kernel(), dtype=float).reshape(-1)
+        grads[0] = _device_to_numpy(ks.nuc_grad_method().kernel()).reshape(-1)
         for n in range(self.nexc):
-            grads[n + 1] = np.asarray(
-                td.nuc_grad_method().kernel(state=n + 1), dtype=float
+            grads[n + 1] = _device_to_numpy(
+                td.nuc_grad_method().kernel(state=n + 1)
             ).reshape(-1)
         return grads
 
     def _finite_difference_gradients(self, coords):
+        """Central differences of native state energies, matching displaced roots."""
         coords = self._reshape_coords(coords)
         natm = coords.shape[0]
         ndof = 3 * natm
         grads = np.zeros((self.nstates, ndof), dtype=float)
+        reference_ks, reference_td = self.ks, self.td
 
         for a in range(ndof):
             disp = np.zeros(ndof, dtype=float)
@@ -500,12 +603,271 @@ class TDDFTDriver:
             _, ks_m, td_m = self._build_state_point(coords.reshape(-1) - disp)
             e_p = self._state_energies(ks_p, td_p)
             e_m = self._state_energies(ks_m, td_m)
+            if reference_td is not None:
+                from pyqed.qchem.tddft_nac import _assign_roots, _response_overlap
+                order_p, _ = _assign_roots(_response_overlap(reference_td, td_p))
+                order_m, _ = _assign_roots(_response_overlap(reference_td, td_m))
+                e_p, e_m = e_p[order_p], e_m[order_m]
             grads[:, a] = (e_p - e_m) / (2.0 * self.fd_step)
 
+        self.ks, self.td = reference_ks, reference_td
         return grads
 
     def _zero_nac(self, coords):
         return np.zeros((self.nstates, self.nstates, self._reshape_coords(coords).size), dtype=float)
+
+    def _singles_vectors(self, ks, td):
+        if self.method != 'tda' and td is not None:
+            raise NotImplementedError(
+                'Determinant overlaps require TDA; use analytic PWA for full X/Y TDDFT.'
+            )
+        nocc = int(np.count_nonzero(np.asarray(ks.mo_occ) > 0))
+        nmo = np.asarray(ks.mo_coeff).shape[1]
+        vectors = []
+        for x, _ in (() if td is None else td.xy[:self.nexc]):
+            vector = np.asarray(x).reshape(-1)
+            if vector.size != nocc * (nmo - nocc):
+                raise ValueError("TDA amplitudes must span occupied-to-virtual singles.")
+            norm = np.linalg.norm(vector)
+            if norm <= 1e-14:
+                raise ValueError("TDA amplitudes must have nonzero norm.")
+            # Convert the PySCF norm-1/2 convention to normalized singlet CSFs.
+            vectors.append(vector / norm)
+        return (np.column_stack(vectors) if vectors else
+                np.empty((nocc * (nmo - nocc), 0)))
+
+    def _state_overlap_matrix(self, ks_ref, td_ref, ks_other, td_other, *, align=True):
+        from pyqed.qchem.tddft_nac import _mo_overlap
+        from pyqed.qchem.singles_overlap import singlet_singles_overlap
+
+        nocc = int(np.count_nonzero(np.asarray(ks_ref.mo_occ) > 0))
+        other_nocc = int(np.count_nonzero(np.asarray(ks_other.mo_occ) > 0))
+        ovlp = np.asarray(singlet_singles_overlap(
+            _mo_overlap(ks_ref, ks_other),
+            self._singles_vectors(ks_ref, td_ref),
+            self._singles_vectors(ks_other, td_other),
+            occupied_bra=np.arange(nocc), occupied_ket=np.arange(other_nocc),
+            include_ground=True), dtype=complex)
+
+        if align:
+            for j in range(min(ovlp.shape[0], ovlp.shape[1])):
+                if abs(ovlp[j, j]) > 1e-14:
+                    phase = np.exp(-1j * np.angle(ovlp[j, j]))
+                    ovlp[:, j] *= phase
+        return ovlp
+
+    def _overlap_nac(self, coords, ks, td):
+        from pyqed.qchem.tddft_nac import _assign_roots
+
+        coords = self._reshape_coords(coords)
+        ndof = coords.size
+        nac = np.zeros((self.nstates, self.nstates, ndof), dtype=float)
+        if self.nstates <= 1:
+            return nac
+
+        for a in range(ndof):
+            disp = np.zeros(ndof, dtype=float)
+            disp[a] = self.nac_fd_step
+            _, ks_p, td_p = self._build_state_point(coords.reshape(-1) + disp)
+            _, ks_m, td_m = self._build_state_point(coords.reshape(-1) - disp)
+
+            ovlp_p = self._state_overlap_matrix(ks, td, ks_p, td_p, align=False).real
+            ovlp_m = self._state_overlap_matrix(ks, td, ks_m, td_m, align=False).real
+            order, phase = _assign_roots(ovlp_p)
+            ovlp_p = ovlp_p[:, order] * phase
+            order, phase = _assign_roots(ovlp_m)
+            ovlp_m = ovlp_m[:, order] * phase
+            nac[:, :, a] = ((ovlp_p - ovlp_m) / (2.0 * self.nac_fd_step)).real
+
+        nac = 0.5 * (nac - np.transpose(nac, (1, 0, 2)))
+        for i in range(self.nstates):
+            nac[i, i, :] = 0.0
+        return nac
+
+    def _evaluate_pyscf(self, coords):
+        coords = self._reshape_coords(coords)
+        _, ks, td = self._build_state_point(coords)
+        energies = self._state_energies(ks, td)
+        grads = self._pyscf_gradients(ks, td)
+        if self.nac_method == 'overlap_fd':
+            nac = self._overlap_nac(coords, ks, td)
+        elif self.nac_method == 'analytic':
+            from pyqed.qchem.tddft_nac import analytic_tddft_nac
+
+            nac = analytic_tddft_nac(td, mf=ks, nstates=self.nstates,
+                                     approximation=self.nac_approximation)
+            if self.nac_validation_backend == 'gpu4pyscf':
+                raise ValueError(
+                    "GPU validation needs an explicitly constructed GPU4PySCF "
+                    "TD object; call gpu4pyscf_tda_nac on that object."
+                )
+        else:
+            nac = self._zero_nac(coords)
+        self.frame = dict(coords=coords.copy(), ks=ks, td=td,
+                                   energies=energies, grads=grads, nac=nac)
+        return energies, grads, nac
+
+    def _evaluate_pyqed(self, coords, previous=None):
+        coords = self._reshape_coords(coords)
+        _, ks, td = self._build_state_point(coords, previous=previous)
+        energies = self._state_energies(ks, td)
+        if self.nac_method == 'analytic':
+            from pyqed.qchem.tddft_grad import _lda_response
+
+            if self.nac_approximation != 'pwa':
+                raise NotImplementedError('Native molecular analytic NACs support PWA only.')
+            grads, nac = _lda_response(td, with_nac=True)
+            grads = grads[:self.nstates].reshape(self.nstates, -1)
+            nac = nac[:self.nstates, :self.nstates]
+        else:
+            grads = self._pyqed_gradients(coords, ks, td)
+            nac = (self._overlap_nac(coords, ks, td) if self.nac_method == 'overlap_fd'
+                   else self._zero_nac(coords))
+        self.frame = dict(coords=coords.copy(), ks=ks, td=td,
+                                   energies=energies, grads=grads, nac=nac,
+                                   timings=self.timings.copy())
+        return energies, grads, nac
+
+    def __call__(self, coords):
+        """Return energies, gradients and NACs, warm-starting from this scanner's frame."""
+        if self.backend in {'pyscf', 'gpu4pyscf'}:
+            return self._evaluate_pyscf(coords)
+        return self._evaluate_pyqed(coords, previous=self.frame)
+
+    @staticmethod
+    def tracking_overlap(left, right):
+        from pyqed.qchem.tddft_nac import _response_overlap
+        return _response_overlap(left['td'], right['td'])
+
+    def _pyqed_gradients(self, coords, ks, td):
+        if self.point_charge_coords is not None or not hasattr(ks, 'xc'):
+            return self._finite_difference_gradients(coords)
+        if td is None:
+            return np.asarray(ks.nuc_grad_method().run()).reshape(1, -1)
+        gradients = td.nuc_grad()
+        return np.asarray([gradients.run(state=state)
+                           for state in range(self.nstates)]).reshape(self.nstates, -1)
+
+    def evaluate(self, coords):
+        """
+        Evaluate state energies, gradients, and NACs at one geometry.
+        """
+        if self.backend in {'pyscf', 'gpu4pyscf'}:
+            return self._evaluate_pyscf(coords)
+        return self._evaluate_pyqed(coords)
+
+    def single_point(self, coords):
+        """
+        Backward-compatible alias for :meth:`evaluate`.
+        """
+        return self.evaluate(coords)
+
+    def grad(self, coords=None):
+        if coords is None:
+            coords = _get_atom_coords(self.mol)
+        _, g, _ = self.evaluate(coords)
+        return g
+
+    def nonadiabatic_coupling(self, coords=None):
+        """Return the derivative-coupling matrix at ``coords`` in 1/Bohr."""
+        if coords is None:
+            coords = _get_atom_coords(self.mol)
+        return self.evaluate(coords)[2]
+    
+    def as_scanner(self, *, with_nac=None):
+        """Return a geometry evaluator. with_nac=True starts a fresh trajectory history."""
+        from copy import copy
+        if with_nac is None:
+            return self.evaluate
+        scanner = copy(self)
+        scanner.frame = None
+        if with_nac:
+            return scanner
+
+        def energies(coords):
+            _, ks, td = scanner._build_state_point(coords, previous=scanner.frame)
+            values = scanner._state_energies(ks, td)
+            scanner.frame = dict(ks=ks, td=td)
+            return values
+        return energies
+
+    def point_data(self, coords):
+        """
+        Return the backend state objects and adiabatic data at one geometry.
+        """
+        coords = self._reshape_coords(coords)
+        _, ks, td = self._build_state_point(coords)
+        energies = self._state_energies(ks, td)
+        if self.backend in {'pyscf', 'gpu4pyscf'}:
+            grads = self._pyscf_gradients(ks, td)
+        else:
+            grads = self._pyqed_gradients(coords, ks, td)
+        return {
+            'coords': coords,
+            'ks': ks,
+            'td': td,
+            'energies': energies,
+            'grads': grads,
+        }
+
+    def state_overlap(self, coords_ref, coords_other, ref_data=None, other_data=None):
+        """
+        Overlap matrix between adiabatic states at two nearby geometries.
+        """
+        if ref_data is None:
+            ref_data = self.point_data(coords_ref)
+        if other_data is None:
+            other_data = self.point_data(coords_other)
+        return self._state_overlap_matrix(
+            ref_data['ks'],
+            ref_data['td'],
+            other_data['ks'],
+            other_data['td'],
+        )
+
+    def normal_modes(self, mass=None, *, workers=None, cache_dir=None):
+        # Displacement/trajectory evaluations must not move the sampling center.
+        self._build_state_point(_get_atom_coords(self.mol))
+        if self.point_charge_coords is not None:
+            raise NotImplementedError('Embedded Wigner sampling requires supplied Cartesian initial conditions.')
+        from pyqed.qchem.dft.hessian import analyze_hessian
+        from pyqed.units import amu2au
+
+        ks = self.ks
+        coords = _get_atom_coords(self.mol)
+        if mass is None:
+            masses = np.asarray(self.mol.atom_mass_list(), dtype=float)
+        else:
+            cartesian_mass = np.asarray(mass, dtype=float).reshape(len(coords), 3)
+            if not np.allclose(cartesian_mass, cartesian_mass[:, :1]):
+                raise ValueError('Wigner sampling requires isotropic mass for each atom.')
+            masses = cartesian_mass[:, 0] / amu2au
+        reference = self.reference if self.reference is not None else ks
+        ks._hessian_cache = getattr(reference, '_hessian_cache', None)
+        hessian = ks.Hessian().kernel(workers=workers, cache_dir=cache_dir)
+        reference._hessian_cache = ks._hessian_cache
+        mode_key = (coords.tobytes(), hessian.tobytes(), masses.tobytes())
+        cached = getattr(self, '_sampling_modes', None)
+        if cached is not None and cached[0] == mode_key:
+            vib = cached[1]
+        else:
+            vib = analyze_hessian(hessian, coords, masses)
+            self._sampling_modes = (mode_key, vib)
+        return (
+            np.array(vib['freq_au'], copy=True),
+            np.asarray(vib['modes']) / np.sqrt(amu2au),
+            np.array(vib['reduced_mass_au'], copy=True),
+            coords,
+        )
+
+class TDDFTDriver(_TDDFTScanner):
+    """Ehrenfest driver retaining its original defaults and overlap convention."""
+
+    def __init__(self, mol, nstates, xc='lda,vwn', nac_method='none',
+                 point_charge_coords=None, point_charges=None):
+        super().__init__(mol, nstates, xc=xc, nac_method=nac_method,
+                         method='tda' if nac_method == 'overlap_fd' else 'tddft',
+                         point_charge_coords=point_charge_coords, point_charges=point_charges)
 
     def _state_vectors(self, ks, td):
         try:
@@ -539,7 +901,7 @@ class TDDFTDriver:
             states.append(vec)
         return states
 
-    def _state_overlap_matrix(self, ks_ref, td_ref, ks_other, td_other):
+    def _state_overlap_matrix(self, ks_ref, td_ref, ks_other, td_other, *, align=True):
         try:
             from pyscf import ci as pyscf_ci
             from pyscf import gto as pyscf_gto
@@ -568,156 +930,14 @@ class TDDFTDriver:
             for j, ket in enumerate(states_other):
                 ovlp[i, j] = pyscf_ci.cisd.overlap(bra, ket, nmo, nocc, s=smo)
 
+        if not align:
+            return ovlp
         for j in range(min(ovlp.shape[0], ovlp.shape[1])):
             if abs(ovlp[j, j]) > 1e-14:
                 phase = np.exp(-1j * np.angle(ovlp[j, j]))
                 ovlp[:, j] *= phase
         return ovlp
 
-    def _overlap_nac(self, coords, ks, td):
-        coords = self._reshape_coords(coords)
-        ndof = coords.size
-        nac = np.zeros((self.nstates, self.nstates, ndof), dtype=float)
-        if self.nstates <= 1:
-            return nac
-
-        for a in range(ndof):
-            disp = np.zeros(ndof, dtype=float)
-            disp[a] = self.nac_fd_step
-            _, ks_p, td_p = self._build_state_point(coords.reshape(-1) + disp)
-            _, ks_m, td_m = self._build_state_point(coords.reshape(-1) - disp)
-
-            ovlp_p = self._state_overlap_matrix(ks, td, ks_p, td_p)
-            ovlp_m = self._state_overlap_matrix(ks, td, ks_m, td_m)
-            nac[:, :, a] = ((ovlp_p - ovlp_m) / (2.0 * self.nac_fd_step)).real
-
-        nac = 0.5 * (nac - np.transpose(nac, (1, 0, 2)))
-        for i in range(self.nstates):
-            nac[i, i, :] = 0.0
-        return nac
-
-    def _evaluate_pyscf(self, coords):
-        coords = self._reshape_coords(coords)
-        _, ks, td = self._build_state_point(coords)
-        energies = self._state_energies(ks, td)
-        grads = self._pyscf_gradients(ks, td)
-        if self.nac_method == 'overlap_fd':
-            try:
-                nac = self._overlap_nac(coords, ks, td)
-            except NotImplementedError:
-                nac = self._zero_nac(coords)
-        else:
-            nac = self._zero_nac(coords)
-        return energies, grads, nac
-
-    def _evaluate_pyqed(self, coords):
-        coords = self._reshape_coords(coords)
-        _, ks, td = self._build_state_point(coords)
-        energies = self._state_energies(ks, td)
-        grads = self._pyqed_gradients(coords, ks, td)
-        return energies, grads, self._zero_nac(coords)
-
-    def _pyqed_gradients(self, coords, ks, td):
-        if self.point_charge_coords is not None:
-            return self._finite_difference_gradients(coords)
-        try:
-            grads = np.zeros((self.nstates, coords.size), dtype=float)
-            grads[0] = np.asarray(ks.nuc_grad_method().kernel(), dtype=float).reshape(-1)
-            if self.nexc > 0:
-                td_grad = td.nuc_grad_method()
-                for n in range(self.nexc):
-                    grads[n + 1] = np.asarray(
-                        td_grad.kernel(state=n + 1), dtype=float
-                    ).reshape(-1)
-        except (AttributeError, ImportError, NotImplementedError):
-            grads = self._finite_difference_gradients(coords)
-        return grads
-
-    def evaluate(self, coords):
-        """
-        Evaluate state energies, gradients, and NACs at one geometry.
-        """
-        if self.backend == 'pyscf':
-            return self._evaluate_pyscf(coords)
-        return self._evaluate_pyqed(coords)
-
-    def single_point(self, coords):
-        """
-        Backward-compatible alias for :meth:`evaluate`.
-        """
-        return self.evaluate(coords)
-
-    def grad(self, coords=None):
-        if coords is None:
-            coords = _get_atom_coords(self.mol)
-        _, g, _ = self.evaluate(coords)
-        return g
-
-    def nonadiabatic_coupling(self):
-        pass
-    
-    def as_scanner(self):
-        """
-        Return a callable scanner with the contract
-        ``scanner(coords) -> (energy, grad, nac)``.
-        """
-        def scanner(coords, *args):
-            if args:
-                raise TypeError("TDDFTDriver scanner does not accept extra positional arguments.")
-            return self.evaluate(coords)
-        return scanner
-
-    def point_data(self, coords):
-        """
-        Return the backend state objects and adiabatic data at one geometry.
-        """
-        coords = self._reshape_coords(coords)
-        _, ks, td = self._build_state_point(coords)
-        energies = self._state_energies(ks, td)
-        if self.backend == 'pyscf':
-            grads = self._pyscf_gradients(ks, td)
-        else:
-            grads = self._pyqed_gradients(coords, ks, td)
-        return {
-            'coords': coords,
-            'ks': ks,
-            'td': td,
-            'energies': energies,
-            'grads': grads,
-        }
-
-    def state_overlap(self, coords_ref, coords_other, ref_data=None, other_data=None):
-        """
-        Overlap matrix between adiabatic states at two nearby geometries.
-        """
-        if ref_data is None:
-            ref_data = self.point_data(coords_ref)
-        if other_data is None:
-            other_data = self.point_data(coords_other)
-        return self._state_overlap_matrix(
-            ref_data['ks'],
-            ref_data['td'],
-            other_data['ks'],
-            other_data['td'],
-        )
-
-    def normal_modes(self):
-        if self.backend == 'pyscf':
-            from pyqed.qchem.hessian import Hessian
-            hessian = Hessian(self.ks)
-            frequencies, modes, reduced_masses = hessian.run()
-            equilibrium_geometry = _get_atom_coords(hessian.mol)
-            return frequencies, modes, reduced_masses, equilibrium_geometry
-
-        hessian = self.ks.Hessian()
-        hessian.run()
-        vib = hessian.vibrational_analysis()
-        return (
-            np.asarray(vib['freq_au']),
-            np.asarray(vib['modes']),
-            np.asarray(vib['reduced_mass_au']),
-            _get_atom_coords(self.ks.mol),
-        )
 
 class Ehrenfest:
     """
@@ -1224,6 +1444,11 @@ def _get_natom(mol):
     raise AttributeError("Molecule-like object must define natom or natm.")
 
 
+def _device_to_numpy(array):
+    get = getattr(array, 'get', None)
+    return np.asarray(get() if callable(get) else array, dtype=float)
+
+
 def _get_atom_coords(mol):
     if not hasattr(mol, 'atom_coords'):
         raise AttributeError("Molecule-like object must define atom_coords().")
@@ -1602,7 +1827,7 @@ class TDDFTEhrenfest(Ehrenfest):
                 scanner = None
         else:
             scanner = nac_driver
-        if scanner is None and isinstance(nac_driver, TDDFTDriver):
+        if scanner is None and isinstance(nac_driver, _TDDFTScanner):
             return None
         if scanner is None or not callable(scanner):
             raise TypeError("nac_driver must be callable or provide as_scanner().")
@@ -1619,11 +1844,11 @@ class TDDFTEhrenfest(Ehrenfest):
 
     def _build_hessian_normal_modes(self, hessian=None):
         if hessian is None:
-            if isinstance(self._raw_nac_driver, TDDFTDriver):
+            if hasattr(self._raw_nac_driver, 'normal_modes'):
                 return self._raw_nac_driver.normal_modes()
             else:
                 raise ValueError(
-                    "Provide hessian or explicit frequencies/normal_modes when TDDFTDriver is unavailable."
+                    "Provide hessian or explicit frequencies/normal_modes when a TDDFT scanner is unavailable."
                 )
         frequencies, modes, reduced_masses = hessian.run()
         equilibrium_geometry = _get_atom_coords(hessian.mol)
@@ -1826,9 +2051,11 @@ class TDDFTEhrenfest(Ehrenfest):
             return super().run(dt=dt, nt=nt, nout=nout, method=method, force_driver=force_driver, *args)
 
         driver = self._raw_nac_driver
-        if not isinstance(driver, TDDFTDriver):
+        if not (callable(getattr(driver, 'point_data', None))
+                and callable(getattr(driver, 'state_overlap', None))):
             raise TypeError(
-                "overlap propagation requires nac_driver to be a TDDFTDriver."
+                "overlap propagation requires a TDDFT object with point_data() "
+                "and state_overlap()."
             )
 
         if self.trajs is None:

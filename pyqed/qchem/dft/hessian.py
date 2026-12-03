@@ -4,40 +4,34 @@
 Native Hessian utilities for AO-based RKS.
 """
 
-from copy import deepcopy
+from copy import copy, deepcopy
+from hashlib import sha256
+from pathlib import Path
+import pickle
+import tempfile
 
 import numpy as np
 
+from pyqed.parallel import resolve_workers
 from pyqed.qchem.mol import Molecule
 from pyqed.units import amu_to_au, au2wavenumber
 
-from .grid import AOGrid
+from .grid import AOGrid, _moving_grid_context
 from .xc import needs_gradients
+from .scf import scf_settings
 
 
-def _copy_molecule(mol):
-    return Molecule(
-        atom=deepcopy(mol.atom),
-        charge=mol.charge,
-        spin=mol.spin,
-        basis=mol.basis,
-        unit='bohr',
-    )
-
-
-def _build_grid(mf, mol):
-    grid = getattr(mf, 'grid', None)
-    if grid is None:
-        return AOGrid.atom_centered(mol, with_grad=needs_gradients(mf.xc))
-
-    if getattr(grid, 'kind', None) != 'atom_centered':
-        raise NotImplementedError(
-            "Native Hessian calculations currently support only atom-centered grids."
-        )
-
-    settings = dict(getattr(grid, 'settings', {}))
-    settings.setdefault('with_grad', needs_gradients(mf.xc))
-    return AOGrid.atom_centered(mol, **settings)
+def _displaced_gradient(spec, coords):
+    mol = Molecule(atom=spec['atom'], basis=spec['basis'], charge=spec['charge'],
+                   spin=spec['spin'], unit='bohr')
+    mol.set_geom(coords)
+    mol.build(options=spec['options'])
+    grid = AOGrid.atom_centered(mol, **spec['grid'])
+    mf = spec['class'](mol, grid=grid, xc=spec['xc'], init_guess=spec['init_guess'])
+    for name, value in spec['scf'].items():
+        setattr(mf, name, value)
+    mf.run(dm0=spec['dm'])
+    return np.asarray(mf.nuc_grad_method().run(), dtype=float)
 
 
 def _n_zero_modes(coords, masses_au, zero_tol=1e-7):
@@ -216,48 +210,83 @@ class Hessian:
         self.coords = np.asarray(self.mol.atom_coords(), dtype=float)
         self._mf_last = None
 
-    def _evaluate_gradient(self, coords):
-        mol = _copy_molecule(self.mol)
-        mol.set_geom(coords)
-        mol.build()
+    def run(self, step=1e-3, symmetrize=True, *, workers=None, cache_dir=None):
+        """Differentiate gradients, reusing the Hessian for Wigner sampling."""
+        self.hess = self._finite_difference(step, symmetrize, resolve_workers(workers), cache_dir)
+        return self.hess
 
-        grid = _build_grid(self.base, mol)
-        step_mf = self.base.__class__(mol, grid=grid, xc=self.base.xc, init_guess=self.base.init_guess)
-        step_mf.max_cycle = self.base.max_cycle
-        step_mf.conv_tol = self.base.conv_tol
-        step_mf.damping = self.base.damping
-        step_mf.verbose = self.base.verbose
-        step_mf.run()
-
-        self._mf_last = step_mf
-        grad = step_mf.nuc_grad_method().run()
-        return np.asarray(grad, dtype=float)
-
-    def run(self, step=1e-3, symmetrize=True):
+    def _finite_difference(self, step, symmetrize, workers, cache_dir):
+        if not np.isfinite(step) or step <= 0 or int(workers) != workers or workers < 1:
+            raise ValueError('step must be positive and workers a positive integer.')
+        grid = self.base.grid
+        if getattr(grid, 'kind', None) != 'atom_centered':
+            raise NotImplementedError('Hessians require atom-centered grids.')
+        settings = dict(grid.settings)
+        settings.setdefault('with_grad', needs_gradients(self.base.xc))
+        spec = dict(atom=deepcopy(self.mol.atom), basis=deepcopy(self.mol.basis),
+                    charge=self.mol.charge, spin=self.mol.spin,
+                    options=dict(self.mol.builtin_options), grid=settings,
+                    xc=self.base.xc, init_guess=self.base.init_guess,
+                    dm=np.array(self.base.dm, copy=True), **{'class': self.base.__class__},
+                    scf=scf_settings(self.base))
+        root = Path(__file__).parents[1]
+        source = b''.join(path.read_bytes() for path in sorted(root.rglob('*.py')))
+        source += repr([(str(p), p.stat().st_size, p.stat().st_mtime_ns)
+                        for p in sorted(root.glob('*.so'))]).encode()
+        basis_context = (None if self.mol._bas is None else
+                         _moving_grid_context(self.mol, settings, settings['with_grad']))
+        key = sha256(source + pickle.dumps((spec, basis_context, self.coords, step, symmetrize))).hexdigest()
+        cached = getattr(self.base, '_hessian_cache', None)
+        path = None if cache_dir is None else Path(cache_dir)/f'{key}.npz'
+        if cached is not None and cached[0] == key:
+            self.cache_hit = True
+            return cached[1].copy()
+        if path is not None and path.exists():
+            with np.load(path, allow_pickle=False) as data:
+                hess = data['hessian']
+            self.cache_hit = True
+            self.base._hessian_cache = (key, hess.copy())
+            return hess
         coords0 = np.asarray(self.coords, dtype=float)
         natm = coords0.shape[0]
         ndof = 3 * natm
         hess = np.zeros((ndof, ndof), dtype=float)
 
+        displacements = []
         for i in range(ndof):
             disp = np.zeros(ndof, dtype=float)
             disp[i] = step
-
-            g_plus = self._evaluate_gradient((coords0.reshape(-1) + disp).reshape(natm, 3)).reshape(-1)
-            g_minus = self._evaluate_gradient((coords0.reshape(-1) - disp).reshape(natm, 3)).reshape(-1)
+            displacements.extend([(coords0.reshape(-1) + sign*disp).reshape(natm, 3)
+                                  for sign in (1, -1)])
+        if workers == 1:
+            gradients = [_displaced_gradient(spec, coords) for coords in displacements]
+        else:
+            from joblib import Parallel, delayed, parallel_config
+            spec['options']['workers'] = 1
+            with parallel_config(backend='loky', inner_max_num_threads=1):
+                gradients = Parallel(n_jobs=int(workers))(
+                    delayed(_displaced_gradient)(spec, coords) for coords in displacements)
+        for i in range(ndof):
+            g_plus, g_minus = (g.reshape(-1) for g in gradients[2*i:2*i+2])
             hess[:, i] = (g_plus - g_minus) / (2.0 * step)
 
         if symmetrize:
             hess = 0.5 * (hess + hess.T)
 
-        self.hess = hess
-        return self.hess
+        self.base._hessian_cache = (key, hess.copy())
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.npz', delete=False) as stream:
+                temporary = Path(stream.name)
+                np.savez(stream, hessian=hess)
+            temporary.replace(path)
+        return hess
 
-    def kernel(self, step=1e-3, symmetrize=True):
+    def kernel(self, step=1e-3, symmetrize=True, **kwargs):
         """
-        Backward-compatible alias for ``run()``.
+        Alias for ``run()``.
         """
-        return self.run(step=step, symmetrize=symmetrize)
+        return self.run(step=step, symmetrize=symmetrize, **kwargs)
 
     def vibrational_analysis(
         self,

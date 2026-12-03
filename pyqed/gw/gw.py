@@ -688,12 +688,12 @@ def _continue_qp_root(correction, derivative, energy, tol=1e-9):
     return root
 
 
-def _solve_qp_energies(gw, e_rpa, t_rpa):
+def _solve_qp_energies(gw, e_rpa, t_rpa, guesses=None, workers=None):
     charge = t_rpa.shape[0] == (gw.nocc//2)*((gw.nso-gw.nocc)//2)
     if charge:
         from .quasiparticle import PoleSpectrum
         gw._qp_spectrum = PoleSpectrum(gw, e_rpa, t_rpa)
-        return gw._qp_spectrum.solve(gw, range(gw.nso//2))
+        return gw._qp_spectrum.solve(gw, range(gw.nso//2), guesses=guesses, workers=workers)
     if _dyson is None or not hasattr(_dyson, 'dominant'):
         raise RuntimeError('Build the GW Dyson kernel for dominant quasiparticle selection')
     if gw._M is None:
@@ -705,13 +705,20 @@ def _solve_qp_energies(gw, e_rpa, t_rpa):
     egw = np.full(gw.nso//2, np.nan)
     gw.qp_weights, gw.qp_residuals = egw.copy(), egw.copy()
     bounds, searched = [], []
-    batch = max(1, min(gw.threads, int(max(1e-6, gw.max_memory)*1e6/(128*len(centers)))))
+    from pyqed.parallel import resolve_workers
+    workers = gw.threads if workers is None else resolve_workers(workers)
+    if guesses is not None:
+        guesses = np.asarray(guesses, dtype=float)
+        if guesses.shape != egw.shape or not np.all(np.isfinite(guesses)):
+            raise ValueError('Provide one finite Dyson energy guess per orbital.')
+    batch = max(1, min(workers, int(max(1e-6, gw.max_memory)*1e6/(128*len(centers)))))
     actual_threads = 1
     for first in range(0, len(egw), batch):
         last = min(len(egw), first+batch)
         residues = np.stack([(gw._M[:, 2*p, :]**2).ravel() for p in range(first, last)])
         roots, weights, residuals, used, upper, count, _ = _dyson.dominant(
-            centers, residues, gw.e_mf[2*first:2*last:2], static[first:last], gw.threads)
+            centers, residues, gw.e_mf[2*first:2*last:2], static[first:last], workers,
+            guesses=None if guesses is None else guesses[first:last])
         egw[first:last], gw.qp_weights[first:last], gw.qp_residuals[first:last] = roots, weights, residuals
         bounds.extend(upper.tolist()); searched.extend(count.tolist())
         actual_threads = max(actual_threads, used)
@@ -720,12 +727,12 @@ def _solve_qp_energies(gw, e_rpa, t_rpa):
         searched_intervals=searched, coupling_energy_error_bound_Ha=1e-10,
         fragmented_orbitals=np.flatnonzero(gw.qp_weights<.5).tolist())
     gw.threading_info = dict(algorithm='dominant Dyson poles',
-        openmp=_dyson.openmp_available(), requested_threads=gw.threads,
+        openmp=_dyson.openmp_available(), requested_threads=workers,
         actual_threads=actual_threads, batch_orbitals=batch)
     return egw
 
 
-def kernel(gw, so_energy, so_coeff, verbose=logger.NOTE):
+def kernel(gw, so_energy, so_coeff, verbose=logger.NOTE, qp_guess=None, qp_workers=None):
     '''Get the GW-corrected spatial orbital energies.
 
     TDH uses the exact charge-reduced Casida screening described in
@@ -751,7 +758,7 @@ def kernel(gw, so_energy, so_coeff, verbose=logger.NOTE):
     print("done.")
     print("# --- Calculating GW QP corrections ...")
 
-    egw = _solve_qp_energies(gw, e_rpa, t_rpa)
+    egw = _solve_qp_energies(gw, e_rpa, t_rpa, guesses=qp_guess, workers=qp_workers)
     
     print("done.")
 
@@ -1225,7 +1232,7 @@ class GW(object):
                 from pyqed.gw.ac import kernel as ac_kernel
                 self.e_qp = ac_kernel(self, mo_energy, mo_coeff, **kwargs)
             else:
-                self.e_qp = kernel(self, mo_energy, mo_coeff, verbose=self.verbose)
+                self.e_qp = kernel(self, mo_energy, mo_coeff, verbose=self.verbose, **kwargs)
             self.converged = True
             self.method = 'g0w0'
         elif method in ('evgw', 'ev-gw', 'eigenvalue-only'):

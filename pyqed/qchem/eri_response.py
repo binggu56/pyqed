@@ -43,7 +43,7 @@ from .basis_derivatives import (
 )
 
 
-def _cholesky_factor_response(root, factors, columns, metric):
+def _cholesky_factor_response(root, factors, columns, metric=None, *, pivots=None):
     """Exact differentiated triangular solve, sharing its lower connection.
 
     For B=L^-1 V, form Phi=lower(L^-1 M' L^-T), with half diagonal,
@@ -52,15 +52,30 @@ def _cholesky_factor_response(root, factors, columns, metric):
     Returns Phi and B'; callers needing L' can form L Phi.
     """
     if not len(root):
-        return metric.copy(), columns.copy()
-    connection = solve_triangular(root, metric, lower=True)
+        return root.copy(), columns.copy()
+    derivative = solve_triangular(root, columns, lower=True)
+    # First-order metric columns are a subset of the already solved RHS.
+    # Mixed derivatives have a separate, curvature-corrected metric.
+    connection = (derivative[:, pivots] if pivots is not None else
+                  solve_triangular(root, metric, lower=True))
     connection = solve_triangular(root, connection.T, lower=True).T
     connection = np.tril(connection)
     connection.flat[::len(connection)+1] *= .5
     trmm = get_blas_funcs('trmm', (connection, factors))
-    derivative = solve_triangular(root, columns, lower=True)
     derivative -= trmm(1., connection, factors, lower=True)
     return connection, derivative
+
+
+def _cholesky_column_pullback(root, factors, pivots, bar, connection=None):
+    """Apply the transpose of the packed first-order Cholesky factor solve."""
+    if connection is None:
+        connection = -bar @ factors.T
+        bar = solve_triangular(root.T, bar, lower=False)
+    connection = np.tril(connection, -1) + .5*np.diag(np.diag(connection))
+    metric = solve_triangular(root.T, connection, lower=False)
+    metric = solve_triangular(root.T, metric.T, lower=False).T
+    bar[:, pivots] += metric
+    return bar
 
 
 def _cholesky_data(factors, nao, transform=None):

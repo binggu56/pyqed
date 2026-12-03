@@ -17,27 +17,27 @@ class Gradients:
 
     Notes
     -----
-    The linear-response eigenproblem is solved natively in ``pyqed``.  Excited-state
-    analytic gradients are delegated to a mirrored PySCF TDA/TDDFT calculation on the
-    same molecule and XC functional because the native codebase does not yet contain
-    the TDDFT response/Z-vector machinery needed for a fully native implementation.
+    The default differentiates native pure-LDA TDA/TDDFT energies analytically
+    with orbital adjoints, including moving-grid and third XC derivatives. See
+    ``pyqed.qchem.tddft_grad`` for restrictions and the adaptation of Furche and
+    Ahlrichs, JCP 117, 7433 (2002), doi:10.1063/1.1508368.
+    ``backend='pyscf'`` is an explicit reference calculation, not the native
+    energy derivative. Native PWA couplings share the native CPKS derivatives.
     """
 
-    def __init__(self, td, backend='pyscf'):
+    def __init__(self, td, backend='native'):
+        if backend not in ('native', 'pyscf'):
+            raise ValueError("Gradient backend must be 'native' or 'pyscf'.")
         self.base = td
         self.backend = backend
         self._mirror_scf = None
         self._mirror_td = None
+        self._native_gradients = None
 
     def dump_flags(self):
         return self
 
     def _build_mirror(self):
-        if self.backend != 'pyscf':
-            raise NotImplementedError(
-                f"TDDFT excited-state analytic gradients with backend='{self.backend}' "
-                "are not implemented. Use backend='pyscf'."
-            )
         if self._mirror_td is not None:
             return self._mirror_scf, self._mirror_td
 
@@ -57,8 +57,14 @@ class Gradients:
             )
 
         pmol = mol.topyscf()
-        mf = pyscf_dft.RKS(pmol)
-        mf.xc = getattr(self.base._scf, 'xc', 'lda')
+        if hasattr(self.base._scf, 'xc'):
+            mf = pyscf_dft.RKS(pmol)
+            mf.xc = self.base._scf.xc
+        else:
+            from pyscf import scf
+            mf = scf.RHF(pmol)
+        mf.verbose = 0
+        mf.conv_tol = min(getattr(self.base._scf, 'conv_tol', 1e-9), 1e-9)
 
         dm0 = getattr(self.base._scf, 'dm', None)
         if dm0 is not None:
@@ -67,8 +73,10 @@ class Gradients:
             mf.kernel(dm0=np.asarray(dm0)[np.ix_(inverse, inverse)])
         else:
             mf.kernel()
+        if not mf.converged:
+            raise RuntimeError('SCF mirror did not converge at the trajectory geometry.')
 
-        if type(self.base) is TDA:
+        if self.base.response_method == 'tda':
             td = pyscf_tdscf.TDA(mf)
         else:
             td = pyscf_tdscf.TDDFT(mf)
@@ -76,28 +84,42 @@ class Gradients:
         target_states = len(self.base.e) if getattr(self.base, 'e', None) is not None else 1
         td.nstates = target_states
         td.kernel()
+        if not np.all(td.converged):
+            raise RuntimeError('TDDFT mirror did not converge at the trajectory geometry.')
+
+        from .tddft_nac import _assign_roots, _response_overlap
+        self._mirror_order, _ = _assign_roots(_response_overlap(self.base, td))
 
         self._mirror_scf = mf
         self._mirror_td = td
         return mf, td
 
-    def kernel(self, state=1, atmlst=None):
+    def run(self, state=1, atmlst=None):
         if state == 0:
-            grad = self.base._scf.nuc_grad_method().kernel(atmlst=atmlst)
+            grad = self.base._scf.nuc_grad_method().run(atmlst=atmlst)
             return np.asarray(grad, dtype=float)
 
         if state < 0:
             raise ValueError("state must be >= 0.")
+
+        if self.backend == 'native':
+            if state > len(self.base.e):
+                raise ValueError('Requested excited state is outside the computed roots.')
+            if self._native_gradients is None:
+                from .tddft_grad import excited_state_gradients
+                self._native_gradients = excited_state_gradients(self.base)
+            grad = self._native_gradients[state]
+            return grad.copy() if atmlst is None else grad[list(atmlst)].copy()
 
         mf, td = self._build_mirror()
         if state > len(td.e):
             raise ValueError(
                 f"Requested excited state {state} but only {len(td.e)} states are available."
             )
-        grad = td.nuc_grad_method().kernel(state=state, atmlst=atmlst)
+        grad = td.nuc_grad_method().kernel(state=int(self._mirror_order[state]), atmlst=atmlst)
         return np.asarray(grad, dtype=float)
 
-    run = kernel
+    kernel = run
 
 
 def _eig_hermitian(a, nstates=None):
@@ -128,9 +150,13 @@ def _lda_kernel_ovov(mf, orbo, orbv):
 
     rho_o = np.einsum('gu,ui->gi', grid.ao, orbo, optimize=True)
     rho_v = np.einsum('gu,ua->ga', grid.ao, orbv, optimize=True)
-    rho_ov = np.einsum('gi,ga->gia', rho_o, rho_v, optimize=True)
-    w_ov = np.einsum('gia,g->gia', rho_ov, 2.0 * grid.weights * fxc, optimize=True)
-    return np.einsum('gia,gjb->iajb', rho_ov, w_ov, optimize=True)
+    dim = orbo.shape[1]*orbv.shape[1]
+    kernel = np.zeros((dim, dim))
+    for start in range(0, len(rho), 512):
+        s = slice(start, start+512)
+        pairs = (rho_o[s, :, None]*rho_v[s, None, :]).reshape(len(rho_o[s]), dim)
+        kernel += pairs.T @ ((2*grid.weights[s]*fxc[s])[:, None]*pairs)
+    return kernel.reshape(orbo.shape[1], orbv.shape[1], orbo.shape[1], orbv.shape[1])
 
 
 def _dense_eri(mol):
@@ -210,8 +236,18 @@ def get_ab(mf):
     - RHF references as TDHF (no XC kernel)
     - RKS references with LDA-family kernels (`lda`, `svwn`, etc.)
 
-    Hybrid GGA kernels such as B3LYP are not included yet in linear-response.
+    GGA/global-hybrid and CAM-B3LYP kernels use the shared blocked response action.
     """
+    if hasattr(mf, 'xc') and xc_type(mf.xc) == 'GGA':
+        from types import SimpleNamespace
+        from .transition_response import TransitionResponse
+        response = TransitionResponse(SimpleNamespace(_scf=mf))
+        dim = response.no*response.nv
+        ka, kb = response.kernels(np.eye(dim))
+        ka.flat[::dim+1] += response.gap
+        shape = (response.no, response.nv, response.no, response.nv)
+        return ka.reshape(shape), kb.reshape(shape)
+
     mo_energy, mo_coeff, occidx, viridx, orbo, orbv = _ov_blocks(mf)
     nocc = len(occidx)
     nvir = len(viridx)
@@ -254,6 +290,19 @@ def get_ab(mf):
 class TDA:
     """
     Restricted singlet TDA on top of RHF or native RKS references.
+
+    Nonadiabatic couplings are configured through :meth:`nac`.  The
+    attached evaluator uses native pure-LDA orbital adjoints and implements
+    an adaptation of the PWA equations of Zhang and Herbert,
+    J. Chem. Phys. 142, 064109 (2015), doi:10.1063/1.4907376.  Analytic
+    integral, grid, and orbital-response derivatives are obtained internally
+    from the same electronic-structure calculation as the forces. Exact and
+    CD/RI ERIs are supported for real closed-shell isolated roots;
+    GGA/hybrids, solvent and embedding are unsupported. CD/RI response is
+    local to fixed pivots/rank; see ``eri_response``. Uniform translation
+    is projected out; quadratic transition-density terms are omitted.
+    Full quadratic response is unavailable in the molecular scanner.
+    Overlap NACs are TDA-only, including for RHF references.
     """
 
     def __init__(self, mf):
@@ -263,6 +312,11 @@ class TDA:
         self.b = None
         self.e = None
         self.xy = None
+        self.nstates = None
+        self.backend = 'pyqed'
+        self._nac_mode = 'analytic'
+        self._nac_approximation = 'pwa'
+        self._geometry_scanner = None
 
         _, _, occidx, viridx, _, _ = _ov_blocks(mf)
         self.nocc = len(occidx)
@@ -301,8 +355,113 @@ class TDA:
             setattr(td.with_solvent, key, value)
         return td
 
-    def nuc_grad_method(self, backend='pyscf'):
+    def nuc_grad_method(self, backend="pyscf"):
         return Gradients(self, backend=backend)
+
+    def nuc_grad(self, backend='native'):
+        return Gradients(self, backend=backend)
+
+    @property
+    def response_method(self):
+        return getattr(self, '_response_method', 'tddft' if isinstance(self, TDDFT) else 'tda')
+
+    def nac(self, approximation='pwa'):
+        """Configure derivative couplings and return ``self``.
+
+        ``'pwa'`` selects native analytic pure-LDA response (exact or CD/RI ERIs).
+        It adapts Zhang--Herbert Eq. (33), JCP 142, 064109 (2015),
+        doi:10.1063/1.4907376, omitting quadratic transition-density terms
+        and projecting out uniform translation, not implementing full ETFs.
+        GGA/hybrids, solvent, and embedding are unsupported. CD/RI factor
+        response is local to fixed pivots/rank; see ``eri_response``.
+        Full quadratic response is not
+        implemented for molecular scanners and is rejected at setup. Use
+        ``'overlap_fd'`` for TDA determinant-overlap couplings or ``None`` to turn
+        couplings off.  Molecular geometry, orbitals, response amplitudes, and
+        their analytic derivatives are taken from this TDDFT calculation.
+        """
+        if approximation is None or str(approximation).lower() == 'none':
+            self._nac_mode = 'none'
+        else:
+            approximation = str(approximation).lower()
+            if approximation == 'quadratic':
+                raise NotImplementedError(
+                    "Molecular quadratic-response NACs are unavailable; use nac('pwa')."
+                )
+            if approximation == 'overlap_fd':
+                if self.response_method != 'tda':
+                    raise NotImplementedError(
+                        "overlap_fd requires TDA; full X/Y TDDFT must use nac('pwa')."
+                    )
+                self._nac_mode = 'overlap_fd'
+            elif approximation == 'pwa':
+                self._nac_mode = 'analytic'
+                self._nac_approximation = approximation
+            else:
+                raise ValueError(
+                    "NAC approximation must be 'pwa', 'quadratic', "
+                    "'overlap_fd', or None."
+                )
+        self._geometry_scanner = None
+        return self
+
+    def _get_geometry_scanner(self):
+        if self.e is None:
+            raise ValueError("Run TDA/TDDFT before using it as a scanner.")
+        if self._geometry_scanner is None:
+            from pyqed.namd.mf import _TDDFTScanner
+
+            if any(getattr(obj, 'with_solvent', None) is not None
+                   for obj in (self, self._scf)):
+                raise NotImplementedError(
+                    'Molecular TDDFT scanners do not support PCM response/forces yet.'
+                )
+            if getattr(self._scf, 'mm_mol', None) is not None:
+                raise NotImplementedError('Pass fixed point charges through the molecular scanner.')
+            grid = getattr(self._scf, 'grid', None)
+            if grid is not None and not getattr(grid, 'moves_with_atoms', False):
+                raise NotImplementedError('Molecular scanners require an atom-centered moving DFT grid.')
+            self._geometry_scanner = _TDDFTScanner(
+                self.mol,
+                nstates=self.nstates,
+                xc=getattr(self._scf, 'xc', None),
+                method=self.response_method,
+                nac_method=self._nac_mode,
+                nac_approximation=self._nac_approximation,
+                reference=self._scf,
+                point_charge_coords=getattr(self._scf, '_embedding_coords', None),
+                point_charges=getattr(self._scf, '_embedding_charges', None),
+            )
+        return self._geometry_scanner
+
+    def evaluate(self, coords):
+        """Return total energies, gradients, and NACs at ``coords``."""
+        return self._get_geometry_scanner().evaluate(coords)
+
+    def __call__(self, coords):
+        return self.evaluate(coords)
+
+    def as_scanner(self, *, with_nac=None):
+        """Return this geometry evaluator, or a fresh trajectory scanner with with_nac=True."""
+        if with_nac is None:
+            return self
+        return self._get_geometry_scanner().as_scanner(with_nac=with_nac)
+
+    def normal_modes(self, mass=None, *, workers=None, cache_dir=None):
+        """Ground-state modes normalized in electron-mass atomic units."""
+        return self._get_geometry_scanner().normal_modes(mass=mass, workers=workers, cache_dir=cache_dir)
+
+    def point_data(self, coords):
+        return self._get_geometry_scanner().point_data(coords)
+
+    def validate_surface_hopping(self):
+        if self._nac_mode not in {"overlap_fd", "analytic"}:
+            raise ValueError("TDDFT surface hopping requires td.nac('pwa') or TDA td.nac('overlap_fd').")
+        self._get_geometry_scanner()
+
+    def state_overlap(self, coords_ref, coords_other, ref_data=None, other_data=None):
+        return self._get_geometry_scanner().state_overlap(
+            coords_ref, coords_other, ref_data=ref_data, other_data=other_data)
 
     def _contract_multipole(self, ints, hermi=True, xy=None):
         """
@@ -439,11 +598,6 @@ class TDA:
         self._geometry_scanner = None
         return self
 
-
-    @property
-    def response_method(self):
-        return getattr(self, '_response_method', 'tddft' if isinstance(self, TDDFT) else 'tda')
-
     def _run_dense(self, nstates=None):
         self._response_method = 'tda'
         a, _ = self.get_ab()
@@ -474,7 +628,6 @@ class TDDFT(TDA):
             self.__dict__.update(tda.__dict__)
             return self
         return super().run(nstates=nstates, **kwargs)
-
 
     def _run_dense(self, nstates=None):
 

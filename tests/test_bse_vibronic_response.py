@@ -472,7 +472,7 @@ def test_direct_mixed_reuses_all_first_response(monkeypatch, screening):
         return build(self, *args, **kwargs)
     monkeypatch.setattr(RHFHessian, '_build_cphf_matrix', counted_build)
     response_storage.directional_derivatives(*args, 2, method='polarization')
-    assert len(builds) == 1
+    assert len(builds) == 0
     expected = ref.energy_hessian.copy()
     original = response._cached_first
     count = []
@@ -493,12 +493,345 @@ def test_direct_mixed_reuses_all_first_response(monkeypatch, screening):
         initialize(self,value,first,second)
     monkeypatch.setattr(response._Jet, '__init__', initialize_checked)
     response_storage.directional_derivatives(*args, 2, method='mixed')
-    assert len(builds) == 1
+    assert len(builds) == 0
     assert count
     np.testing.assert_allclose(ref.energy_hessian, expected, atol=2e-10)
     # Enriched first responses remain readable after pair scratch files close.
     np.testing.assert_allclose(ref.hessian(modes=modes, method='mixed'), expected, atol=2e-10)
     assert response._mixed_response.get() is False
+
+@pytest.mark.parametrize('cls', [TDA, BSE])
+def test_vibronic_couplings_first_only(cls, monkeypatch):
+    import pyqed.gw.response as response
+    ref = _point(np.array([[0.,0.,-.7],[0.,0.,.7]]), cls)
+    modes = np.array([[[0.,0.,-.5],[0.,0.,.5]]])
+    expected_f, expected_g = ref.vibronic_couplings(modes=modes)
+    original = response._reference_response
+    def first_only(*args, **kwargs):
+        assert args[4] == 1
+        return original(*args, **kwargs)
+    monkeypatch.setattr(response, '_reference_response', first_only)
+    actual = ref.vibronic_couplings(modes=modes, order=1)
+    np.testing.assert_allclose(actual, expected_f, atol=1e-10)
+    assert ref.G is None
+
+
+@pytest.mark.parametrize('eri', ['dense', 'cd', 'ri'])
+def test_tda_nac_matches_displaced_singles_overlaps(eri):
+    from pyqed.gw.bse import _bse_cross_mo_overlap
+    from pyqed.qchem.singles_overlap import singlet_singles_overlap
+
+    coords = np.array([[0., 0., 0.], [.15, .2, 1.55], [2.8, .1, .4], [3.1, -.2, 1.85]])
+    mode = np.array([[.2, .3, -.1], [.1, -.2, .5], [.2, .1, -.2], [-.2, .2, -.4]])
+    ref = _point(coords, eri=eri)
+    ids = [1, 0]
+    analytic = ref.nac(ids, modes=mode[None])[..., 0]
+    np.testing.assert_allclose(analytic, -analytic.T, atol=1e-14)
+    overlaps = []
+    step = 1e-4
+    for sign in (1, -1):
+        point = _point(coords+sign*step*mode, eri=eri)
+        overlap = singlet_singles_overlap(
+            _bse_cross_mo_overlap(ref, point), ref.x[:, ids], point.x[:, ids],
+            occupied_bra=np.arange(ref.nocc), occupied_ket=np.arange(point.nocc),
+            include_ground=True)
+        overlaps.append(overlap*np.sign(overlap.diagonal()))
+    expected = (overlaps[0]-overlaps[1])/(2*step)
+    assert abs(expected[1, 2]) > 1e-4
+    assert np.max(abs(expected[0, 1:])) > 1e-4
+    np.testing.assert_allclose(analytic, expected, atol=3e-7, rtol=3e-6)
+    if eri == 'dense':
+        cartesian = ref.nac(ids, include_ground=False)
+        assert cartesian.shape == (2, 2, len(coords), 3)
+        np.testing.assert_allclose(np.einsum('ijax,ax->ij', cartesian, mode),
+                                   analytic[1:, 1:], atol=1e-10)
+
+
+def test_tda_nac_rejects_single_member_of_degenerate_pair():
+    coords = np.array([[0., 0., 0.], [1.6, 0., 0.], [.8, .8*np.sqrt(3.), 0.]])
+    ref = _point(coords, charge=1)
+    assert abs(ref.e[1]-ref.e[0]) < 1e-7
+    with pytest.raises(ValueError, match='isolated excitation roots'):
+        ref.nac([0], modes=np.eye(9)[:1])
+
+
+def test_cd_column_batches_span_electronic_response_blocks(monkeypatch):
+    from pyqed.qchem.eri_response import CoulombIntegrals
+
+    coords = np.array([[0., 0., 0.], [0., 0., 1.5], [1.8, 0., .3]])
+    ref = _point(coords, charge=1, eri='cd')
+    modes = np.random.default_rng(15).normal(size=(9, 9))
+    expected = ref._surface_response(modes=modes)
+    batches = []
+    original = CoulombIntegrals._cd_columns
+
+    def tracked(self, directions, **kwargs):
+        batches.append(len(directions))
+        return original(self, directions, **kwargs)
+
+    monkeypatch.setattr(CoulombIntegrals, '_cd_columns', tracked)
+    actual = ref._surface_response(modes=modes, max_memory=.0238)
+    assert batches == [4, 4, 1]
+    for tiled, full in zip(actual, expected):
+        np.testing.assert_allclose(tiled, full, rtol=1e-11, atol=1e-11)
+
+
+def test_surface_batches_one_electron_integrals(monkeypatch):
+    from pyqed.qchem import basis_derivatives
+
+    coords = np.array([[0., 0., 0.], [0., 0., 1.5], [1.8, 0., .3]])
+    tda = _point(coords, charge=1, eri='cd')
+    reference = tda._surface_response()
+    original = basis_derivatives.directional_one_electron_derivatives
+    calls = []
+
+    def tracked(mol, directions, kernel, **kwargs):
+        calls.append((kernel, len(directions)))
+        return original(mol, directions, kernel, **kwargs)
+
+    monkeypatch.setattr(basis_derivatives, 'directional_one_electron_derivatives', tracked)
+    actual = tda._surface_response(max_memory=.029)
+    assert calls == [('hcore', 9), ('overlap', 9)]
+    for result, expected in zip(actual, reference):
+        np.testing.assert_allclose(result, expected, atol=1e-11, rtol=1e-11)
+
+
+@pytest.mark.parametrize('screening_energies', ['hf', 'qp'])
+def test_pair_symmetric_surface_response_matches_full_pairs(monkeypatch, screening_energies):
+    from pyqed.gw import response, subspace_response
+
+    coords = np.array([[0., 0., 0.], [0., 0., 1.5], [1.8, 0., .3]])
+    ref = _point(coords, charge=1, eri='cd', screening=screening_energies)
+    modes = np.random.default_rng(32).normal(size=(3, 9))
+    actual = ref._surface_response(modes=modes)
+
+    def full_transform(factors, coefficients):
+        half = response._contract('Ppq,pi->Piq', factors, coefficients)
+        return response._contract('Piq,qj->Pij', half, coefficients)
+
+    monkeypatch.setattr(response, '_surface_mo_factors', full_transform)
+    monkeypatch.setattr(subspace_response, '_surface_coulomb', lambda *args: None)
+    expected = ref._surface_response(modes=modes)
+    for optimized, original in zip(actual, expected):
+        np.testing.assert_allclose(optimized, original, rtol=1e-11, atol=1e-11)
+
+
+def test_hopping_scanner_seeds_each_trajectory_from_its_own_frame(monkeypatch):
+    from pyqed.gw.bse import _bse_cross_mo_overlap
+    from pyqed.gw.quasiparticle import PoleSpectrum
+
+    coords = np.array([[0.,0.,0.], [.1,-.2,1.4], [3.1,.2,-.1], [3.5,.4,1.6]])
+    ref = _point(coords, eri='cd').run(nroots=2, return_vectors=True, tol=1e-10)
+    from pyqed.namd import FSSH
+    mf_kwargs = dict(conv_tol_dm=1e-11, conv_tol_grad=1e-11)
+    scanner = ref.as_scanner(mf_kwargs=mf_kwargs)
+    dyn = FSSH.from_method(ref, mf_kwargs=mf_kwargs).sample(3, momentum=0., initial_state=1)
+    mode = np.sin(np.arange(12)).reshape(4,3)*.01
+    dyn._evaluate(coords + mode, 0)
+    dyn._evaluate(coords - mode, 1)
+    direct = ref.as_scanner(with_nac=True, mf_kwargs=mf_kwargs)
+    direct(coords - mode)
+    direct_reference = direct.frame['tda']
+    target = coords + .5*mode
+    cold = ref.as_scanner(nroots=2, mf_kwargs=scanner.mf_kwargs,
+                          run_kwargs=dict(return_vectors=True, tol=1e-9)).point(target)
+    energy_view = scanner(target)
+    ordinary_point = scanner.bse
+    np.testing.assert_allclose(energy_view, np.r_[cold._scf.e_tot, cold.e_tot], atol=1e-7)
+    solve, run = PoleSpectrum.solve, TDA.run
+    qp_seeds, tda_seeds = [], []
+
+    def track_qp(self, gw, orbs, **kwargs):
+        qp_seeds.append(kwargs['guesses'])
+        return solve(self, gw, orbs, **kwargs)
+
+    def track_tda(self, **kwargs):
+        tda_seeds.append(kwargs['guess'])
+        return run(self, **kwargs)
+
+    monkeypatch.setattr(PoleSpectrum, 'solve', track_qp)
+    monkeypatch.setattr(TDA, 'run', track_tda)
+    for i in (1, 0, 2):
+        old = ref if dyn._scanners[i] is None else dyn._scanners[i].frame['tda']
+        dyn._evaluate(target, i)
+        new = dyn._scanners[i].frame['tda']
+        np.testing.assert_array_equal(qp_seeds[-1], old.e_qp)
+        no = old.nocc
+        s = _bse_cross_mo_overlap(old, new)
+        projected = [s[:no,:no].T @ x.reshape(no,-1) @ s[no:,no:] for x in old.x.T]
+        np.testing.assert_allclose(tda_seeds[-1].T, np.reshape(projected, (2,-1)), atol=1e-12)
+        np.testing.assert_allclose(new.e_qp, cold.e_qp, atol=1e-9, rtol=0)
+        np.testing.assert_allclose(new.e, cold.e, atol=1e-9, rtol=0)
+        assert scanner.bse is ordinary_point
+
+    energies, grads, nac = direct(target)
+    np.testing.assert_array_equal(qp_seeds[-1], direct_reference.e_qp)
+    np.testing.assert_allclose(energies[1:], cold.e_tot, atol=1e-9, rtol=0)
+    assert grads.shape == (3, 12) and nac.shape == (3, 3, 12)
+
+    dyn.sample(1, momentum=0., initial_state=1)
+    dyn._evaluate(target, 0)
+    np.testing.assert_array_equal(qp_seeds[-1], ref.e_qp)
+
+
+def test_gw_tda_hopping_joint_response_and_trajectory():
+    from pyqed.namd import FSSH
+    coords = np.array([[0., 0., 0.], [0., 0., 1.5], [1.8, 0., .3]])
+    ref = _point(coords, charge=1, eri='cd')
+    dyn = FSSH.from_method(ref, seed=7)
+    scanner = dyn.electronic_driver
+    _, grads, nac = scanner(coords)
+    np.testing.assert_allclose(grads[1:], ref.gradient(method='forward'), atol=2e-9)
+    mode = np.arange(9)/10.
+    step = 1e-4
+    plus, minus = (scanner.point(coords + sign*step*mode.reshape(3, 3))
+                   for sign in (1, -1))
+    fd = (np.r_[plus._scf.e_tot, plus.e_tot]-np.r_[minus._scf.e_tot, minus.e_tot])/(2*step)
+    np.testing.assert_allclose(grads@mode, fd, atol=2e-6)
+    small = ref.nac(max_memory=.06)
+    np.testing.assert_allclose(nac, small.reshape(3, 3, 9), atol=1e-11)
+    dyn.sample(1, momentum=mode, initial_state=1).run(dt=.1, nt=2)
+    assert dyn.success and dyn.energy_history.shape == (3, 1)
+    assert np.max(abs(dyn.energy_history-dyn.energy_history[0])) < 1e-6
+    np.testing.assert_allclose(dyn.population_history.sum(axis=1), 1., atol=1e-13)
+    np.testing.assert_array_equal(ref.mol.atom_coords(), coords)
+
+    # Exercise the accept/rescale path with positive downhill flux and a fixed draw.
+    direction = nac[1, 0]
+    dyn.sample(1, initial_state=1, amplitudes=[1., 1., 0.],
+               momentum=.001*dyn.mass*direction/np.linalg.norm(direction))
+    dyn._rngs = [SimpleNamespace(random=lambda: 0.)]
+    dyn.run(dt=.01, nt=1)
+    assert dyn.hop_count == 1 and dyn.active_states[0] == 0
+    np.testing.assert_allclose(dyn.energy_history[1], dyn.energy_history[0], atol=1e-9, rtol=0.)
+
+
+@pytest.mark.parametrize('screening,ground', [('hf', True), ('qp', False)])
+def test_pwa_adjoint_cartesian_and_selected_pairs(screening, ground):
+    pytest.importorskip('torch')
+    from pyqed.namd import FSSH
+    coords = np.array([[0.,0.,0.], [.1,-.2,1.4], [3.1,.2,-.1], [3.5,.4,1.6]])
+    tda = _point(coords, screening=screening, eri='cd')
+    if ground:
+        driver = FSSH.from_method(tda, response_method='adjoint', seed=718).electronic_driver
+        _, grads, nac = driver(coords)
+        expected = tda._surface_response()
+        np.testing.assert_allclose(grads, expected[0].reshape(5,12), atol=1e-10, rtol=1e-10)
+        np.testing.assert_allclose(nac, expected[1].reshape(5,5,12), atol=1e-10, rtol=1e-10)
+    else:
+        from pyqed.gw.adjoint import _setup
+        options = dict(state_ids=[2,0], include_ground=False, modes=np.eye(12)[[6,1]])
+        expected = tda._surface_response(**options)
+        _, _, _, estimate = _setup(tda, options['state_ids'], options['modes'], None, 1e-7)
+        data = tda.mol._cd_factor_data
+        one_weight = len(data['pivots']) * data['nao']*(data['nao']+1)//2 * 8
+        actual = tda._surface_response(**options, response_method='adjoint',
+                                       max_memory=(estimate+1.5*one_weight)/1e6)
+        for ref, observed in zip(expected, actual):
+            np.testing.assert_allclose(observed, ref, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("screening", ["hf", "qp"])
+def test_surface_contraction_dispatch_matches_cpu(monkeypatch, screening):
+    # Exercise the GPU array program on CPU-only CI, including the Casida basis
+    # and the round trip through the production hopping scanner.
+    import sys
+    from pyqed.namd import FSSH
+
+    class NumpyDevice:
+        asnumpy = staticmethod(np.asarray)
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+    monkeypatch.setitem(sys.modules, "cupy", NumpyDevice())
+    coords = np.array([[0., 0., 0.], [0., 0., 1.5], [1.8, 0., .3]])
+    tda = _point(coords, charge=1, eri='cd', screening=screening)
+    tda.max_memory = .0238
+    cpu = FSSH.from_method(tda).electronic_driver(coords)
+    gpu = FSSH.from_method(tda, device='cuda').electronic_driver(coords)
+    for left, right in zip(cpu, gpu):
+        np.testing.assert_allclose(left, right, atol=1e-10, rtol=1e-10)
+
+
+def test_isolated_dyson_surface_derivatives_match_block_resolvent(monkeypatch):
+    from pyqed.gw import subspace_response as sub
+
+    coords = np.array([[0., 0., 0.], [0., 0., 1.5], [1.8, 0., .3]])
+    ref = _point(coords, charge=1, eri='cd')
+    modes = np.random.default_rng(27).normal(size=(4,9))
+    actual = ref._surface_response(modes=modes)
+    calls = []
+
+    def reference(bse, energy, poles, couplings, tolerance):
+        groups = sub.orbital_groups(np.diag(energy.v), bse.nocc, tolerance)
+        assert all(len(g) == 1 for g in groups)
+        assert np.max(abs(poles.d[:,0,1])) > 1e-6
+        calls.append(len(groups))
+        return sub.quasiparticles(bse, energy, poles, couplings, groups, tolerance)
+
+    monkeypatch.setattr(sub, '_isolated_qp_response', reference)
+    expected = ref._surface_response(modes=modes)
+    assert calls == [ref.mol.nao]
+    for optimized, full in zip(actual, expected):
+        np.testing.assert_allclose(optimized, full, atol=1e-11, rtol=1e-11)
+
+
+def test_quadratic_tda_density_matches_explicit_response_equations():
+    from pyqed.gw.quadratic_nac import _kernel_action, pair_density
+    from pyqed.qchem.tddft_nac import quadratic_response_rhs, solve_quadratic_response
+    rng = np.random.default_rng(51)
+    no, nv = 2, 3
+    n = no + nv
+    f, s = rng.normal(size=(2, 4, n, n))
+    f, s = [0.05*(v + v.swapaxes(1, 2)) for v in (f, s)]
+    v = np.einsum('Ppq,Prs->pqrs', f, f)
+    w = v - np.einsum('Ppq,Prs->pqrs', s, s)
+    k = 2*v - w.transpose(0, 3, 1, 2)
+    a = np.diag(np.arange(no*nv)*0.17 + 1.2) + k[no:, :no, no:, :no].reshape(no*nv, -1)
+    roots, vectors = np.linalg.eigh(a)
+    xi, xj = [vectors[:, i].reshape(nv, no) for i in (0, 2)]
+    zero = np.zeros_like(xi)
+    rhs = quadratic_response_rhs(xi, zero, xj, zero, k, np.zeros((n,)*6))
+    ov, ov_back = solve_quadratic_response(a, 0*a, roots[0], roots[2], rhs)
+    # The TDDFT helper uses virtual-major flattening; the BSE uses occupied-major.
+    basis = vectors.reshape(nv, no, -1).transpose(1, 0, 2).reshape(no*nv, -1)
+    def kernel(d):
+        actual = _kernel_action(d, f, s, True)
+        np.testing.assert_allclose(actual, _kernel_action(d, v, s, False), atol=1e-14)
+        return actual
+    density = pair_density(xi.T, xj.T, roots[2]-roots[0], (roots, basis), kernel, 1e-9)
+    np.testing.assert_allclose(density[no:, :no], ov.reshape(nv, no), atol=1e-14)
+    np.testing.assert_allclose(density[:no, no:], ov_back.reshape(nv, no).T, atol=1e-14)
+    with pytest.raises(ValueError, match='quadratic-response pole'):
+        pair_density(xi.T, xj.T, roots[0], (roots, basis), kernel, 1e-9)
+
+
+@pytest.mark.parametrize('method', ['quadratic', 'quadratic_force'])
+def test_molecular_quadratic_tda_nac(method):
+    from pyqed.namd import FSSH
+    coords = np.array([[0., 0., 0.], [.15, .2, 1.55], [2.8, .1, .4], [3.1, -.2, 1.85]])
+    tda = _point(coords, eri='cd')
+    mode = np.random.default_rng(195).normal(size=coords.shape)
+    assert tda.nac_method == "pwa"
+    pwa = tda.nac([0, 1], modes=mode[None])
+    with pytest.raises(ValueError, match="nac_method"):
+        tda.nac_method = "unknown"
+    tda.nac_method = method
+    d = tda.nac()
+    projected = tda.nac([1, 0], modes=mode[None], include_ground=False)
+    np.testing.assert_allclose(projected[0, 1, 0], np.sum(mode*d[2, 1]), atol=1e-10)
+    np.testing.assert_allclose(d, -d.swapaxes(0, 1), atol=1e-14)
+    assert abs(projected[1, 0, 0] - pwa[1, 2, 0]) > 1e-7
+    dyn = FSSH.from_method(tda)
+    tda.nac_method = "pwa"
+    _, _, nac = dyn.electronic_driver(coords)
+    np.testing.assert_allclose(nac.reshape(d.shape), d, atol=1e-10)
+    from pyqed.units import au2fs
+    dyn.sample(1, momentum=mode.ravel(), initial_state=1).run(.01/au2fs, 2)
+    assert dyn._scanners[0].frame["tda"].nac_method == method
+    assert np.isfinite(dyn.energy_history).all()
+    np.testing.assert_allclose(dyn.population_history.sum(axis=-1), 1., atol=1e-12)
 
 
 def test_response_store_owns_anonymous_mapping(monkeypatch):

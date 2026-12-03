@@ -26,6 +26,32 @@ def orbital_groups(energy, nocc, tolerance):
     return tuple(np.asarray(g,dtype=int) for g in groups)
 
 
+
+def orbital_frame(fock, reference, nocc, *, groups=None):
+    """Parallel gauge within degenerate orbital blocks, canonical between blocks."""
+    e = np.diag(reference.T@fock.v@reference)
+    groups = orbital_groups(e, nocc, 1e-7) if groups is None else groups
+    mask = np.zeros((len(e),len(e)), bool)
+    for group in groups:
+        mask[np.ix_(group,group)] = True
+    a = _contract('pi,pq,qj->ij', reference, fock, reference)
+    gap = e[None,:]-e[:,None]
+    k1 = np.zeros_like(a.d)
+    k1[:,~mask] = a.d[:,~mask]/gap[~mask]
+    if a.h is None:
+        return _FirstJet(reference, reference @ k1), groups
+    e1 = a.d*mask
+    k2 = np.zeros_like(a.h)
+    for x,y in np.ndindex(a.h.shape[:2]):
+        rhs = a.h[x,y]+a.d[x]@k1[y]+a.d[y]@k1[x]-k1[x]@e1[y]-k1[y]@e1[x]
+        k2[x,y,~mask] = rhs[~mask]/gap[~mask]
+        normalization = -.5*(k1[x].T@k1[y]+k1[y].T@k1[x])
+        k2[x,y,mask] = normalization[mask]
+    rotation = _Jet(reference, np.einsum('ij,xjk->xik',reference,k1),
+                    np.einsum('ij,xyjk->xyik',reference,k2))
+    return rotation, groups
+
+
 def orbital_first(first, groups):
     """Parallel gauge inside blocks; canonical response between blocks."""
     e,s,f = first['mo_energy'],first['overlap_mo'],first['fock_total_mo']
@@ -99,8 +125,16 @@ def gap_matrix(energy, no):
             -_contract('ji,ab->iajb',energy[:no,:no],np.eye(nv))).reshape(no*nv,no*nv)
 
 
+def _surface_coulomb(integrals, no):
+    """Occupied–virtual Coulomb matrix shared by screening and the TDA kernel."""
+    ov = integrals[:, :no, no:].reshape(len(integrals.v), -1)
+    value = reference_value('ov_coulomb', lambda: ov.v.T @ ov.v)
+    product = ov.d.swapaxes(-1, -2) @ ov.v
+    return _FirstJet(value, product + product.swapaxes(-1, -2))
+
+
 @_response_stage
-def screening(energy, integrals, no, factorized):
+def screening(energy, integrals, no, factorized, *, surface_coulomb=None, spectrum=None):
     """Square-root/RPA response in a fixed reference pole basis.
 
     Off-diagonal pole-block perturbations are retained. The reference-only
@@ -109,6 +143,9 @@ def screening(energy, integrals, no, factorized):
     nmo,n = len(energy.v),energy.n
     d = no*(nmo-no)
     gap = gap_matrix(energy,no)
+    if surface_coulomb is not None:
+        from .surface_contractions import surface_screening
+        return surface_screening(gap, integrals, surface_coulomb, no, spectrum=spectrum)
     root = _sqrt(gap)
     if factorized:
         ov = integrals[:,:no,no:].reshape(len(integrals.v),d)
@@ -146,8 +183,11 @@ def resolvent_action(omega, energy, poles, rhs, sign):
                 -sign*np.einsum('LK,rKq->rLq',w,value,optimize=True))
     def first_response():
         value = reference_value('value', lambda: rhs.v/denominator[:,:,None])
-        first = np.array([(rhs.d[x]+act(energy.d[x],poles.d[x],value))/denominator[:,:,None]
-                          for x in range(rhs.n)])
+        # Apply the two Kronecker factors along their separate axes, for
+        # all nuclear directions. The orbital/pole product matrix stays implicit.
+        first = (rhs.d + np.einsum('xrs,sLq->xrLq', energy.d, value, optimize=True)
+                 - sign*np.einsum('xLK,rKq->xrLq', poles.d, value, optimize=True))
+        first /= denominator[:, :, None]
         return value, first
     value, first = _cached_first('resolvent', first_response)
     if rhs.h is None:
@@ -208,6 +248,41 @@ def _self_energy_region(omega, internal, poles, couplings, sign):
     return sigma,frequency,curvature
 
 
+def _isolated_qp_response(bse, energy, poles, couplings, tolerance):
+    """Contract the diagonal Dyson equation's first derivative with all directions.
+
+    For each root the resolvent vector Y=M/(E-e+s*w) is geometry-local.
+    Its Gram matrices weight every element of the pole derivative, including
+    off-diagonal mixing even at repeated screening poles.
+    """
+    orbital = np.diag(energy.v)
+    frequencies = np.diag(poles.v)
+    de = np.diagonal(energy.d, axis1=1, axis2=2)
+    result = _FirstJet.constant(np.diag(bse.e_qp), energy.n)
+    residuals = []
+    no = bse.nocc
+    signs = np.where(np.arange(len(orbital)) < no, 1., -1.)
+    for p, root in enumerate(bse.e_qp):
+        def weights():
+            denominator = root - orbital[:, None] + signs[:, None]*frequencies
+            if np.min(abs(denominator)) < 1e-10:
+                raise ValueError('QP root coincides with a self-energy pole.')
+            m = couplings.v[:, p, :]
+            y = m/denominator
+            density = np.einsum('il,il->i', y, y)
+            pole_weight = y[no:].T @ y[no:] - y[:no].T @ y[:no]
+            residual = abs(root-orbital[p]-2*np.sum(m*y))
+            return y, density, pole_weight, residual
+        y, density, pole_weight, residual = reference_value(('isolated_qp', p), weights)
+        if residual > max(2e-7, 2*tolerance):
+            raise ValueError(f'QP root {p} has residual {residual:g}.')
+        residuals.append(float(residual))
+        dsigma = (4*np.einsum('xil,il->x', couplings.d[:, :, p, :], y)
+                  + 2*(de @ density + np.einsum('xij,ij->x', poles.d, pole_weight)))
+        result.d[:, p, p] = (de[:, p] + dsigma)/(1+2*density.sum())
+    return result, residuals
+
+
 @_response_stage
 def quasiparticles(bse, energy, poles, couplings, groups, tolerance):
     """Hermitian effective Dyson blocks at symmetry-protected scalar roots.
@@ -258,23 +333,28 @@ def quasiparticles(bse, energy, poles, couplings, groups, tolerance):
 
 
 @_response_stage
-def blocks(qp, integrals, poles, couplings, no, factorized):
+def blocks(qp, integrals, poles, couplings, no, factorized, *, tda=False, surface_coulomb=None):
     """Vectorized static BSE blocks with a matrix-valued quasiparticle gap."""
     nv = len(qp.v)-no
     d = no*nv
     if factorized:
         ov = integrals[:,:no,no:]
-        direct = _contract('Pia,Pjb->iajb',ov,ov)
+        direct = (surface_coulomb.reshape(no,nv,no,nv) if surface_coulomb is not None
+                  else _contract('Pia,Pjb->iajb',ov,ov))
         exchange_a = _contract('Pij,Pab->iajb',integrals[:,:no,:no],integrals[:,no:,no:])
-        exchange_b = _contract('Pib,Paj->iajb',ov,integrals[:,no:,:no])
     else:
         direct = integrals[:no,no:,:no,no:]
         exchange_a = _contract('ijab->iajb',integrals[:no,:no,no:,no:])
-        exchange_b = _contract('ibaj->iajb',integrals[:no,no:,no:,:no])
     inv = inverse(poles)
     screened_oo = _contract('ijL,LM->ijM',couplings[:no,:no,:],inv)
-    screened_ov = _contract('ibL,LM->ibM',couplings[:no,no:,:],inv)
     screening_a = _contract('ijM,abM->iajb',screened_oo,couplings[no:,no:,:])
+    a = gap_matrix(qp,no)+(2*direct-exchange_a+4*screening_a).reshape(d,d)
+    if tda:
+        return a, None
+    if factorized:
+        exchange_b = _contract('Pib,Paj->iajb',ov,integrals[:,no:,:no])
+    else:
+        exchange_b = _contract('ibaj->iajb',integrals[:no,no:,no:,:no])
+    screened_ov = _contract('ibL,LM->ibM',couplings[:no,no:,:],inv)
     screening_b = _contract('ibM,ajM->iajb',screened_ov,couplings[no:,:no,:])
-    return (gap_matrix(qp,no)+(2*direct-exchange_a+4*screening_a).reshape(d,d),
-            (2*direct-exchange_b+4*screening_b).reshape(d,d))
+    return a, (2*direct-exchange_b+4*screening_b).reshape(d,d)

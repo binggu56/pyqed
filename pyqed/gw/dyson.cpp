@@ -5,6 +5,8 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <optional>
+#include <pybind11/stl.h>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -155,16 +157,17 @@ static py::tuple solve(Array poles, Array residues, Array energies, Array shifts
 
 // Largest-weight pole of a diagonal arrowhead Green function, eta -> 0.
 // Positive residues make the secular equation monotone between its poles.
-struct Interval { double bound, lo, hi; size_t index; };
+struct Interval { double bound, lo, hi; size_t first, last; };
 
 static double weight_bound(const std::vector<double>& p, const std::vector<double>& r,
-                           const std::vector<long double>& prefix, size_t i,
+                           const std::vector<long double>& prefix, size_t i, size_t j,
                            double lo, double hi, double center) {
     const size_t n=p.size();
     const double left=i ? r[i-1] : 0., right=i<n ? r[i] : 0.;
     const double width=hi-lo;
     if (width<=0.) return 0.;
-    long double lower=0., upper=0., derivative=std::pow(std::cbrt(left)+std::cbrt(right),3)/(width*width);
+    long double lower=0., upper=0., derivative=0.;
+    if(i==j) derivative=std::pow(std::cbrt(left)+std::cbrt(right),3)/(width*width);
     // Conservative prefix-summation error; bounds must never prune a possible winner.
     const long double error=4*std::numeric_limits<long double>::epsilon()*n*prefix[n];
     auto group=[&](size_t first,size_t end) {
@@ -178,17 +181,27 @@ static double weight_bound(const std::vector<double>& p, const std::vector<doubl
     };
     size_t end=i ? i-1 : 0, step=1;
     while(end) { size_t first=end>step ? end-step : 0; group(first,end);end=first;step=std::max(step+1,size_t(step*1.4)); }
-    size_t first=std::min(n,i+1);step=1;
+    size_t first=std::min(n,j+1);step=1;
     while(first<n) {end=std::min(n,first+step);group(first,end);first=end;step=std::max(step+1,size_t(step*1.4));}
     double bound=1./(1.+double(derivative));
     const double fmin=lo-center-double(upper), fmax=hi-center-double(lower);
-    if(fmin>0.) bound=std::min(bound,left/(left+fmin*fmin));
-    if(fmax<0.) bound=std::min(bound,right/(right+fmax*fmax));
+    // On a band of intervals the near-pole self-energy equals the
+    // far-field residual at every root. Its square is bounded by the
+    // band's total residue times its contribution to 1/Z - 1.
+    const double mass = double(prefix[std::min(n,j+1)]-prefix[i ? i-1 : 0]+error);
+    if(fmin>0.) {
+        const double active=i==j ? left : mass;
+        bound=std::min(bound,active/(active+fmin*fmin));
+    }
+    if(fmax<0.) {
+        const double active=i==j ? right : mass;
+        bound=std::min(bound,active/(active+fmax*fmax));
+    }
     return std::min(1.,bound*(1.+1e-10)+1e-14);
 }
 
 static bool dominant_root(const double* poles,const double* residues,size_t count,
-                          double energy,double shift,double tol,double& root,double& weight,
+                          double energy,double shift,double tol,double guess,double& root,double& weight,
                           double& error,double& excluded,int& searched,double& bracket_lo,double& bracket_hi) {
     std::vector<std::pair<double,double>> entries;
     for(size_t k=0;k<count;++k) if(residues[k]>tol*tol/(100.*std::max<size_t>(1,count))) entries.emplace_back(poles[k],residues[k]);
@@ -206,35 +219,66 @@ static bool dominant_root(const double* poles,const double* residues,size_t coun
     const double center=energy+shift, radius=std::sqrt(double(prefix[n]))+1.;
     const double low=std::min(center,p.front())-radius, high=std::max(center,p.back())+radius;
     std::vector<Interval> intervals;
-    for(size_t i=0;i<=n;++i) {
-        double lo=i ? p[i-1] : low, hi=i<n ? p[i] : high;
-        intervals.push_back({weight_bound(p,r,prefix,i,lo,hi,center),lo,hi,i});
+    auto weaker = [](const Interval& a,const Interval& b) {
+        return a.bound != b.bound ? a.bound < b.bound : a.first > b.first;
+    };
+    auto push_band = [&](size_t i, size_t j) {
+        const double lo = i ? p[i-1] : low, hi = j<n ? p[j] : high;
+        const double bound = weight_bound(p,r,prefix,i,j,lo,hi,center);
+        intervals.push_back({bound,lo,hi,i,j});
+        std::push_heap(intervals.begin(),intervals.end(),weaker);
+    };
+    if(std::isfinite(guess) && low<guess && guess<high) {
+        const size_t k = std::upper_bound(p.begin(),p.end(),guess)-p.begin();
+        if(k) push_band(0,k-1);
+        if(k<n) push_band(k+1,n);
+        // Visit the previous geometry's candidate first, regardless of its
+        // current weight. All competing intervals remain in the search.
+        intervals.push_back({2., k ? p[k-1] : low, k<n ? p[k] : high, k, k});
+        std::push_heap(intervals.begin(),intervals.end(),weaker);
+    } else {
+        push_band(0,n);
     }
-    std::sort(intervals.begin(),intervals.end(),[](const Interval&a,const Interval&b){return a.bound>b.bound;});
     Equation eq{p.data(),r.data(),py::ssize_t(n),energy,shift,0.,1.};
     weight=0.;root=NAN;error=INFINITY;
     double unresolved=0.;
-    for(const auto& interval:intervals) {
+    while(!intervals.empty()) {
+        std::pop_heap(intervals.begin(), intervals.end(), weaker);
+        auto interval = intervals.back();
+        intervals.pop_back();
         if(interval.bound<=weight) {excluded=interval.bound;break;}
+        if(interval.first < interval.last) {
+            const size_t middle = interval.first+(interval.last-interval.first)/2;
+            push_band(interval.first,middle);
+            push_band(middle+1,interval.last);
+            continue;
+        }
+        // A seeded leaf has artificial queue priority only.
+        if(interval.bound>1.)
+            interval.bound=weight_bound(p,r,prefix,interval.first,interval.last,interval.lo,interval.hi,center);
         double lo=std::nextafter(interval.lo,interval.hi), hi=std::nextafter(interval.hi,interval.lo);
         double fl=eq.residual(lo), fh=eq.residual(hi);
         if(!(fl<=0. && fh>=0.)) {
             // An unresolved root closer to a pole than one ulp has vanishing weight.
-            const size_t i=interval.index;
+            const size_t i=interval.first;
             double upper=1.;
             if(fl>0. && i>0) upper=std::pow(lo-interval.lo,2)/r[i-1];
             if(fh<0. && i<n) upper=std::pow(hi-interval.hi,2)/r[i];
             unresolved=std::max(unresolved,std::min(upper,interval.bound));
             continue;
         }
-        double x=std::clamp(center,lo,hi), f=0.,slope=0.;
+        double x=(lo<guess && guess<hi) ? guess : ((lo<center && center<hi) ? center : .5*(lo+hi));
+        double f=0.,slope=0.;
         bool converged=false;
         for(int iteration=0;iteration<180;++iteration) {
             eq.evaluate(x,f,slope);
             if(std::abs(f)<=tol) {converged=true;break;}
             if(f<0.)lo=x;else hi=x;
-            double trial=x-f/slope, margin=.05*(hi-lo);
-            double next=trial>lo+margin && trial<hi-margin ? trial : .5*(lo+hi);
+            // A previous-frame root can be very close to the answer. Keep
+            // its small Newton step even when x is now a bracket endpoint.
+            double trial=x-f/slope;
+            double next=trial!=x && trial>lo && trial<hi && std::abs(trial-x)<.5*(hi-lo)
+                ? trial : .5*(lo+hi);
             if(next==x) break;
             x=next;
         }
@@ -257,7 +301,7 @@ static bool dominant_root(const double* poles,const double* residues,size_t coun
     return std::isfinite(root) && weight>0. && unresolved<=weight;
 }
 
-static py::tuple dominant(Array poles,Array residues,Array energies,Array shifts,int threads,double tol) {
+static py::tuple dominant(Array poles,Array residues,Array energies,Array shifts,int threads,double tol, std::optional<Array> guesses) {
     if(poles.ndim()!=1 || residues.ndim()!=2 || energies.ndim()!=1 || shifts.ndim()!=1
        || residues.shape(1)!=poles.size() || residues.shape(0)!=energies.size()
        || shifts.size()!=energies.size() || threads<1 || !std::isfinite(tol) || tol<=0.)
@@ -266,6 +310,9 @@ static py::tuple dominant(Array poles,Array residues,Array energies,Array shifts
     for(auto array:{poles,residues,energies,shifts}) for(py::ssize_t k=0;k<array.size();++k)
         if(!std::isfinite(array.data()[k])) throw std::invalid_argument("Nonfinite dominant-root input");
     for(py::ssize_t k=0;k<residues.size();++k) if(residues.data()[k]<0.) throw std::invalid_argument("Negative Dyson residue");
+    if(guesses && (guesses->ndim()!=1 || guesses->size()!=energies.size()))
+        throw std::invalid_argument("Dyson guesses must match the requested orbitals");
+    const double* hints=guesses ? guesses->data() : nullptr;
     auto n=energies.size();Array roots(n),weights(n),errors(n),excluded(n),brackets({n,py::ssize_t(2)});
     py::array_t<int> searched(n);std::vector<int> success(n);int used=1;
     {
@@ -278,7 +325,7 @@ static py::tuple dominant(Array poles,Array residues,Array energies,Array shifts
 #pragma omp for schedule(dynamic,1)
 #endif
             for(py::ssize_t i=0;i<n;++i) success[i]=dominant_root(poles.data(),residues.data()+i*poles.size(),
-                poles.size(),energies.data()[i],shifts.data()[i],tol,roots.mutable_data()[i],weights.mutable_data()[i],
+                poles.size(),energies.data()[i],shifts.data()[i],tol,hints ? hints[i] : NAN,roots.mutable_data()[i],weights.mutable_data()[i],
                 errors.mutable_data()[i],excluded.mutable_data()[i],searched.mutable_data()[i],
                 brackets.mutable_data()[2*i],brackets.mutable_data()[2*i+1]);
 #ifdef _OPENMP
@@ -291,7 +338,7 @@ static py::tuple dominant(Array poles,Array residues,Array energies,Array shifts
 
 PYBIND11_MODULE(_dyson, module) {
     module.def("dominant", &dominant, py::arg("poles"), py::arg("residues"), py::arg("energies"),
-               py::arg("shifts"), py::arg("threads")=1, py::arg("tol")=1e-9);
+               py::arg("shifts"), py::arg("threads")=1, py::arg("tol")=1e-9, py::arg("guesses")=py::none());
     module.doc() = "Dominant spectral Dyson poles and continuation references with orbital OpenMP";
     module.def("openmp_available", &openmp_available);
     module.def("solve", &solve, py::arg("poles"), py::arg("residues"), py::arg("energies"),

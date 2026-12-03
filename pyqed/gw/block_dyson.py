@@ -38,6 +38,81 @@ def _spectral_terms(energy, poles, couplings, no, group):
     return terms
 
 
+def augmented_operator(energy, poles, couplings, no, group, *, static_shift=None):
+    """Exact sparse real-symmetric linearization of a zero-width Dyson block.
+
+    The Schur complement is H_bare + 2 C.T (omega-D)^-1 C.
+    All auxiliary poles are retained, including satellites and dark states;
+    this constructs an operator and does not select one root per orbital.
+    Its primary-space eigenvector norm squared is the spectral weight.
+    No finite-eta real-part approximation or SRG regularization is made.
+    Adaptation of the upfolded GW formulation of Monino and Loos,
+    J. Chem. Phys. 156, 231101 (2022), doi:10.1063/5.0089317.
+    Sparse storage is linear in the number of poles for fixed block size.
+    """
+    from scipy.sparse import bmat, csc_matrix, diags
+    if any(np.iscomplexobj(x) for x in (energy,poles,couplings,static_shift) if x is not None):
+        raise NotImplementedError('Augmented Dyson currently requires real spectral factors.')
+    terms=_spectral_terms(energy,poles,couplings,no,group)
+    centers=np.concatenate([p for p,c in terms])
+    coupling=np.sqrt(2)*np.concatenate([c for p,c in terms])
+    bare=energy[np.ix_(group,group)].copy()
+    if static_shift is not None:bare+=static_shift[np.ix_(group,group)]
+    return bmat([[csc_matrix(bare),csc_matrix(coupling.T)],
+                 [csc_matrix(coupling),diags(centers,format='csc')]],format='csc')
+
+
+def solve_augmented(energy, poles, couplings, no, group, *, shift, nroots,
+                    static_shift=None, tol=1e-11):
+    """Resolve the zero-width poles nearest an explicit energy shift.
+
+    Returns eigenvalues and normalized *full* primary-plus-auxiliary vectors.
+    Squared primary norms are spectral weights, not a root-selection rule.
+    This is a local spectral solver, not a one-quasiparticle-per-orbital
+    reduction or a replacement for geometry/subspace transport. Dark poles
+    are retained. No finite-eta equation is used.
+
+    Uses the exact upfolded formulation documented in augmented_operator and
+    ARPACK shift-invert iteration with a small-block Schur inverse. Storage
+    is O(number_of_poles * (block_size + Krylov_dimension)); no dense
+    augmented matrix or sparse-LU fill-in is needed. A shift on an auxiliary
+    pole or an unconverged eigenpair raises; there is no solver fallback.
+    """
+    matrix=augmented_operator(energy,poles,couplings,no,group,static_shift=static_shift)
+    return _solve_augmented_operator(matrix,len(group),shift=shift,nroots=nroots,tol=tol)
+
+
+def _solve_augmented_operator(matrix, n, *, shift, nroots, tol=1e-11):
+    """Shared Schur-inverse solve for a primary block and diagonal auxiliaries."""
+    from scipy.linalg import lu_factor, lu_solve
+    from scipy.sparse.linalg import LinearOperator, eigsh
+    if not np.isfinite(shift) or not np.isfinite(tol) or tol<=0:
+        raise ValueError('Require a finite shift and positive tolerance.')
+    size=matrix.shape[0]
+    if isinstance(nroots,bool) or not isinstance(nroots,(int,np.integer)) or not 0<nroots<size-1:
+        raise ValueError('Require 0 < nroots < augmented dimension - 1.')
+    coupling=matrix[n:,:n].toarray();den=matrix.diagonal()[n:]-shift
+    if np.min(abs(den))<1e-12:
+        raise ValueError('Augmented spectral shift meets an auxiliary pole.')
+    weighted=coupling/den[:,None]
+    schur=matrix[:n,:n].toarray()-shift*np.eye(n)-coupling.T@weighted
+    if np.linalg.cond(schur)>1e14:
+        raise ValueError('Augmented shift-invert block is singular.')
+    factor=lu_factor(schur)
+    def invert(x):
+        primary=lu_solve(factor,x[:n]-weighted.T@x[n:])
+        return np.r_[primary,(x[n:]-coupling@primary)/den]
+    inverse=LinearOperator(matrix.shape,matvec=invert,dtype=float)
+    start=np.random.default_rng(0).normal(size=size)
+    roots,vectors=eigsh(matrix,k=nroots,sigma=shift,which='LM',OPinv=inverse,
+                        tol=tol,v0=start)
+    order=np.argsort(roots);roots=roots[order];vectors=vectors[:,order]
+    residual=np.linalg.norm(matrix@vectors-vectors*roots,axis=0)
+    if np.max(residual)>max(10*tol,1e-10):
+        raise RuntimeError('Augmented Dyson eigenpair residual exceeds tolerance.')
+    return roots,vectors
+
+
 def _spectral_block(energy, poles, couplings, no, group, eta=0.):
     """Reuse the full internal spectrum; never build an arrowhead matrix."""
     terms=_spectral_terms(energy,poles,couplings,no,group)
@@ -56,6 +131,17 @@ def _spectral_block(energy, poles, couplings, no, group, eta=0.):
         evaluate.spectral=(np.concatenate([p for p,c in terms]),
                            np.sqrt(2)*np.concatenate([c for p,c in terms]))
     return evaluate
+
+
+def transport_operator(operator, rotation):
+    """Rotate a real Dyson block, retaining its zero-width spectral metadata."""
+    def transported(w):
+        h,hw=operator(w)
+        return rotation.T@h@rotation,rotation.T@hw@rotation
+    if hasattr(operator,'spectral'):
+        centers,couplings=operator.spectral
+        transported.spectral=(centers,couplings@rotation)
+    return transported
 
 
 def solve_block(energy, poles, couplings, no, group, seeds, *,
@@ -244,3 +330,121 @@ def prepare(bse, tolerance):
     bse.excitation_energies=None
     bse.clear_derivative_cache()
     return bse
+
+
+class RootTrackingError(ValueError):
+    """A selected positive-residue Dyson branch cannot be continued safely."""
+
+
+def continue_block(left, right, roots, vectors):
+    """Continue Dyson eigenpairs between two aligned endpoint operators.
+
+    Adaptation of implicit-function predictor/corrector continuation for
+    H(omega,t)=(1-t) H_left(omega)+t H_right(omega). Endpoint operators include
+    the complete static shift and correlation self-energy. The interpolation
+    is a numerical branch-identification path, not an intermediate-geometry
+    electronic calculation. Geometry-step convergence must be checked.
+    Degenerate roots are split by the projected perturbation/residue metric;
+    returning to a degenerate eigenvalue preserves the transported subspace.
+    When both endpoints expose zero-width spectral factors, capture includes
+    auxiliary amplitudes in the doubled-space realization of this homotopy.
+    Primary orbital overlap alone cannot distinguish nearby satellites.
+    A branch becoming dark cannot be retained as a normalized primary root;
+    keep its full augmented spectral subspace instead. The doubled space is
+    a numerical realization, not an auxiliary gauge match across geometries.
+    Roots, Euclidean-normalized vectors and positive residues are followed;
+    a fold, ambiguous branch, or dependent vectors raises. No fresh root
+    search, satellite substitution, or linearized-GW fallback is performed.
+    See Allgower and Georg, Numerical Continuation Methods (Springer, 1990),
+    doi:10.1007/978-3-642-61257-2, for predictor/corrector continuation.
+    """
+    from scipy.linalg import eigh
+    roots=np.array(roots,dtype=float,copy=True)
+    vectors=np.array(vectors,dtype=float,copy=True)
+    identity=np.eye(len(roots));t=0.;step=.125;accepted=0;rejected=0
+    min_den=np.inf;min_capture=1.;max_residual=0.;reason=''
+    spectral=hasattr(left,'spectral') and hasattr(right,'spectral')
+    def embedded(w,u,fraction):
+        parts=[u]
+        for endpoint,weight in [(left,1-fraction),(right,fraction)]:
+            centers,couplings=endpoint.spectral
+            # The doubled auxiliary space realizes the operator homotopy
+            # exactly; no cross-geometry auxiliary gauge is assumed.
+            parts.append(np.sqrt(weight)*(couplings@u)/(w-centers)
+                         if weight else np.zeros(len(centers)))
+        state=np.concatenate(parts)
+        return state/np.linalg.norm(state)
+    def operator(w, fraction):
+        if spectral and any(np.min(abs(w-op.spectral[0]))<1e-12 for op in (left,right)):
+            raise RootTrackingError('Dyson branch reaches an auxiliary pole; '
+                                    'retain the full spectral subspace instead of substituting a root.')
+        a,aw=left(w);b,bw=right(w)
+        return (1-fraction)*a+fraction*b,(1-fraction)*aw+fraction*bw,b-a
+    while t<1:
+        if accepted+rejected>2000:
+            raise RootTrackingError('Dyson continuation exceeded its step budget.')
+        dt=min(step,1-t);basis=vectors.copy()
+        # At an exact degeneracy, only the whole root subspace has an identity.
+        unused=set(range(len(roots)))
+        while unused:
+            i=min(unused);group=sorted(j for j in unused if abs(roots[j]-roots[i])<1e-10)
+            unused.difference_update(group)
+            if len(group)>1:
+                w=float(np.mean(roots[group]));_,slope,change=operator(w,t)
+                v=basis[:,group]
+                try:
+                    _,rotation=eigh(v.T@change@v,v.T@(identity-slope)@v)
+                except np.linalg.LinAlgError as error:
+                    raise RootTrackingError('Degenerate Dyson residue metric is not positive.') from error
+                v=v@rotation;basis[:,group]=v/np.linalg.norm(v,axis=0)
+        new_roots=[];new_vectors=[];denominators=[];captures=[];errors=[]
+        valid=True
+        for w,u in zip(roots,basis.T):
+            _,slope,change=operator(w,t);den=1-u@slope@u
+            if den<=1e-6:
+                raise RootTrackingError(f'Dyson branch reaches a residue singularity at t={t:.8g}.')
+            predictor=w+dt*(u@change@u)/den
+            omega=predictor
+            for iteration in range(24):
+                matrix,slope,_=operator(omega,t+dt)
+                value,v=_select_eigenpair(matrix,u,degenerate_tolerance=1e-10)
+                residual=value-omega;den=1-v@slope@v
+                if den<=1e-6:
+                    reason='nonpositive or singular residue';valid=False;break
+                if abs(residual)<2e-12:break
+                correction=residual/den
+                if abs(correction)>max(.002,2*abs(predictor-w)):
+                    reason='corrector left the predicted root neighborhood';valid=False;break
+                omega+=correction
+            else:
+                reason='local corrector did not converge';valid=False
+            if not valid:break
+            capture=abs(u@v)
+            if spectral:
+                capture=min(capture,abs(embedded(w,u,t)@embedded(omega,v,t+dt)))
+            if capture<.95 or abs(omega-predictor)>max(2e-6,.2*abs(predictor-w)):
+                reason='root capture or predictor accuracy failed';valid=False;break
+            error=float(np.linalg.norm(matrix@v-omega*v))
+            if error>1e-10:
+                reason='full eigenpair residual failed';valid=False;break
+            new_roots.append(omega);new_vectors.append(v*np.sign(u@v))
+            denominators.append(den);captures.append(capture)
+            errors.append(error)
+        if valid:
+            candidate=np.column_stack(new_vectors)
+            if np.linalg.cond(candidate)>1e6:
+                valid=False;reason='continued roots lost independent vectors'
+        if not valid:
+            rejected+=1;step=dt/2
+            if step<2**-18:
+                raise RootTrackingError(f'Dyson branch tracking failed near t={t:.8g}: {reason}. '
+                                        'Reduce the geometry step; do not substitute another root.')
+            continue
+        roots=np.asarray(new_roots);vectors=candidate;t=min(1.,t+dt);accepted+=1
+        min_den=min(min_den,min(denominators));min_capture=min(min_capture,min(captures))
+        max_residual=max(max_residual,max(errors));step=min(.25,dt*1.5)
+    return roots,vectors,dict(steps=accepted,rejected_steps=rejected,
+                              minimum_residue_denominator=float(min_den),
+                              minimum_vector_capture=float(min_capture),
+                              spectral_capture_checked=spectral,
+                              maximum_residual=float(max_residual))

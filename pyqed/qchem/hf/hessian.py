@@ -97,13 +97,27 @@ def _eri_veff(eri, dm, *index):
     return _veff_from_eri(block, dm)
 
 
-def _fitted_orbital_matrix(factors, co, cv, hybrid):
+def _fitted_orbital_matrix(factors, co, cv, hybrid, *, mo_factors=None):
     """Occupied–virtual response to J - hybrid K/2, in auxiliary blocks."""
     from ..basis import PackedRIFactors, mo_pair_factors
 
-    size = co.shape[1] * cv.shape[1]
+    no, nv = co.shape[1], cv.shape[1]
+    size = no * nv
+    if mo_factors is not None:
+        # GW already has the factors in this occupied-first orbital frame.
+        rank = len(mo_factors)
+        vo = mo_factors[:, no:, :no].reshape(rank, size)
+        coulomb = vo.T @ vo
+        response = 4 * coulomb
+        if hybrid:
+            blocks = response.reshape(nv, no, nv, no)
+            blocks -= hybrid * coulomb.reshape(nv, no, nv, no).swapaxes(1, 3)
+            vv = mo_factors[:, no:, no:].reshape(rank, nv*nv)
+            oo = mo_factors[:, :no, :no].reshape(rank, no*no)
+            blocks -= hybrid * (vv.T @ oo).reshape(nv, nv, no, no).swapaxes(1, 2)
+        return response
     matrix = np.zeros((size, size))
-    blocks = matrix.reshape(cv.shape[1], co.shape[1], cv.shape[1], co.shape[1])
+    blocks = matrix.reshape(nv, no, nv, no)
     rows = factors.pair_factors if isinstance(factors, PackedRIFactors) else factors
     for start in range(0, len(rows), 32):
         block = rows[start:start + 32]
@@ -260,30 +274,19 @@ class RHFHessian:
         dm = 2*(c1@cocc.T+cocc@c1.transpose(0,2,1))
         return result,dm
 
-    def _build_cphf_matrix(self, mo_coeff, cocc, occidx, viridx, e_occ, e_vir):
+    def _build_cphf_matrix(self, mo_coeff, cocc, occidx, viridx, e_occ, e_vir, *, mo_factors=None):
         nocc = occidx.size
         nvir = viridx.size
         nvar = nvir * nocc
-        amat = np.zeros((nvar, nvar), dtype=float)
         factors = getattr(self.base, 'eri_factors', None)
         if factors is None:
             factors = getattr(self.mol, 'eri_factors', None)
         if factors is not None:
-            from ..basis import PackedRIFactors, mo_pair_factors
-            cv = mo_coeff[:, viridx]
-            matrix = amat.reshape(nvir,nocc,nvir,nocc)
-            for start in range(0,len(factors),32):
-                block = (factors.pair_factors[start:start+32]
-                         if isinstance(factors,PackedRIFactors) else factors[start:start+32])
-                vo = mo_pair_factors(block,cv,cocc)
-                vv = mo_pair_factors(block,cv,cv)
-                oo = mo_pair_factors(block,cocc,cocc)
-                pairs = vo.reshape(len(vo),nvar)
-                amat -= 4*(pairs.T@pairs)
-                matrix += np.einsum('Pab,Pij->aibj',vv,oo,optimize=True)
-                matrix += np.einsum('Paj,Pbi->aibj',vo,vo,optimize=True)
+            amat = -_fitted_orbital_matrix(factors, cocc, mo_coeff[:, viridx], 1.0,
+                                           mo_factors=mo_factors)
             amat.flat[::nvar+1] += (e_occ[None,:]-e_vir[:,None]).ravel()
             return amat
+        amat = np.zeros((nvar, nvar), dtype=float)
         for col, (bpos, j) in enumerate(np.ndindex(nvir, nocc)):
             trial = np.zeros((mo_coeff.shape[1], nocc), dtype=float)
             trial[viridx[bpos], j] = 1.0

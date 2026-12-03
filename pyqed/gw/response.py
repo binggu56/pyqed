@@ -217,7 +217,7 @@ def _contract(expression, *args):
     active = [(i, a) for i, a in enumerate(args) if isinstance(a, _Jet)]
     values = [a.v if isinstance(a, _Jet) else np.asarray(a) for a in args]
     diagonal = {}
-    def evaluate(replacements):
+    def evaluate(replacements, batch_operand=None):
         operands = values.copy()
         changed = {i for i, _ in replacements}
         for i, value in replacements:
@@ -242,16 +242,27 @@ def _contract(expression, *args):
             terms[i] = keep
             terms = [labels.replace(remove, keep) for labels in terms]
             output = output.replace(remove, keep)
+        if batch_operand is not None:
+            terms[batch_operand] = '...' + terms[batch_operand]
+            output = '...' + output
         return np.einsum(','.join(terms)+'->'+output, *operands, optimize=True)
     def first_response():
         value = reference_value('value', lambda: evaluate([]))
-        first = np.zeros((n,) + value.shape)
+        first = np.zeros((n,) + value.shape, dtype=np.result_type(value, *[a.d for _, a in active]))
         for i, a in active:
-            for x in range(n):
-                first[x] += evaluate([(i,a.d[x])])
+            if jet.h is None and n > 1:
+                # The other operands are fixed across directions. Limit the
+                # additional batched contraction scratch for large tensors.
+                width = max(1, (16 << 20) // max(1, value.nbytes, *(v.nbytes for v in values)))
+                for start in range(0, n, width):
+                    rows = slice(start, start+width)
+                    first[rows] += evaluate([(i, a.d[rows])], batch_operand=i)
+            else:
+                for x in range(n):
+                    first[x] += evaluate([(i,a.d[x])])
         return value, first
     value, first = _cached_first('contract:' + expression, first_response)
-    second = None if jet.h is None else np.zeros(_second_shape(n) + value.shape)
+    second = None if jet.h is None else np.zeros(_second_shape(n) + value.shape, dtype=first.dtype)
     if second is not None:
         for position, (i, a) in enumerate(active):
             for row,col,x,y in _second_entries(n):
@@ -309,25 +320,45 @@ def _veff(integrals, density, factorized):
     return j - .5*k
 
 
-def _factor_response(mol, modes, order=2, cache=None):
+def _surface_mo_factors(factors, coefficients):
+    """Transform symmetric real factors and their first derivatives to the MO basis."""
+    c = coefficients.v
+    half = reference_value('factor_times_coefficients', lambda: factors.v @ c)
+    value = reference_value('mo_factors', lambda: c.T @ half)
+    first = np.empty((factors.n,) + value.shape, dtype=value.dtype)
+    for out, df, dc in zip(first, factors.d, coefficients.d):
+        orbital = dc.T @ half
+        np.matmul(c.T, df @ c, out=out)
+        out += orbital
+        out += orbital.swapaxes(-1, -2)
+    return _FirstJet(value, first)
+
+
+def _factor_response(mol, modes, order=2, cache=None, first_columns=None, *, surface_only=False):
     from pyqed.qchem.hf.factor_curvature import FactorCurvature
     fc = reference_value('factor_curvature', lambda: FactorCurvature(mol, prepare_first=False))
     n = len(modes)
     supports = [np.flatnonzero(mode) for mode in modes]
+    cached = read(cache.get('factor_first')) if cache is not None else None
+    # Project all first directions in this memory-bounded block in one shell pass.
+    if fc.cd and order == 1 and n > 1 and cached is None and first_columns is None:
+        first_columns = fc.integral_response._cd_columns(modes, order=1)
     def integrals(x, y=None, packed=False):
         if fc.cd:
             from pyqed.qchem.basis import _pair_factors_to_full
             directions = modes[[x]] if y is None or x == y else modes[[x,y]]
             from .response_storage import _pair_columns, _first_columns
             saved = _pair_columns.get() if y is not None else (_first_columns.get() if n == 1 else None)
-            if saved is None:
+            if y is None and first_columns is not None:
+                columns = first_columns[x]
+            elif saved is None:
                 columns = fc.integral_response._cd_columns(
                     directions, order=1 if y is None else 2, pair=1 if y is not None and x != y else -1)
                 columns = columns[0] if y is None else columns[0, 0]
             else:
                 columns = read(saved)
-            metric = columns[:,fc.pivots]
-            return (columns if packed else _pair_factors_to_full(columns,fc.source.shape[1]).reshape(len(metric),-1)), metric
+            metric = columns[:,fc.pivots] if y is not None else None
+            return (columns if packed else _pair_factors_to_full(columns,fc.source.shape[1]).reshape(len(columns),-1)), metric
         v = np.zeros((len(fc.root),fc.factors[0].size))
         m = np.zeros_like(fc.root)
         for a in supports[x]:
@@ -337,7 +368,6 @@ def _factor_response(mol, modes, order=2, cache=None):
                 v += scale*vi
                 m += scale*mi
         return v,m
-    cached = read(cache.get('factor_first')) if cache is not None else None
     l1, b1 = ([], []) if cached is None else cached
     for x in (range(n) if cached is None else ()):
         v,m = integrals(x, packed=fc.cd)
@@ -347,33 +377,50 @@ def _factor_response(mol, modes, order=2, cache=None):
             from scipy.linalg.blas import get_blas_funcs
             data = mol._cd_factor_data
             base = _as_ri_pair_factors(data['factors'], data['nao'])
-            connection, b = _cholesky_factor_response(fc.root, base, v, m)
+            connection, b = _cholesky_factor_response(fc.root, base, v, pivots=fc.pivots)
+            if surface_only:
+                b1.append(b)
+                continue
             l = get_blas_funcs('trmm', (fc.root, connection))(
                 1., fc.root, connection, lower=True)
             del connection
-            b1.append(_pair_factors_to_full(b, data['nao']).reshape(len(l), -1))
+            b1.append(b)
         else:
             l = fc.root_derivative(m)
             b1.append(fc.solve(v-l@fc.factors.reshape(len(l),-1)))
         l1.append(l)
     if cache is not None:
-        if 'factor_first' not in cache:
+        if not surface_only and 'factor_first' not in cache:
             cache['factor_first'] = keep((l1, b1))
+    def molecular(b):
+        if fc.cd:
+            from pyqed.qchem.basis import _pair_factors_to_full
+            b = _pair_factors_to_full(b, mol._cd_factor_data['nao'])
+        return fc.molecular(b.reshape(fc.factors.shape))
     if order == 1:
-        return _FirstJet(fc.molecular(fc.factors),
-                         np.array([fc.molecular(b.reshape(fc.factors.shape)) for b in b1]))
+        return _FirstJet(fc.molecular(fc.factors), np.array([molecular(b) for b in b1]))
     b2 = np.empty(_second_shape(n)+fc.molecular(fc.factors).shape)
     for row,col,x,y in _second_entries(n):
         if not _mixed_response.get() and y > x:
             continue
-        v,m = integrals(x,y)
-        l = fc.root_derivative(m-l1[x]@l1[y].T-l1[y]@l1[x].T)
-        b = fc.solve(v-l@fc.factors.reshape(len(l),-1)-l1[x]@b1[y]-l1[y]@b1[x])
-        b2[row,col] = fc.molecular(b.reshape(fc.factors.shape))
+        v,m = integrals(x,y,packed=fc.cd)
+        metric = m-l1[x]@l1[y].T-l1[y]@l1[x].T
+        if fc.cd:
+            from pyqed.qchem.basis import _as_ri_pair_factors
+            from pyqed.qchem.eri_response import _cholesky_factor_response
+            from scipy.linalg.blas import get_blas_funcs
+            trmm = get_blas_funcs('trmm', (fc.root, v))
+            columns = v-trmm(1., l1[x], b1[y], lower=True)-trmm(1., l1[y], b1[x], lower=True)
+            _, b = _cholesky_factor_response(fc.root,
+                _as_ri_pair_factors(mol._cd_factor_data['factors'], mol._cd_factor_data['nao']), columns, metric)
+        else:
+            l = fc.root_derivative(metric)
+            b = fc.solve(v-l@fc.factors.reshape(len(l),-1)-l1[x]@b1[y]-l1[y]@b1[x])
+        b2[row,col] = molecular(b)
         if not _mixed_response.get():
             b2[col,row] = b2[row,col]
     return _Jet(fc.molecular(fc.factors),
-                np.array([fc.molecular(b.reshape(fc.factors.shape)) for b in b1]),b2)
+                np.array([molecular(b) for b in b1]),b2)
 
 
 @_response_stage
@@ -438,7 +485,7 @@ def _response_key(bse, modes, backend, groups):
     return digest.digest()
 
 
-def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=None):
+def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=None, surface_only=False, first_columns=None, device="cpu", one_electron=None):
     from pyqed.qchem.basis_derivatives import (
         directional_one_electron_derivatives as one,
         directional_eri_derivatives as two)
@@ -455,7 +502,7 @@ def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=
     bse._first_response_cache = None
     def first_integral(name, compute):
         if name not in cache:
-            cache[name] = keep(compute())
+            cache[name] = keep(one_electron[name] if one_electron is not None and name in one_electron else compute())
         return read(cache[name])
     jet = _FirstJet if order == 1 else _Jet
     def make(value, first, second):
@@ -469,7 +516,7 @@ def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=
     s2 = curvature(lambda: one(mol,modes,'overlap',order=2,backend=integral_backend)) if order == 2 else None
     factorized = getattr(mol,'eri_factors',None) is not None
     if factorized:
-        integrals = _factor_response(mol,modes,order,cache)
+        integrals = _factor_response(mol, modes, order, cache, first_columns, surface_only=surface_only)
     else:
         from pyqed.qchem.tddft import _dense_eri
         integrals = make(_dense_eri(mol), first_integral('eri', lambda: two(mol,modes,order=1,backend=integral_backend)),
@@ -490,7 +537,12 @@ def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=
         return h+jk+vxc, jk, exc, -.5*(1-mf.hyb)*k-vxc
 
     driver._require_scf()
+    if orbital_solver is None:
+        from pyqed.qchem.orbital_response import OrbitalResponse
+        pairs = bse._pair_factors if surface_only and factorized else None
+        orbital_solver = reference_value('orbital_response_solver', lambda: OrbitalResponse.rhf(mf, mo_factors=pairs))
     density = jet.constant(mf.make_rdm1(),n)
+    relaxed_fock = None
     if 'orbital_first' in cache:
         first, mask, e1 = read(cache['orbital_first'])
     else:
@@ -499,23 +551,19 @@ def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=
             explicit.d,s1,orbital_solver=orbital_solver)
         mask,e1 = orbital_first(first,groups)
         cache['orbital_first'] = keep((first, mask, e1))
+        if surface_only:
+            # CPHF already assembled the relaxed AO Fock derivative for every mode.
+            relaxed_fock = _FirstJet(explicit.v, first['fock_total_ao'])
     density.d = first['density_response']
     # General derivative workspaces retain first-order contractions for a later Hessian.
     if hybrid and order == 2:
         explicit = hybrid_terms(density)[0]
-    elif not hybrid:
+    elif not hybrid and not surface_only:
         with _response_scope(cache.setdefault('explicit_fock', {}), 'explicit_fock'):
             explicit = h + _veff(integrals,density,factorized)
     if order == 2:
-        from scipy.linalg import lu_factor, lu_solve
-        def prepare_solver():
-            return lu_factor(driver._build_cphf_matrix(
-                first['mo_coeff'], first['cocc'], first['occidx'], first['viridx'],
-                first['e_occ'], first['mo_energy'][first['viridx']]))
-        second_solver = None
-        if len(first['viridx']):
-            factors = driver.factor if hybrid else reference_value('orbital_response_lu', prepare_solver)
-            second_solver = lambda rhs: lu_solve(factors, rhs)
+        from scipy.linalg import lu_solve
+        second_solver = lambda rhs: lu_solve(orbital_solver.factor, rhs)
         second = driver._second_order_mo_response_data(first,explicit.h,s2,
                         pair=(0,1) if _mixed_response.get() else None,
                         orbital_solver=second_solver)
@@ -531,7 +579,7 @@ def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=
         if hybrid:
             shift = _contract("pi,pq,qj->ij", coefficients, shift, coefficients)
         else:
-            fock = h + _veff(integrals,density,factorized)
+            fock = relaxed_fock if relaxed_fock is not None else h + _veff(integrals,density,factorized)
         energy = _contract('pi,pq,qj->ij',coefficients,fock,coefficients)
         energy.v = np.diag(mf.mo_energy)
         energy.d = energy.d * mask
@@ -540,7 +588,12 @@ def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=
         electronic = (_contract('pq,pq->',density,h+.5*jk) + exc if hybrid
                       else .5*_contract('pq,pq->',density,h+fock))
         ground = electronic + _nuclear(mol,modes,order)
-        if factorized:
+        if device == 'cuda':
+            from .surface_contractions import cuda_response
+            mo_integrals = cuda_response(integrals, coefficients, energy, bse.nocc)
+        elif factorized and surface_only:
+            mo_integrals = _surface_mo_factors(integrals, coefficients)
+        elif factorized:
             half = _contract('Ppq,pi->Piq',integrals,coefficients)
             mo_integrals = _contract('Piq,qj->Pij',half,coefficients)
         else:
@@ -550,43 +603,75 @@ def _reference_response(bse, modes, backend, groups, order=2, *, orbital_solver=
     return energy, mo_integrals, ground, factorized, shift if hybrid else None
 
 
+def _tda_nac(bse, ids, modes, f, include_ground, densities=None):
+    from pyqed.qchem.basis_derivatives import one_index_one_electron_derivatives
+
+    c = bse.mo_coeff
+    dc = read(bse._first_response_cache['coefficients'])
+    ket = one_index_one_electron_derivatives(bse.mol, index='ket', directions=modes,
+                                             backend='native')
+    connection = c.T @ (ket @ c + bse._scf.get_ovlp() @ dc)
+    no = bse.nocc
+    x = bse.x[:, ids].reshape(no, c.shape[1]-no, len(ids))
+    gaps = bse.e[ids][None, :] - bse.e[ids][:, None]
+    np.fill_diagonal(gaps, 1.)
+    excited = f / gaps[:, :, None]
+    # A singly excited determinant carries a virtual electron and an occupied hole.
+    excited += np.einsum('iap,kab,ibq->pqk', x, connection[:, no:, no:], x, optimize=True)
+    excited -= np.einsum('iap,kji,jaq->pqk', x, connection[:, :no, :no], x, optimize=True)
+    if densities is not None:
+        rows, cols = np.triu_indices(len(ids), 1)
+        correction = np.einsum('pij,kij->pk', densities[:, no:, :no].transpose(0, 2, 1)
+                               - densities[:, :no, no:], connection[:, :no, no:])
+        excited[rows, cols] += correction
+        excited[cols, rows] -= correction
+    excited = .5*(excited-excited.swapaxes(0, 1))
+    if not include_ground:
+        return excited
+    result = np.zeros((len(ids)+1, len(ids)+1, len(modes)))
+    result[1:, 1:] = excited
+    result[0, 1:] = np.sqrt(2.)*np.einsum('iap,kia->pk', x, connection[:, :no, no:])
+    result[1:, 0] = -result[0, 1:]
+    return result
+
+
 def _derivatives(bse, state_ids=None, modes=None, frame=None,
-                       backend='auto', max_memory=None, degeneracy_tol=1e-7, order=2, _bounded=False, hessian_method='polarization', matrix_first=False):
+                       backend='auto', max_memory=None, degeneracy_tol=1e-7, order=2, _bounded=False, hessian_method='polarization', matrix_first=False, nac_ground=None, nac_method="pwa", _cd_columns=None, device="cpu", _one_electron=None):
     """Implementation of the public BSE derivative interface."""
     from pyqed.qchem.geometric import _as_cartesian_mode_matrix
     if hessian_method not in ('mixed', 'polarization'):
         raise ValueError('Hessian method must be mixed or polarization.')
-    from .subspace_response import orbital_groups, screening, quasiparticles, blocks
+    from .subspace_response import orbital_groups, screening, quasiparticles, blocks, _surface_coulomb
     mf, mol, gw = bse._scf,bse.mol,bse.gw
     block_model = getattr(bse, 'qp_blocks', None)
     if frame is None: frame = 'projected' if block_model is not None else 'relaxed'
     if frame not in ('relaxed', 'projected') or (frame == 'projected') != (block_model is not None):
         raise ValueError("Use frame='projected' for a prepared block-Dyson reference, otherwise frame='relaxed'.")
     if not getattr(mf,'converged',False) or bse.e is None:
-        raise ValueError('Converged RHF and completed BSE/TDA excitations are required.')
+        raise ValueError('Converged mean field and completed BSE/TDA excitations are required.')
     if bse.info is not None and not bse.info.get('converged',True):
         raise ValueError('BSE/TDA did not converge; converge excitations before requesting analytic response.')
-    if hasattr(mf,'xc') and block_model is None:
-        raise NotImplementedError('PBE0 requires a projected block reference.')
+    if hasattr(mf, 'xc') and (block_model is None or nac_ground is not None):
+        raise NotImplementedError('Hybrid vibronic response requires a projected block-Dyson reference.')
     if gw is None or getattr(gw,'method',None) != 'g0w0' or bse.screening != 'TDH':
-        raise NotImplementedError('Analytic molecular response requires RHF G0W0 with TDH screening.')
+        raise NotImplementedError('Analytic molecular response requires G0W0 with TDH screening.')
     if gw.freq_int != 'exact' or bse.orbital_window is not None:
         raise NotImplementedError('Analytic response requires exact spectral GW and the full orbital space.')
     if not hasattr(mol,'natom') or getattr(mf,'density_fit',False):
-        raise NotImplementedError('Use a builtin molecular RHF reference, with native RI/CD or exact integrals.')
+        raise NotImplementedError('Use a builtin molecular mean-field reference, with native RI/CD or exact integrals.')
     if np.iscomplexobj(mf.mo_coeff) or not np.all(np.isin(mf.mo_occ,[0,2])):
-        raise NotImplementedError('Analytic response requires real closed-shell RHF orbitals.')
+        raise NotImplementedError('Analytic response requires real closed-shell orbitals.')
     if not np.allclose(mf.mo_coeff,bse.mo_coeff,atol=1e-12,rtol=0):
-        raise ValueError('BSE and RHF orbital frames differ.')
+        raise ValueError('BSE and mean-field orbital frames differ.')
     energies = np.asarray(mf.mo_energy)
     if not np.isfinite(degeneracy_tol) or degeneracy_tol <= 0:
         raise ValueError('degeneracy_tol must be positive Hartree.')
     if energies[bse.nocc]-energies[bse.nocc-1] < degeneracy_tol:
         raise ValueError('Occupied and virtual subspaces must be separated by a gap.')
-    groups = ([np.arange(bse.nocc), np.arange(bse.nocc,len(energies))] if block_model is not None
+    groups = ((np.arange(bse.nocc), np.arange(bse.nocc,len(energies))) if block_model is not None
               else orbital_groups(energies,bse.nocc,degeneracy_tol))
     if not np.allclose(gw.e_mf[::2],energies,atol=1e-12,rtol=0):
-        raise ValueError('GW and RHF starting energies differ.')
+        raise ValueError('GW and mean-field starting energies differ.')
     if not np.allclose(bse.e_qp,gw.e_qp,atol=1e-12,rtol=0):
         raise ValueError('BSE must use the converged GW quasiparticle energies.')
     cartesian = modes is None
@@ -608,6 +693,52 @@ def _derivatives(bse, state_ids=None, modes=None, frame=None,
     budget = bse.max_memory if max_memory is None else max_memory
     if not np.isfinite(budget) or budget <= 0:
         raise ValueError('max_memory must be positive MB.')
+    if nac_method != "pwa":
+        pair_count = len(ids)*(len(ids)-1)//2
+        # The cached pair densities remain live through the contraction of each direction block.
+        budget -= 8*pair_count*nmo*nmo/1e6
+        if budget <= 0:
+            raise MemoryError("GW/TDA pair densities exceed max_memory.")
+    if nac_ground is not None and n > 1 and estimate > budget*1e6:
+        from .response_storage import ResponseStore, mapped_reads, reference_scope
+        width = max(1, int(budget*1e6 / (estimate/(1+n))) - 1)
+        chunks, reference = [], {}
+        store = ResponseStore()
+        # A packed CD column needs much less memory than a GW response direction.
+        # Use spare memory for a wider integral pass across several response blocks.
+        column_width = width
+        cd = getattr(mol, '_cd_factor_data', None)
+        if cd is not None:
+            column_bytes = 8 * len(cd['pivots']) * cd['nao'] * (cd['nao'] + 1) // 2
+            spare = max(0, budget*1e6 - (1+width)*estimate/(1+n))
+            column_width += width * int(spare // max(1, width*column_bytes))
+        integrals = None
+        if column_width > width:
+            from pyqed.qchem.eri_response import CoulombIntegrals
+            integrals = CoulombIntegrals(mol)
+        with mapped_reads(min(budget*1e6/4, 512*1024**2)):
+            for start in range(0, n, column_width):
+                batch = modes[start:start+column_width]
+                columns = integrals._cd_columns(batch, order=1) if integrals is not None else None
+                # One shell pass also supplies hcore and overlap for all these blocks.
+                one_electron = {}
+                if columns is not None and len(batch) > width:
+                    remaining = spare - (len(batch)-width)*column_bytes
+                    if 3*len(batch)*nao**2*8 <= remaining:
+                        from pyqed.qchem.basis_derivatives import directional_one_electron_derivatives
+                        for name in ('hcore', 'overlap'):
+                            one_electron[name] = directional_one_electron_derivatives(
+                                mol, batch, name, order=1, backend='native' if backend == 'auto' else backend)
+                for i in range(0, len(batch), width):
+                    with reference_scope(reference, store):
+                        chunks.append(_derivatives(bse, ids, batch[i:i+width], backend=backend,
+                                                   max_memory=max_memory, degeneracy_tol=degeneracy_tol,
+                                                   order=1, matrix_first=True, nac_ground=nac_ground, nac_method=nac_method,
+                                                   _cd_columns=None if columns is None else columns[i:i+width], device=device,
+                                                   _one_electron={k:v[i:i+width] for k,v in one_electron.items()}))
+                del columns, one_electron
+        outputs = tuple(np.concatenate(parts, axis=-1) for parts in zip(*chunks))
+        return tuple(a.reshape(*a.shape[:-1], mol.natom, 3) for a in outputs) if cartesian else outputs
     if _bounded or matrix_first:
         # One second block and one/two first directions are live. Retained
         # intermediates use disk mappings; this is a working-memory estimate.
@@ -615,24 +746,36 @@ def _derivatives(bse, state_ids=None, modes=None, frame=None,
         if estimate > budget*1e6:
             raise MemoryError(f'One directional BSE response needs approximately {estimate/1e6:.1f} MB; '
                               f'max_memory is {budget:g} MB.')
-    elif estimate > budget*1e6 or 'directions' in (getattr(bse, '_first_response_cache', None) or {}):
+    elif not matrix_first and (estimate > budget*1e6 or 'directions' in (getattr(bse, '_first_response_cache', None) or {})):
         from .response_storage import directional_derivatives
-        result = directional_derivatives(bse, ids, modes, backend, groups, budget, degeneracy_tol, order, method=hessian_method)
+        result = directional_derivatives(bse, ids, modes, backend, groups, budget, degeneracy_tol, order, method=hessian_method, frame=frame)
         if cartesian and order == 2:
             f,g = result
             return f.reshape(len(ids),len(ids),mol.natom,3),g.reshape(len(ids),len(ids),mol.natom,3,mol.natom,3)
         return result
-    energy,integrals,ground,factorized,shift = _reference_response(bse,modes,backend,groups,order)
-    with _response_scope(bse._first_response_cache.setdefault('gw_bse', {}), 'gw_bse'):
-        poles,couplings = screening(energy,integrals,bse.nocc,factorized)
-        if block_model is not None:
-            from .block_dyson import matrix_quasiparticles
-            qp,qp_residuals = matrix_quasiparticles(bse,energy,poles,couplings,block_model,shift)
+    energy,integrals,ground,factorized,shift = _reference_response(
+        bse, modes, backend, groups, order, surface_only=nac_ground is not None, first_columns=_cd_columns, device=device, one_electron=_one_electron)
+    stage = 'surface_gw_bse' if nac_ground is not None else 'gw_bse'
+    with _response_scope(bse._first_response_cache.setdefault(stage, {}), stage):
+        if device == 'cuda':
+            integrals, coulomb, poles, couplings = integrals
         else:
+            coulomb = _surface_coulomb(integrals, bse.nocc) if factorized and nac_ground is not None else None
+            poles,couplings = screening(energy,integrals,bse.nocc,factorized, surface_coulomb=coulomb,
+                                        spectrum=getattr(gw, '_qp_spectrum', None))
+        if nac_ground is not None and block_model is None and all(len(group) == 1 for group in groups):
+            from .subspace_response import _isolated_qp_response
+            qp, qp_residuals = _isolated_qp_response(bse, energy, poles, couplings, degeneracy_tol)
+        elif block_model is None:
             qp,qp_residuals = quasiparticles(bse,energy,poles,couplings,groups,degeneracy_tol)
+        else:
+            from .block_dyson import matrix_quasiparticles
+            qp,qp_residuals = matrix_quasiparticles(bse,energy,poles,couplings,block_model,
+                shift=shift)
         if bse.screening_energies == 'qp':
-            poles,couplings = screening(qp,integrals,bse.nocc,factorized)
-        a,b = blocks(qp,integrals,poles,couplings,bse.nocc,factorized)
+            poles,couplings = screening(qp,integrals,bse.nocc,factorized, surface_coulomb=coulomb)
+        a,b = blocks(qp, integrals, poles, couplings, bse.nocc, factorized,
+                     tda=bse.bse_metric == 'tda', surface_coulomb=coulomb)
         if bse.bse_metric == 'tda':
             ham = a
             vectors = bse.x
@@ -650,15 +793,42 @@ def _derivatives(bse, state_ids=None, modes=None, frame=None,
     # Freeze the reference exciton amplitudes, while differentiating the
     # underlying canonical RHF/GW/kernel data through second order.
     selected = vectors[:,ids]
-    f = np.einsum('pi,xpq,qj->ijx',selected,ham.d,selected)
-    if order == 1 and matrix_first:
-        bse.F, bse.G = f + np.eye(len(ids))[:,:,None]*ground.d, None
-        return bse.F
+    f = (selected.T @ (ham.d @ selected)).transpose(1, 2, 0)
     if order == 1:
-        all_e, _ = reference_value('exciton_spectrum', lambda: np.linalg.eigh(ham.v))
+        if nac_ground is not None and nac_method == 'pwa':
+            all_e = reference_value('exciton_energies', lambda: np.linalg.eigvalsh(ham.v))
+        else:
+            all_e, exciton_vectors = reference_value('exciton_spectrum', lambda: np.linalg.eigh(ham.v))
+        if nac_ground is not None:
+            # Check omitted roots too; selecting one member cannot fix its gauge.
+            nearest = np.argmin(abs(all_e[:, None]-bse.e[ids]), axis=0)
+            if (any(np.count_nonzero(abs(all_e-all_e[k]) <= degeneracy_tol) != 1 for k in nearest)
+                    or len(set(nearest)) != len(ids)):
+                raise ValueError('TDA NACs require isolated excitation roots.')
+            densities = None
+            if nac_method != 'pwa':
+                from .quadratic_nac import quadratic_densities
+                densities = reference_value(('quadratic_densities', tuple(ids), degeneracy_tol),
+                    lambda: quadratic_densities(bse, ids, (all_e, exciton_vectors), integrals.v, poles.v,
+                                                couplings.v, factorized, degeneracy_tol))
+            if nac_method == 'quadratic_force':
+                from .quadratic_nac import force_form
+                d = force_form(bse, ids, modes, densities, nac_ground, degeneracy_tol)
+            else:
+                d = _tda_nac(bse, ids, modes, f, nac_ground, densities)
+            gradients = np.diagonal(f, axis1=0, axis2=1).T + ground.d
+            if nac_ground:
+                gradients = np.vstack((ground.d, gradients))
+            if cartesian:
+                return gradients.reshape(-1, mol.natom, 3), d.reshape(*d.shape[:2], mol.natom, 3)
+            return gradients, d
         defined = np.array([np.count_nonzero(abs(all_e-bse.e[i]) < 1e-8) == 1 for i in ids])
         gradient = np.array([f[k,k]+ground.d if defined[k] else np.full(n,np.nan)
                              for k in range(len(ids))])
+        if matrix_first:
+            f += np.eye(len(ids))[:,:,None]*ground.d
+            bse.F, bse.G = f, None
+            return f
         bse.energy_gradient = gradient
         bse.energy_hessian = None
         bse.derivative_info = dict(order=1, state_ids=ids.tolist(), modes=modes.copy(),
@@ -679,12 +849,11 @@ def _derivatives(bse, state_ids=None, modes=None, frame=None,
                              for k in range(len(ids))])
     bse.energy_hessian = surface
     bse.F,bse.G = f,g
-    bse.derivative_info = dict(frame=frame, relaxation=getattr(mf,'xc','RHF')+'+G0W0+screening',
+    bse.derivative_info = dict(frame=frame, relaxation=getattr(mf, 'xc', 'RHF')+'+G0W0+screening',
         representation='orbital-block excitation frame' if bse.bse_metric=='tda' else 'positive-frequency Casida frame',
         state_ids=ids.tolist(), modes=modes.copy(), estimate_MB=estimate/1e6,
         orbital_subspaces=[g.tolist() for g in groups], degeneracy_tol=degeneracy_tol,
-        quasiparticle_model=('split-root matrix Dyson blocks' if block_model is not None else
-                            'Hermitian Dyson response within reference orbital subspaces'),
+        quasiparticle_model=('split-root matrix Dyson blocks' if block_model is not None else 'Hermitian Dyson response within reference orbital subspaces'),
         quasiparticle_subspace_residuals=qp_residuals,
         screening_response='matrix square roots and resolvents; no pole eigenvector derivatives',
         retained_subspace_trace_hessian=trace_hessian.tolist(),
@@ -695,19 +864,20 @@ def _derivatives(bse, state_ids=None, modes=None, frame=None,
     return f,g
 
 
-def _surface_curvature(first, selected, all_e, all_u, energies, g):
+def _surface_curvature(first, selected, all_e, all_u, energies, g, *, couplings=None):
     """Full-spectrum state response with one state's linear-size workspace.
 
     Apply each derivative matrix to the selected vector before rotating into
     the full eigenbasis. Reuse that coupling for the surface and trace sums.
     """
-    n = len(first)
+    n = len(first) if couplings is None else len(couplings)
     complement = 1-np.sum(abs(all_u.T@selected)**2,axis=1)
     trace = np.trace(g,axis1=0,axis2=1).copy()
     surface = np.empty((len(energies),*_second_shape(n)))
     for k, energy in enumerate(energies):
         vector = selected[:,k]
-        coupling = np.asarray([all_u.T@(derivative@vector) for derivative in first])
+        coupling = (np.asarray([all_u.T@(derivative@vector) for derivative in first])
+                    if couplings is None else couplings[:,:,k])
         gaps = energy-all_e
         near = abs(gaps)<1e-8
         if np.sum(complement[near]) > 1e-5:
@@ -734,5 +904,5 @@ def vibronic_couplings(bse, state_ids=None, modes=None, frame=None, **kwargs):
 
 def energy_derivatives(bse, state_ids=None, modes=None, *, order=2, **kwargs):
     """Relaxed adiabatic energy derivatives; see BSE.gradient and BSE.hessian."""
-    _derivatives(bse, state_ids, modes, 'relaxed', order=order, **kwargs)
+    _derivatives(bse, state_ids, modes, kwargs.pop('frame', None), order=order, **kwargs)
     return bse.energy_gradient, bse.energy_hessian

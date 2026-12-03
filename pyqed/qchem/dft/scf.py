@@ -23,6 +23,29 @@ from .xc import eval_xc, hybrid_coeff, needs_gradients, xc_type
 
 
 
+def project_density(reference, mol):
+    """Project occupied orbitals into a new AO basis and restore its metric.
+
+    Closed-shell SCF guess only: the electronic equations are reconverged.
+    A rank-deficient projection returns None to request the ordinary guess.
+    """
+    if reference is None or getattr(reference, 'mo_coeff', None) is None:
+        return None
+    occupation = np.asarray(reference.mo_occ)
+    if not np.all(occupation[occupation > 0] == 2) or not np.isclose(occupation.sum(), mol.nelec):
+        raise ValueError('SCF transport requires unchanged closed-shell occupations.')
+    occupied = reference.mo_coeff[:, occupation > 0]
+    from ..hf.rhf import _cross_ao_overlap_matrix
+    overlap = mol.overlap
+    projected = np.linalg.solve(overlap, _cross_ao_overlap_matrix(mol, reference.mol) @ occupied)
+    metric = projected.conj().T @ overlap @ projected
+    values, vectors = np.linalg.eigh((metric+metric.conj().T)*.5)
+    if values.size and values.min() < 1e-10:
+        return None
+    projected = projected @ ((vectors/np.sqrt(values)) @ vectors.conj().T)
+    return 2*projected @ projected.conj().T
+
+
 def make_rdm1(mo_coeff, mo_occ):
     """
     One-particle density matrix in the AO basis.

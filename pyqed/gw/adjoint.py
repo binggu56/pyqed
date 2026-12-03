@@ -14,14 +14,14 @@ real builtin RHF, isolated HF orbitals and isolated excitations only. Dense,
 fixed-rank CD and unscreened Cholesky RI models follow the forward equations.
 Nuclear integral derivatives stream by direction; factor derivatives currently
 reuse the forward factor helper. Hessians differentiate these pullbacks with
-analytic first RHF response and exact mixed integral derivatives. No
-degenerate-orbital extension is implemented.
+analytic first RHF response and exact mixed integral derivatives. Prepared block models additionally support fixed-frame matrix objectives
+through matrix_derivatives, including intra-subspace orbital degeneracies.
 """
 import numpy as np
 import logging
 import gc
 from time import perf_counter
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, ExitStack
 
 _QP_ORBITAL_BLOCK = 8
 _FACTOR_BLOCK = 64
@@ -41,10 +41,10 @@ def gradients(bse, state_ids=None, modes=None, *, storage='disk', **kwargs):
     ids, directions, _, _ = _setup(bse, state_ids, modes, kwargs.get('max_memory'), kwargs.get('degeneracy_tol',1e-7))
     settings = (kwargs.get('degeneracy_tol',1e-7),kwargs.get('gw_response','dense'),
                 kwargs.get('excitation_response','dense'),kwargs.get('response_tol',1e-11),
-                kwargs.get('response_maxiter',200),_QP_ORBITAL_BLOCK,_FACTOR_BLOCK)
+                kwargs.get('response_maxiter',200),_QP_ORBITAL_BLOCK,_FACTOR_BLOCK,kwargs.get('_matrix',False))
     shared = workspace(bse,ids,directions,kwargs.get('backend','auto'),settings)
     try:
-        with _saved_tensors(storage), reference_scope(shared['reference'],shared['store']):
+        with _saved_tensors(storage,max_memory=kwargs.get('max_memory') or bse.max_memory), reference_scope(shared['reference'],shared['store']):
             result = _gradients(bse, state_ids, modes, _workspace=shared, **kwargs)
     except Exception:
         from .adjoint_workspace import clear
@@ -59,16 +59,14 @@ def _stored_tensor(array):
     import torch
     from .response_storage import _DiskArray
     if isinstance(array, _DiskArray):
-        array = np.memmap(array.path, mode='c', offset=array.offset,
-                          shape=array.shape, dtype=array.dtype)
+        array = array.read(mode='c')
     elif isinstance(array, np.memmap):
-        array = np.memmap(array.filename, mode='c', offset=array.offset,
-                          shape=array.shape, dtype=array.dtype)
+        array = _DiskArray(str(array.filename),array.offset,array).read(mode='c')
     return torch.from_numpy(array)
 
 
 @contextmanager
-def _saved_tensors(storage):
+def _saved_tensors(storage, max_memory=2048):
     if storage not in ('disk', 'memory'):
         raise ValueError("Adjoint storage must be disk or memory.")
     try:
@@ -76,7 +74,7 @@ def _saved_tensors(storage):
     except ImportError as error:
         raise ImportError("GW-BSE adjoints require the optional pyqed[torch] extra.") from error
     from contextlib import nullcontext
-    from .response_storage import ResponseStore, _DiskArray
+    from .response_storage import ResponseStore, _DiskArray, mapped_reads
     from torch.autograd.forward_ad import unpack_dual, make_dual
     store = ResponseStore()
     def pack(value):
@@ -87,7 +85,7 @@ def _saved_tensors(storage):
         primal, tangent = value
         return _stored_tensor(primal) if tangent is None else make_dual(_stored_tensor(primal), _stored_tensor(tangent))
     try:
-        with (torch.autograd.graph.saved_tensors_hooks(pack, unpack)
+        with mapped_reads(min(max_memory*1e6/4,512*1024**2)), (torch.autograd.graph.saved_tensors_hooks(pack, unpack)
               if storage == 'disk' else nullcontext()):
             yield
     finally:
@@ -98,7 +96,7 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
               degeneracy_tol=1e-7, _tangent=None, _orbital=None, _direction_store=None,
               excitation_response="dense", response_tol=1e-11, response_maxiter=200,
               gw_response="dense",
-              _response_diagnostics=None, _workspace=None):
+              _response_diagnostics=None, _workspace=None, _matrix=False, _pwa_ground=None):
     """Total excited-state gradients; see module for references and limits.
 
     Builds one geometry-local reverse graph and solves one orbital adjoint per
@@ -119,6 +117,11 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
     if gw_response not in ('dense', 'spectral'):
         raise ValueError('gw_response must be dense or spectral')
     ids, directions, factorized, estimate = _setup(bse, state_ids, modes, max_memory, degeneracy_tol)
+    block_model = getattr(bse, 'qp_blocks', None) is not None
+    if block_model and (not _matrix or gw_response != 'dense' or excitation_response != 'dense'):
+        raise NotImplementedError('Block matrix adjoints require the dense fixed-frame matrix path.')
+    objectives = [(int(i),int(j)) for a,i in enumerate(ids) for j in ids[a:]] if _matrix else [(int(i),int(i)) for i in ids]
+    ground_mask = np.array([i == j for i,j in objectives])
     mf, mol = bse._scf, bse.mol
     eps = np.asarray(mf.mo_energy)
     no, nm = bse.nocc, len(eps)
@@ -184,7 +187,8 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
             result = solve(bv)
             return make_dual(result, solve(bd-rd@result-result@rd))
 
-    orbital = (reference_value('adjoint_orbital_solver', lambda: OrbitalResponse.rhf(mf))
+    orbital = (reference_value('adjoint_orbital_solver', lambda: OrbitalResponse.rhf(
+                   mf, mo_factors=bse._pair_factors) if _pwa_ground is not None else OrbitalResponse.rhf(mf))
                if _orbital is None else _orbital)
     z_index = 0
 
@@ -212,7 +216,7 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
             rhs = tangent.detach().numpy().ravel()-_tangent['orbital_matrix'].T@z.ravel()
             return make_dual(tensor(z), tensor(orbital.solve(rhs.reshape(z.shape), transpose=True)))
 
-    c0, e0, dm = reference(mf.mo_coeff, "c"), reference(eps, "e"), reference(mf.make_rdm1(), "dm")
+    c0, e0, dm = reference(mf.mo_coeff, "c"), reference(np.diag(eps), "e_matrix") if block_model else reference(eps, "e"), reference(mf.make_rdm1(), "dm")
     if factorized:
         from pyqed.qchem.hf.factor_curvature import FactorCurvature
         from .response_storage import reference_value
@@ -262,18 +266,21 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
         @staticmethod
         def backward(ctx, bar):
             factors, density = ctx.saved_tensors
-            bv = t.empty_like(unpack_dual(factors)[0])
-            if _tangent is not None:
+            need_factors, need_density = ctx.needs_input_grad
+            bv = t.empty_like(unpack_dual(factors)[0]) if need_factors else None
+            if need_factors and _tangent is not None:
                 bv = make_dual(bv, t.empty_like(bv))
-            bd = t.zeros_like(unpack_dual(density)[0])
+            bd = t.zeros_like(unpack_dual(density)[0]) if need_density else None
             for p in range(0, len(factors), _FACTOR_BLOCK):
                 block = slice(p, p+_FACTOR_BLOCK)
                 v = factors[block]
                 charge = einsum('Ppq,pq->P', v, bar)
-                bv[block] = (einsum('pq,P->Ppq', bar, einsum('Prs,rs->P', v, density))
-                             +einsum('pq,P->Ppq', density, charge)
-                             -.5*(bar@v@density.T+bar.T@v@density))
-                bd = bd+einsum('Prs,P->rs', v, charge)-.5*einsum('Ppr,Pps->rs', v, bar@v)
+                if need_factors:
+                    bv[block] = (einsum('pq,P->Ppq', bar, einsum('Prs,rs->P', v, density))
+                                 +einsum('pq,P->Ppq', density, charge)
+                                 -.5*(bar@v@density.T+bar.T@v@density))
+                if need_density:
+                    bd = bd+einsum('Prs,P->rs', v, charge)-.5*einsum('Ppr,Pps->rs', v, bar@v)
             return bv, bd
 
     def veff(v, d):
@@ -287,16 +294,35 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
     co = c0[:, :no]
     dc = co@fixed
     dmf = 2*(dc@co.T+co@dc.T)
-    rhs = (c0.T@(df+veff(constant(v), dmf))@c0)[no:, :no]-ds[no:, :no]*e0[:no]
+    rhs = (c0.T@(df+veff(constant(v), dmf))@c0)[no:, :no]-(ds[no:, :no]@e0[:no,:no] if block_model else ds[no:, :no]*e0[:no])
     uvo = Relax.apply(rhs)
     dc = dc+c0[:, no:]@uvo
     dmd = 2*(dc@co.T+co@dc.T)
     ft = c0.T@(df+veff(constant(v), dmd))@c0
-    gaps = e0[None, :]-e0[:, None]
-    off = 1-t.eye(nm, dtype=t.float64)
-    u = off*(ft-ds*e0[None, :])/(gaps+t.eye(nm, dtype=t.float64))-.5*t.diag(t.diag(ds))
-    c = c0+c0@u
-    energy = e0+t.diag(ft)-e0*t.diag(ds)
+    if block_model:
+        u = t.cat((t.cat((-.5*ds[:no,:no],-uvo.T-ds[:no,no:]),dim=1),
+                   t.cat((uvo,-.5*ds[no:,no:]),dim=1)),dim=0)
+        c = c0+c0@u
+        energy = e0+ft+u.T@e0+e0@u
+        energy = t.block_diag(energy[:no,:no],energy[no:,no:])
+        # Polar alignment to the fixed original AO coefficients. Its local
+        # derivative supplies the projected-frame second-order connection.
+        rotations=[]
+        for part in (slice(0,no),slice(no,nm)):
+            overlap=tensor(mf.mo_coeff[:,part]).T@s@c[:,part]
+            rotations.append(overlap@t.linalg.inv(Root.apply(overlap.T@overlap)))
+        rotation=t.block_diag(*rotations)
+        c=c@rotation.T;energy=rotation@energy@rotation.T
+    else:
+        gaps = e0[None, :]-e0[:, None]
+        off = 1-t.eye(nm, dtype=t.float64)
+        u = off*(ft-ds*e0[None, :])/(gaps+t.eye(nm, dtype=t.float64))-.5*t.diag(t.diag(ds))
+        c = c0+c0@u
+        energy = e0+t.diag(ft)-e0*t.diag(ds)
+        if _pwa_ground is not None:
+            # Match the forward Fock derivative even at a finite SCF residual.
+            f0 = c0.T @ explicit.detach() @ c0
+            energy = e0 + t.diag(ft + u.T @ f0 + f0 @ u)
     def transform(factors, left, right):
         return einsum('Piq,qj->Pij', einsum('Ppq,pi->Piq', factors, left), right)
 
@@ -463,15 +489,22 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
                 factor_bar[block,no:,:no] = (cross[block]@gb).reshape(size,nv,no)
             return factor_bar, gap_bar
 
+    def gap_operator(en):
+        return (einsum('ij,ab->iajb',t.eye(no,dtype=t.float64),en[no:,no:])
+                -einsum('ij,ab->iajb',en[:no,:no],t.eye(nm-no,dtype=t.float64))).reshape(dim,dim)
     def screen(en):
-        gap = (en[no:][None, :]-en[:no, None]).reshape(-1)
-        root = t.diag(t.sqrt(gap))
+        gap = gap_operator(en) if block_model else t.diag((en[no:][None, :]-en[:no, None]).reshape(-1))
+        root = Root.apply(gap) if block_model else t.diag(t.sqrt(t.diag(gap)))
         if factorized:
             ov = integrals[:, :no, no:].reshape(len(raw), dim)
             coul = ov.T@ov
         else:
             coul = integrals[:no, no:, :no, no:].reshape(dim, dim)
-        w = Root.apply(root@(t.diag(gap)+4*coul)@root)
+        w = Root.apply(root@(gap+4*coul)@root)
+        if block_model:
+            _,basis=cached('matrix_screening_basis',lambda:t.linalg.eigh(w.detach()))
+            w=basis.T@w@basis
+            root=root@basis
         if factorized:
             weights = (ov@root)@t.linalg.inv(Root.apply(w))
             coupling = (Coupling.apply(integrals, weights) if _tangent is not None
@@ -587,8 +620,20 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
         del casida, frame, bare, poles, basis, coul, sqrtgap
         if factorized:
             del projection, ov
+    elif block_model:
+        from .block_adjoint import quasiparticles
+        qp=quasiparticles(bse,energy,w,m,cached=cached,root=Root.apply,
+                         store=_direction_store,tangent=_tangent is not None)
     else:
         qp = Quasiparticle.apply(energy, w, m)
+    if _pwa_ground is not None:
+        from .pwa_adjoint import tda_hamiltonian, contract_surfaces
+        screening_energy = qp if bse.screening_energies == 'qp' else energy
+        ham = tda_hamiltonian(integrals, qp, screening_energy, no)
+        ground = .5*einsum('pq,pq->', dm, h+explicit) + einsum('pq,pq->', dmd, explicit.detach())
+        budget = bse.max_memory if max_memory is None else max_memory
+        return contract_surfaces(bse, ids, directions, _pwa_ground, fc, (h,s,v), ground, ham,
+                                 c0.T @ s.detach() @ (c-c0), budget*1e6-estimate, degeneracy_tol)
     if bse.screening_energies == 'qp' and excitation_response != 'physical' and gw_response == 'dense':
         w, m = screen(qp)
     if factorized:
@@ -626,7 +671,7 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
         del ov
     if _tangent is not None:
         release_free_numeric_pages()
-    a = t.diag((qp[no:][None, :]-qp[:no, None]).reshape(-1))+(2*direct-exa+4*sa).reshape(dim, dim)
+    a = (gap_operator(qp) if block_model else t.diag((qp[no:][None, :]-qp[:no, None]).reshape(-1)))+(2*direct-exa+4*sa).reshape(dim, dim)
     b = (2*direct-exb+4*sb).reshape(dim, dim)
     del direct, exa, exb, sa, sb
     if excitation_response == 'physical':
@@ -744,7 +789,14 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
         if (float(t.max(abs(ham.detach()@vectors-vectors*tensor(bse.e)))) > 2e-6
                 or float(t.max(abs(vectors.T@vectors-t.eye(len(bse.e), dtype=t.float64)))) > 2e-6):
             raise ValueError('BSE states do not match the adjoint Hamiltonian.')
-        if _tangent is not None and excitation_response == 'projected':
+        if _matrix:
+            vectors=vectors.detach()
+            spectrum,basis=cached('excitation_basis',lambda:t.linalg.eigh(ham.detach()))
+            defined=[True]*len(objectives)
+            if _tangent is not None and _response_diagnostics is not None:
+                _response_diagnostics.append(dict(matrix_couplings=(basis.T@split(ham)[1]@vectors[:,ids]).detach().numpy(),
+                    spectrum=spectrum.numpy(),projection=(basis.T@vectors[:,ids]).numpy()))
+        elif _tangent is not None and excitation_response == 'projected':
             from .excitation_response import projected_response
             from .bse import _bse_full_matvec, _bse_tda_matvec, _bse_tda_diag
             if bse.bse_metric != 'tda':
@@ -820,16 +872,16 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
                     del u, r
     ground = .5*einsum('pq,pq->', dm, h+explicit)
     # Ground-state stationarity leaves only the energy-weighted overlap term.
-    ground = ground-einsum('pq,pq->', 2*(c0[:, :no]*e0[:no])@c0[:, :no].T, s-constant(s))
+    ground = ground-einsum('pq,pq->', 2*(c0[:,:no]@e0[:no,:no] if block_model else c0[:,:no]*e0[:no])@c0[:,:no].T, s-constant(s))
     if _tangent is not None:
         release_free_numeric_pages()
     bars, residuals = [], []
-    for index, i in enumerate(ids):
+    for index, (i,j) in enumerate(objectives):
         if excitation_response == 'physical':
             x, y = xs[:,i], ys[:,i]
             objective = ground+x@a@x+y@a@y+2*x@b@y
         else:
-            objective = ground+vectors[:, i]@ham@vectors[:, i]
+            objective = ground_mask[index]*ground+vectors[:, i]@ham@vectors[:, j]
         handles = []
         if _tangent is not None:
             # Return dead contraction buffers before the next backward node allocates.
@@ -844,7 +896,7 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
                 handles.append(node.register_prehook(release_before_backward))
                 pending.extend(next_node for next_node, _ in node.next_functions)
         try:
-            bars.append(tuple(t.autograd.grad(objective, (h, s, v), retain_graph=index+1 < len(ids))))
+            bars.append(tuple(t.autograd.grad(objective, (h, s, v), retain_graph=index+1 < len(objectives))))
         finally:
             for handle in handles:
                 handle.remove()
@@ -853,7 +905,7 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
         return ([tuple(tuple(a.detach().numpy() for a in split(x)) for x in bar) for bar in bars], defined)
     bars = [tuple(x.detach().numpy() for x in bar) for bar in bars]
     electronic = perf_counter()-start
-    result = np.empty((len(ids), len(directions)))
+    result = np.empty((len(objectives), len(directions)))
     ibackend = 'native' if backend == 'auto' else backend
     from .response_storage import reference_scope, ResponseStore
     from .response_storage import storage as response_storage, read
@@ -874,11 +926,11 @@ def _gradients(bse, state_ids=None, modes=None, *, backend='auto', max_memory=No
                 dv = read(cache['eri'])[0]
             nuclear = _nuclear(mol, mode, order=1).d[0]
             for k, (bh, bs, bv) in enumerate(bars):
-                result[k, x] = np.sum(bh*dh)+np.sum(bs*ds)+np.sum(bv*dv)+nuclear
+                result[k, x] = np.sum(bh*dh)+np.sum(bs*ds)+np.sum(bv*dv)+ground_mask[k]*nuclear
     result[~np.asarray(defined)] = np.nan
     bse.energy_gradient, bse.energy_hessian = result, None
     bse.derivative_info = dict(order=1, method='adjoint', gw_response=gw_response, stationary_reference=True, state_ids=ids.tolist(),
-        modes=directions.copy(), surface_gradient_defined=defined,
+        modes=directions.copy(), surface_gradient_defined=([np.count_nonzero(abs(spectrum.numpy()-bse.e[i]) < 1e-8)==1 for i in ids] if _matrix else defined),
         orbital_adjoint_residuals=residuals, estimate_MB=estimate/1e6,
         timings=dict(electronic=electronic, nuclear=perf_counter()-start-electronic))
     return result
@@ -909,7 +961,7 @@ def _cd_curvature_weights(fc, bars, caches, store, columns):
     first = []
     for cache in caches:
         (lx,), (bx,) = read(cache['factor_first'])
-        first.append(store.put((lx, bx.reshape(fc.factors.shape)[:, i, j])))
+        first.append(store.put((lx, bx)))
         del lx, bx
     weights = []
     selected_only = 2*len(columns) < len(caches)
@@ -938,10 +990,37 @@ def _cd_curvature_weights(fc, bars, caches, store, columns):
     return weights, first
 
 
+
+def _cd_pair_curvature(weights, first, max_memory):
+    """Contract all packed connection pairs with bounded matrix products.
+
+    Exact reassociation of the row-wise CD pullback contractions. Feature
+    tiles reuse each disk-backed row across every mode, avoiding repeated
+    scalar reads/products for the full matrix Hessian.
+    """
+    from .response_storage import read,mapped_reads
+    n=len(first);result=np.zeros((len(weights),n,n))
+    width=max(1,min(262144,int(max_memory*1e6/(16*8*n))))
+    with mapped_reads(min(max_memory*1e6/4,512*1024**2)):
+        for component in (0,1):
+            # row[0] pairs with B'; row[1] pairs with L'.
+            source=1-component
+            count=read(first[0][source]).size
+            for start in range(0,count,width):
+                part=slice(start,min(start+width,count))
+                right=np.stack([read(row[source]).reshape(-1)[part] for row in first])
+                for k,(_,rows,selected_only) in enumerate(weights):
+                    if selected_only:raise ValueError('Full CD pair contraction requires all columns.')
+                    left=np.stack([read(rows[x][component]).reshape(-1)[part] for x in range(n)])
+                    value=left@right.T
+                    result[k]+=value+value.T if component==0 else value
+                del left,right
+    return result
+
 def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
              max_memory=None, degeneracy_tol=1e-7, columns=None,
              excitation_response="dense", response_tol=1e-11, response_maxiter=200,
-             gw_response="dense"):
+             gw_response="dense", _matrix=False, workers=None):
     """Analytic directional derivatives of the state-specific Z-vector gradient.
 
     Adapts the gradient formulation cited in this module using forward-over-
@@ -1017,6 +1096,12 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
     contraction pattern; all poles and orbital pairs are retained.
     Geometry-local spectral data and JVP blocks reuse the temporary store;
     only the root-shift correction remains to form directional pole vectors.
+    For native CD matrix derivatives, workers selects isolated electronic
+    column processes after common integral curvature is complete. It defaults
+    to the central worker budget and is capped by an aggregate max_memory
+    estimate, reserving a parent workspace. Each child uses one inner worker
+    and BLAS thread and returns contracted columns. Other representations
+    and state-energy derivatives retain serial execution.
     """
     import torch
     from torch.autograd.forward_ad import dual_level
@@ -1024,7 +1109,7 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
     from pyqed.qchem.basis_derivatives import directional_eri_derivatives as two
     from .response import _reference_response, _factor_response, _contract, _nuclear, mixed_response
     from .response_storage import (ResponseStore, storage as response_storage,
-        reference_scope, read, combine, _batched_columns, _pair_columns, first_columns)
+        reference_scope, read, combine, _batched_columns, _pair_columns, first_columns, mapped_reads)
     from .subspace_response import orbital_groups
     from pyqed.qchem.orbital_response import OrbitalResponse
     from pyqed.memory import release_free_numeric_pages
@@ -1037,24 +1122,33 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
     response_diagnostics = []
     start = perf_counter()
     mol, mf = bse.mol, bse._scf
-    ids, directions, _, _ = _setup(bse, state_ids, modes, max_memory, degeneracy_tol)
+    ids, directions, _, graph_bytes = _setup(bse, state_ids, modes, max_memory, degeneracy_tol)
+    from pyqed.parallel import resolve_workers
+    requested_workers=resolve_workers(workers) if (_matrix or workers is not None) else 1
+    if requested_workers > 1 and not _matrix:
+        raise NotImplementedError('Parallel electronic columns currently require matrix derivatives.')
     selected = np.arange(len(directions)) if columns is None else np.asarray(columns)
     if (selected.ndim != 1 or not len(selected) or selected.dtype.kind not in 'iu'
             or len(np.unique(selected)) != len(selected)
             or np.any(selected < 0) or np.any(selected >= len(directions))):
         raise ValueError('columns must contain unique valid direction indices.')
     completed = set()
-    groups = orbital_groups(mf.mo_energy, bse.nocc, degeneracy_tol)
+    block_model=getattr(bse,'qp_blocks',None) is not None
+    groups = ([np.arange(bse.nocc),np.arange(bse.nocc,bse.nso)] if block_model
+              else orbital_groups(mf.mo_energy, bse.nocc, degeneracy_tol))
+    objectives=[(int(i),int(j)) for a,i in enumerate(ids) for j in ids[a:]] if _matrix else [(int(i),int(i)) for i in ids]
+    ground_mask=np.array([i==j for i,j in objectives])
+    count=len(objectives)
     ibackend = 'native' if backend == 'auto' else backend
     previous = getattr(bse, '_first_response_cache', None)
     from .adjoint_workspace import workspace
     shared = workspace(bse,ids,directions,backend,
-        (degeneracy_tol,gw_response,excitation_response,response_tol,response_maxiter,_QP_ORBITAL_BLOCK,_FACTOR_BLOCK))
+        (degeneracy_tol,gw_response,excitation_response,response_tol,response_maxiter,_QP_ORBITAL_BLOCK,_FACTOR_BLOCK,_matrix))
     store, reference, caches, tangents = ResponseStore(), shared['reference'], [], []
     no, nm = bse.nocc, len(mf.mo_energy)
-    gradient = np.empty((len(ids), len(directions)))
-    result = np.empty((len(ids), len(directions), len(selected)))
-    explicit_curvature = np.empty((len(ids), len(directions), len(directions)))
+    gradient = np.empty((count, len(directions)))
+    result = np.empty((count, len(directions), len(selected)))
+    explicit_curvature = np.empty((count, len(directions), len(directions)))
     from .response_storage import reference_value
     with reference_scope(reference,shared['store']):
         orbital = reference_value('adjoint_orbital_solver',lambda: OrbitalResponse.rhf(mf))
@@ -1064,8 +1158,17 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
     cd_weights = None
     one_curvature = None
     cd_curvature = None
+    cd_precontracted = False
     fc = None
     budget = bse.max_memory if max_memory is None else max_memory
+    # Reserve one graph-sized parent workspace; max_memory is aggregate.
+    column_workers=min(requested_workers,max(1,len(selected)-1),max(1,int(budget*1e6/graph_bytes)-1))
+    if ibackend!='native' or getattr(mol,'_cd_factor_data',None) is None:
+        column_workers=1
+    worker_budget=budget/(column_workers+1) if column_workers>1 else budget
+    logging.getLogger(__name__).info('Electronic column workers: %d (requested %d; aggregate budget %.0f MB)',
+                                     column_workers,requested_workers,budget)
+    parallel_stack=ExitStack();parallel_results=None;primal_bars=None;worker_info=[]
     missing = [i for i,d in enumerate(directions) if d.tobytes() not in shared['rows']]
     first_batches = _batched_columns(bse, directions, [(i,i) for i in missing], 'first', budget)
     try:
@@ -1120,8 +1223,12 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
                               +d[no:, :no, no:, :no].transpose(0, 3, 2, 1))
                 matrix = matrix.reshape(no*(nm-no), -1)
                 de = np.diag(energy.d[0])
-                matrix.flat[::len(matrix)+1] += (de[:no][None, :]-de[no:, None]).ravel()
-                tangents.append(store.put(dict(c=read(cache['coefficients'])[0], e=de,
+                if block_model:
+                    matrix += (np.einsum('ab,ij->aibj',np.eye(nm-no),energy.d[0,:no,:no])
+                               -np.einsum('ab,ij->aibj',energy.d[0,no:,no:],np.eye(no))).reshape(matrix.shape)
+                else:
+                    matrix.flat[::len(matrix)+1] += (de[:no][None, :]-de[no:, None]).ravel()
+                tangents.append(store.put(dict(c=read(cache['coefficients'])[0], e=de, e_matrix=energy.d[0],
                     dm=first['density_response'][0], h=read(cache['hcore'])[0],
                     s=read(cache['overlap'])[0], v=raw, orbital_matrix=matrix)))
                 caches.append(cache)
@@ -1144,11 +1251,28 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
             direction = directions[y]
             tick = perf_counter()
             response_start = len(response_diagnostics)
-            with dual_level(), _saved_tensors(storage), reference_scope(reference, shared['store']):
-                bars, defined = _gradients(bse, ids, directions, backend=backend,
-                    max_memory=max_memory, degeneracy_tol=degeneracy_tol, _tangent=read(tangents[y]), _orbital=orbital, _direction_store=store,
-                    excitation_response=excitation_response, response_tol=response_tol,
-                    response_maxiter=response_maxiter, gw_response=gw_response, _response_diagnostics=response_diagnostics, _workspace=shared)
+            contracted=None
+            if column and column_workers>1:
+                if parallel_results is None:
+                    from .adjoint_columns import columns as electronic_columns
+                    options=dict(backend=backend,max_memory=worker_budget,degeneracy_tol=degeneracy_tol,
+                        excitation_response=excitation_response,response_tol=response_tol,
+                        response_maxiter=response_maxiter,gw_response=gw_response,storage=storage,_matrix=_matrix)
+                    parallel_results=parallel_stack.enter_context(electronic_columns(
+                        bse,ids,directions,tangents,caches,reference,selected[1:],column_workers,options))
+                item=next(parallel_results)
+                if item['column']!=int(y):raise RuntimeError('Electronic column order mismatch.')
+                contracted=item['value'];defined=item['defined']
+                response_diagnostics.extend(item['diagnostics'])
+                worker_info.append({k:item[k] for k in ('column','seconds','pid','inner_workers','pyscf_loaded')})
+                bars=[tuple((a,None) for a in bar) for bar in primal_bars]
+            else:
+                with dual_level(), _saved_tensors(storage,max_memory=budget), reference_scope(reference, shared['store']):
+                    bars, defined = _gradients(bse, ids, directions, backend=backend,
+                        max_memory=max_memory, degeneracy_tol=degeneracy_tol, _tangent=read(tangents[y]), _orbital=orbital, _direction_store=store,
+                        excitation_response=excitation_response, response_tol=response_tol,
+                        response_maxiter=response_maxiter, gw_response=gw_response, _response_diagnostics=response_diagnostics, _workspace=shared, _matrix=_matrix)
+                if column_workers>1:primal_bars=[tuple(a[0] for a in bar) for bar in bars]
             for info in response_diagnostics[response_start:]:
                 info["column"] = int(y)
             # Local autograd Function classes form cycles retaining this direction.
@@ -1168,13 +1292,24 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
                 unique_pairs = [(x, y) for i, y in enumerate(selected)
                                 for x in range(len(directions)) if x not in selected[:i]]
                 cd_curvature = np.empty_like(explicit_curvature)
-                for k, (weight, _, _) in enumerate(cd_weights):
+                weight_bytes=read(cd_weights[0][0]).nbytes
+                observable_batch=max(1,min(len(cd_weights),int(budget*1e6/(8*weight_bytes))))
+                for start_weight in range(0,len(cd_weights),observable_batch):
+                    batch=cd_weights[start_weight:start_weight+observable_batch]
+                    sensitivities=np.stack([read(weight) for weight,_,_ in batch])
                     values = fc.integral_response._cd_columns(directions, order=2,
-                        pairs=np.asarray(unique_pairs), sensitivities=read(weight)[None])[:, 0, 0]
-                    for (row, col), value in zip(unique_pairs, values):
-                        cd_curvature[k, row, col] = cd_curvature[k, col, row] = value
+                        pairs=np.asarray(unique_pairs), sensitivities=sensitivities)[:,0,:]
+                    for local in range(len(batch)):
+                        for (row,col),value in zip(unique_pairs,values[:,local]):
+                            cd_curvature[start_weight+local,row,col]=cd_curvature[start_weight+local,col,row]=value
+                    del sensitivities,values
                 release_free_numeric_pages()
                 curvature_timings['integral_columns'] += perf_counter()-preparation_start
+                if _matrix:
+                    preparation_start=perf_counter()
+                    cd_curvature+=_cd_pair_curvature(cd_weights,cd_first,budget)
+                    cd_precontracted=True
+                    curvature_timings['factor_weights']+=perf_counter()-preparation_start
             if one_curvature is None and ibackend == 'native':
                 preparation_start = perf_counter()
                 from pyqed.qchem.basis_derivatives import contracted_one_electron_curvature
@@ -1191,7 +1326,7 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
             budget = bse.max_memory if max_memory is None else max_memory
             batches = (_batched_columns(bse, directions, pairs, 'mixed', budget)
                        if cd_curvature is None else ((pair, None) for pair in pairs))
-            with closing(batches) as columns:
+            with closing(batches) as columns, mapped_reads(min(budget*1e6/4,512*1024**2)):
                 for x, other in enumerate(directions):
                     pair = np.array([other, direction])
                     dh, ds = read(caches[x]['hcore'])[0], read(caches[x]['overlap'])[0]
@@ -1211,11 +1346,13 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
                         finally:
                             _pair_columns.reset(token)
                         for k, bar in enumerate(bars):
-                            gradient[k, x] = sum(_dot(a[0], d) for a, d in zip(bar, (dh, ds, dv)))+nuclear.d[0]
+                            gradient[k, x] = sum(_dot(a[0], d) for a, d in zip(bar, (dh, ds, dv)))+ground_mask[k]*nuclear.d[0]
                             value = (one_curvature[k, x, y] if one_curvature is not None else
-                                     _dot(bar[0][0], d2h)+_dot(bar[1][0], d2s))+nuclear.h[0, 0]
+                                     _dot(bar[0][0], d2h)+_dot(bar[1][0], d2s))+ground_mask[k]*nuclear.h[0, 0]
                             if cd_weights is None:
                                 value += _dot(bar[2][0], d2v)
+                            elif cd_precontracted:
+                                value += cd_curvature[k,x,y]
                             else:
                                 _, rows, selected_only = cd_weights[k]
                                 lx, bx = read(cd_first[x])
@@ -1236,7 +1373,8 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
                         if cd_weights is None:
                             del d2v
                     for k, bar in enumerate(bars):
-                        result[k, x, column] = sum(_dot(a[1], d) for a, d in zip(bar, (dh, ds, dv)))+explicit_curvature[k, x, y]
+                        result[k, x, column] = (sum(_dot(a[1], d) for a, d in zip(bar, (dh, ds, dv)))
+                            if contracted is None else contracted[k,x])+explicit_curvature[k, x, y]
             completed.add(int(y))
             del bars, bar, dh, ds, dv
             release_free_numeric_pages()
@@ -1252,6 +1390,8 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
         bse.energy_gradient, bse.energy_hessian = gradient, result
         bse.derivative_info = dict(order=2, method='adjoint', storage=storage, stationary_reference=True,
             state_ids=ids.tolist(), modes=directions.copy(), columns=selected.tolist(), timings=timings,
+            electronic_workers=column_workers,requested_workers=requested_workers,worker_max_memory_MB=worker_budget,
+            electronic_worker_timings=worker_info,
             first_response_timings=first_timings, curvature_timings=curvature_timings,
             excitation_response=excitation_response, gw_response=gw_response, response_tol=response_tol, response_maxiter=response_maxiter,
             excitation_response_diagnostics=response_diagnostics,
@@ -1260,10 +1400,12 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
             response='analytic first RHF and directional adjoint; exact mixed integrals')
         return result
     except Exception:
+        parallel_stack.close()
         from .adjoint_workspace import clear
         clear(bse)
         raise
     finally:
+        parallel_stack.close()
         first_batches.close()
         bse._first_response_cache = previous
         store.directory.cleanup()
@@ -1272,8 +1414,6 @@ def hessians(bse, state_ids=None, modes=None, *, storage='disk', backend='auto',
 def _setup(bse, state_ids, modes, max_memory, degeneracy_tol):
     from pyqed.qchem.geometric import _as_cartesian_mode_matrix
     mf, mol, gw = bse._scf, bse.mol, bse.gw
-    if getattr(bse, 'qp_blocks', None) is not None:
-        raise NotImplementedError('Use forward response for block-Dyson references.')
     if (gw is None or getattr(gw, 'method', None) != 'g0w0' or gw.freq_int != 'exact'
             or bse.screening != 'TDH' or bse.orbital_window is not None or hasattr(mf, 'xc')):
         raise NotImplementedError('Adjoints require full-space RHF exact G0W0 with TDH screening.')
@@ -1285,7 +1425,7 @@ def _setup(bse, state_ids, modes, max_memory, degeneracy_tol):
         raise ValueError('degeneracy_tol must be positive.')
     eps = np.asarray(mf.mo_energy)
     no, nm = bse.nocc, len(eps)
-    if min(abs(eps[:, None]-eps[None, :]+np.eye(nm)*1e10).ravel()) < degeneracy_tol:
+    if getattr(bse,'qp_blocks',None) is None and min(abs(eps[:, None]-eps[None, :]+np.eye(nm)*1e10).ravel()) < degeneracy_tol:
         raise NotImplementedError('Degenerate HF orbitals require forward response.')
     if eps[no] <= eps[no-1]:
         raise ValueError('Require an occupied-virtual gap.')
@@ -1310,3 +1450,56 @@ def _setup(bse, state_ids, modes, max_memory, degeneracy_tol):
     if estimate > budget*1e6:
         raise MemoryError(f'Adjoint graph estimate {estimate/1e6:.1f} MB exceeds max_memory.')
     return ids, directions, factorized, estimate
+
+
+def matrix_derivatives(bse,state_ids=None,modes=None,*,order=2,**kwargs):
+    """Fixed-frame F/G using matrix-Dyson adjoints and native contracted integrals.
+
+    Same projected occupied/virtual and positive-frequency Casida frame as
+    forward response. Off-diagonal elements carry no common ground energy.
+    Full excitation-space surface curvature is reconstructed independently.
+    """
+    if getattr(bse,'qp_blocks',None) is None:
+        raise NotImplementedError('Matrix adjoints require block_quasiparticles().')
+    if kwargs.get('columns') is not None:
+        raise NotImplementedError('Matrix derivatives currently require all columns.')
+    ids=np.arange(len(bse.e)) if state_ids is None else np.asarray(state_ids)
+    pairs=[(a,b) for a in range(len(ids)) for b in range(a,len(ids))]
+    if order==1:
+        flat=gradients(bse,ids,modes,_matrix=True,**kwargs);curvature=None
+    else:
+        curvature=hessians(bse,ids,modes,_matrix=True,**kwargs)
+        flat=bse.energy_gradient
+    f=np.empty((len(ids),len(ids),flat.shape[-1]));g=None
+    if curvature is not None:g=np.empty((len(ids),len(ids),*curvature.shape[1:]))
+    for k,(a,b) in enumerate(pairs):
+        f[a,b]=f[b,a]=flat[k]
+        if g is not None:g[a,b]=g[b,a]=curvature[k]
+    bse.F,bse.G=f,g
+    bse.energy_gradient=np.array([f[a,a] for a in range(len(ids))])
+    bse.energy_hessian=None
+    bse.subspace_gradient=np.trace(f,axis1=0,axis2=1)
+    bse.subspace_hessian=None
+    defined=np.asarray(bse.derivative_info['surface_gradient_defined'],dtype=bool)
+    if g is not None:
+        from .response import _surface_curvature
+        records=bse.derivative_info.pop('excitation_response_diagnostics')
+        couplings=np.stack([r['matrix_couplings'] for r in records])
+        projection=records[0]['projection']
+        trace,surface=_surface_curvature(None,projection,records[0]['spectrum'],
+                                         np.eye(len(projection)),bse.e[ids],g,couplings=couplings)
+        bse.energy_hessian=surface
+        bse.subspace_hessian=trace
+        defined=np.all(np.isfinite(surface),axis=(1,2))
+        bse.derivative_info['retained_subspace_trace_hessian']=trace.tolist()
+        bse.derivative_info['surface_hessian_defined']=defined.tolist()
+    bse.energy_gradient[~defined]=np.nan
+    bse.derivative_info['surface_gradient_defined']=defined.tolist()
+    bse.derivative_info.update(frame='projected',method='matrix-adjoint',
+        relaxation='RHF+G0W0+screening',quasiparticle_model='split-root matrix Dyson blocks',
+        transverse_kinetic_connection_included=False,
+        representation='orbital-block excitation frame' if bse.bse_metric=='tda' else 'positive-frequency Casida frame')
+    if modes is None:
+        f=f.reshape(len(ids),len(ids),bse.mol.natom,3)
+        if g is not None:g=g.reshape(len(ids),len(ids),bse.mol.natom,3,bse.mol.natom,3)
+    return f if order==1 else (f,g)

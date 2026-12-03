@@ -284,7 +284,7 @@ class BSE(object):
     By default, static direct-RPA screening uses GW quasiparticle gaps,
     matching PySCF 2.14 BSE (auxiliary formulation doi:10.1002/jcc.24688).
     This adaptation retains independent physical residual, metric and
-    reference-stability checks. ``screening_energies='hf'`` explicitly uses
+    reference-stability checks. ``screening_energies='mf'`` (also 'hf') uses
     reference gaps and permits reusing GW screening. QP screening requires
     finite QPs for the complete screening space, even with an orbital window.
     Default full BSE requests ten roots, 100 cycles and a 12*nroots subspace.
@@ -463,6 +463,252 @@ class BSE(object):
             if self._screening_qp is not None:
                 self._screening_qp = self._screening_qp[first:stop].copy()
 
+    def clear_derivative_cache(self):
+        """Release the geometry-local adjoint workspace and its disk files."""
+        from .adjoint_workspace import clear
+        clear(self)
+        self._adjoint_workspace = None
+        self._first_response_cache = None
+
+    @contextmanager
+    def derivative_workspace(self):
+        """Reuse derivative intermediates within a block; release them on exit.
+
+        Standalone gradient(), hessian(), and derivatives() calls each own
+        a temporary workspace. Nesting them inside this context retains
+        compatible intermediates until the outermost block exits. A failed
+        calculation clears the workspace immediately. Copies do not inherit
+        the original object's active context.
+        """
+        owner, depth = getattr(self, '_derivative_context', (None, 0))
+        depth = depth if owner == id(self) else 0
+        self._derivative_context = (id(self), depth + 1)
+        try:
+            yield self
+        except BaseException:
+            self.clear_derivative_cache()
+            raise
+        finally:
+            self._derivative_context = (id(self), depth)
+            if depth == 0:
+                self.clear_derivative_cache()
+
+    def derivatives(self, state_ids=None, modes=None, *, order=2, **kwargs):
+        """Return a gradient (order=1) or (gradient, Hessian) (order=2).
+
+        Uses the methods, units and restrictions documented by gradient()
+        and hessian(). The second-order path computes both arrays in one
+        Hessian evaluation, without a separate gradient call. Existing
+        compatible intermediates may be reused; derivative caches and their
+        temporary files are released on return or failure. Output arrays
+        remain available as energy_gradient and energy_hessian. Selected
+        Hessian columns retain the gradient along all requested modes.
+        """
+        with self.derivative_workspace():
+            if isinstance(order, (bool, np.bool_)) or order not in (1, 2):
+                raise ValueError('Derivative order must be 1 or 2.')
+            if order == 1:
+                return self.gradient(state_ids, modes, **kwargs)
+            hessian = self.hessian(state_ids, modes, **kwargs)
+            return self.energy_gradient, hessian
+
+    def gradient(self, state_ids=None, modes=None, *, method="adjoint", **kwargs):
+        """Return relaxed total-energy gradients, shape (nstates, nmodes).
+
+        States index excitations from zero; energies are RHF plus excitation.
+        Modes are Cartesian dR/dQ in bohr. Without modes the final axis is
+        flattened Cartesian (3*natom). Results are stored in energy_gradient.
+        Uses the analytic response adaptation of Tölle, Kitsaras and
+        Loos, JPCL 16, 11134–11143 (2025), doi:10.1021/acs.jpclett.5c02219.
+        Exact spectral RHF-G0W0 and full orbital spaces are required. See
+        vibronic_couplings for reference fidelity and response restrictions.
+        Individual surface derivatives are NaN at electronic degeneracies.
+        The default method="adjoint" uses state-specific Z-vectors (optional PyTorch),
+        currently requiring nondegenerate HF orbitals; see gw.adjoint for
+        fidelity and limits. Standalone calls release their derivative caches
+        on return or failure. Use ``with bse.derivative_workspace():`` to
+        reuse spectra, Z-vectors, and first integral derivatives across calls.
+        Saved graph tensors use temporary disk storage by default;
+        storage="memory" retains them in RAM until the workspace exits.
+        Explicit method="forward" computes only first derivatives.
+        Integral, RHF, GW and BSE first-order
+        responses can be reused inside derivative_workspace(). Content checks
+        invalidate the cache when the reference or requested directions change.
+        Above the memory budget, directions are processed individually and
+        reusable first responses are stored in temporary disk files.
+        """
+        with self.derivative_workspace():
+            if method == 'adjoint' and getattr(self, 'qp_blocks', None) is not None:
+                raise NotImplementedError("Block-Dyson gradients require method='forward'.")
+            if method == 'adjoint':
+                from .adjoint import gradients
+                return gradients(self, state_ids, modes, **kwargs)
+            if method != 'forward':
+                raise ValueError("Gradient method must be forward or adjoint.")
+            from .response import energy_derivatives
+            return energy_derivatives(self, state_ids, modes, order=1, **kwargs)[0]
+
+    def hessian(self, state_ids=None, modes=None, *, method='adjoint', **kwargs):
+        """Return relaxed total-energy Hessians, shape (nstates, nmodes, nmodes).
+
+        Includes response through the complete excitation space. These are
+        surface curvatures, distinct from diagonal local-Hamiltonian G.
+        See gradient for units, method reference, and restrictions. Results
+        are stored in energy_hessian (energy_gradient is also computed).
+        The default method='adjoint' analytically differentiates the Z-vector gradient,
+        reusing first RHF response and mixed integral curvature; no second
+        electronic response tensors or finite differences. This extends the
+        gradient adaptation of Tölle, Kitsaras and Loos (2025),
+        doi:10.1021/acs.jpclett.5c02219; see gw.adjoint.hessians for fidelity
+        and restrictions. Saved tensors default to storage='disk'.
+        excitation_response='projected' uses the existing matrix-free BSE
+        actions and projected GMRES for eigenvector tangents; 'dense' remains
+        the default reference. GW screening and square-root derivatives remain
+        dense. excitation_response='physical' uses the stationary XY form
+        and exact static dielectric contractions to remove BSE square-root
+        derivatives; dynamic GW remains dense. See gw.adjoint.hessians for
+        references, fidelity, residual and degeneracy checks.
+        gw_response='spectral' replaces nested dynamic-GW root/inverse
+        derivatives with full-pole divided differences and one Sylvester
+        pullback. It retains the dense reference spectrum and response
+        contractions; it is not a matrix-free or truncated-pole method.
+        For adjoint response, columns=[...] selects direction indices and
+        returns shape (nstates, nmodes, nselected), retaining all rows.
+        For memory-bounded requests, method='polarization' uses summed
+        directional curvatures. method='mixed' propagates one direct mixed
+        second derivative from two disk-backed first responses and retains
+        Hessian-only first frequency responses after diagonal passes. Both
+        keep all mixed entries without finite differences. Small requests use
+        the full analytic response tensor with either selection.
+        """
+        with self.derivative_workspace():
+            if method == "adjoint" and getattr(self, "qp_blocks", None) is not None:
+                raise NotImplementedError("Block-Dyson Hessians require method='mixed' or 'polarization'.")
+            if method == "adjoint":
+                from .adjoint import hessians
+                return hessians(self, state_ids, modes, **kwargs)
+            from .response import energy_derivatives
+            return energy_derivatives(self, state_ids, modes, hessian_method=method, **kwargs)[1]
+
+    def block_quasiparticles(self, tolerance=1e-4):
+        """Prepare coupled matrix-Dyson orbital blocks, then call run().
+
+        Groups occupied and virtual orbitals separately by mean-field energy spread
+        (Hartree). Reuses the full frequency-dependent spectral self-energy,
+        including off-diagonal terms within each group. Distinct groups are
+        uncoupled in the local reference-projected orbital frame. This is an
+        explicit block-GW approximation, not a frozen-QP correction or SCGW.
+        Requires RHF or PBE0 RKS, exact spectral GW, full orbitals and
+        mean-field screening gaps.
+        See gw.block_dyson for construction and references.
+        """
+        from .block_dyson import prepare
+        return prepare(self, tolerance)
+
+    def vibronic_couplings(self, state_ids=None, modes=None, frame=None, *,
+                           order=2, method="forward", **kwargs):
+        r"""Analytic relaxed local Hamiltonian derivatives F and G.
+
+        With block_quasiparticles(), frame defaults to 'projected': occupied
+        and virtual orbitals are polar-aligned via C0.T S(Q) C(Q), a local
+        AO-coefficient projection. Diagonal-QP references default to 'relaxed'.
+        order=1 returns F alone. order=2 returns (F, G). The default
+        method='forward' uses analytic response. method='adjoint' uses matrix
+        Dyson pullbacks for projected block references.
+
+        Forward first/second differentiation of RHF CPHF, charge RPA,
+        zero-broadening diagonal G0W0 Dyson roots and static singlet BSE.
+        This adapts the fully relaxed gradient formulation of Tölle,
+        Kitsaras and Loos, JPCL 16, 11134–11143 (2025),
+        doi:10.1021/acs.jpclett.5c02219, using forward response instead of
+        their Lagrangian. Integral response reuses PyQED's analytic Gaussian
+        and fixed-rank RI/CD implementations. No finite differences.
+
+        Projected forward response also supports builtin closed-shell PBE0
+        (Adamo and Barone, JCP 110, 6158, doi:10.1063/1.478522) with
+        mean-field screening gaps. It differentiates the discrete moving-grid
+        hybrid KS equations and the block-local exchange minus XC shift.
+        This adapts Johnson and Frisch, JCP 100, 7429, doi:10.1063/1.466887,
+        with Libxc third derivatives for the second KS potential response.
+
+        Builtin real closed-shell orbitals, exact spectral G0W0, TDH screening
+        and complete orbital spaces are required. Degenerate orbital blocks
+        use a parallel subspace gauge; repeated screening poles use analytic
+        matrix square roots/resolvents. ``degeneracy_tol`` groups reference
+        orbital energies in Hartree (default 1e-7). Occupied/virtual subspaces
+        must remain separated by a gap. RI requires an unscreened
+        Cholesky metric; CD retains fixed pivots/rank. Response is dense in
+        transition space, with an explicit memory gate; factors stay factored.
+
+        Inside a degenerate block, full self-energy response replaces the
+        basis-dependent diagonal-only derivative. The symmetry-protected QP
+        root and its frequency residue must be scalar within that block.
+        Second-order Hermitian Dyson partitioning adapts Löwdin, JCP 19,
+        1396 (1951), doi:10.1063/1.1748067; matrix-function response adapts
+        Higham and Relton, SIMAX 35, 1019 (2014), doi:10.1137/130945259.
+        Couplings between distinct reference orbital blocks are omitted.
+        This is a block extension of diagonal G0W0, not full matrix GW.
+
+        ``frame='relaxed'`` freezes reference exciton amplitudes in the
+        smoothly continued canonical excitation frame (TDA), or the
+        positive-frequency Hermitian Casida frame (full BSE). These are
+        effective-Hamiltonian derivatives, not fixed real-space many-electron
+        matrix elements or exact nonadiabatic couplings. The moving-frame
+        transverse kinetic connection is not included. Use in RSH/CGLDR is
+        the explicitly Q-independent-link approximation documented there.
+
+        F has shape (nstates,nstates,nmodes), G has shape
+        (nstates,nstates,nmodes,nmodes); without modes the trailing axes are
+        (natom,3) and (natom,3,natom,3). Modes are dR/dQ in bohr.
+        State indices are zero-based EXCITATIONS; no ground state is included.
+        Total energies include the mean-field ground energy and its common
+        relaxed derivatives. For isolated states diagonal F equals surface gradients;
+        diagonal G is not a surface Hessian. ``self.energy_gradient`` and
+        ``self.energy_hessian`` store mode-space surface derivatives, including
+        response through ALL excitation states. Surface gradients/Hessians are NaN at electronic
+        degeneracies (F/G remain defined); ``derivative_info`` records this.
+        ``subspace_gradient``/``subspace_hessian`` instead differentiate the
+        retained energy trace, including omitted-state response; these are
+        defined for complete multiplets separated from the discarded states.
+        F supplies LVC coefficients, G supplies QVC coefficients in this
+        effective frame. Keep entire electronic multiplets in a vibronic model.
+        """
+        if frame is None:
+            frame = 'projected' if getattr(self, 'qp_blocks', None) is not None else 'relaxed'
+        if order not in (1, 2):
+            raise ValueError('order must be 1 or 2')
+        if method == 'adjoint':
+            if hasattr(self._scf, 'xc'):
+                raise NotImplementedError('Use forward response for PBE0 vibronic couplings.')
+            if frame != 'projected':
+                raise ValueError("Matrix adjoints require frame='projected'.")
+            from .adjoint import matrix_derivatives
+            return matrix_derivatives(self,state_ids,modes,order=order,**kwargs)
+        if method != 'forward':
+            raise ValueError("method must be 'forward' or 'adjoint'")
+        if order == 2:
+            from .response import _derivatives
+            return _derivatives(self, state_ids, modes, frame, order=2, **kwargs)
+        from pyqed.qchem.geometric import _as_cartesian_mode_matrix
+        from .response import _derivatives
+        directions = (np.eye(3*self.mol.natom) if modes is None else
+                      _as_cartesian_mode_matrix(modes, self.mol.natom))
+        with self.derivative_workspace():
+            blocks = [_derivatives(self, state_ids, direction[None], frame,
+                                   order=1, matrix_first=True, **kwargs)
+                      for direction in directions]
+        self.F = np.concatenate(blocks, axis=-1)
+        self.G = None
+        return (self.F.reshape(*self.F.shape[:2], self.mol.natom, 3)
+                if modes is None else self.F)
+
+    @property
+    def e_tot(self):
+        """Mean-field reference plus neutral excitation energies (excited roots only)."""
+        if self.e is None:
+            return None
+        return float(self._scf.e_tot) + np.asarray(self.e)
+
     def save(self, path):
         """Export available results to NPZ (energies in Hartree, no pickle).
 
@@ -478,10 +724,12 @@ class BSE(object):
         arrays = dict(excitation_energy=self.e, energy_unit=np.asarray('hartree'),
                       metric=np.asarray(self.bse_metric),
                       info_json=np.asarray(json.dumps(json_value(self.info))))
-        for key in ('x', 'y', 'e_qp', 'orbital_indices'):
+        for key in ('x', 'y', 'e_qp', 'orbital_indices', 'qp_matrix'):
             value = getattr(self, key, None)
             if value is not None:
                 arrays[key] = value
+        if getattr(self, 'qp_blocks', None) is not None:
+            arrays['qp_blocks_json'] = np.asarray(json.dumps(json_value(self.qp_blocks)))
         path = Path(path)
         with path.open('wb') as stream:
             np.savez(stream, **arrays)
@@ -496,7 +744,7 @@ class BSE(object):
         The destination must not exist; large arrays are stored as NPY files.
         """
         if getattr(self, "qp_blocks", None) is not None:
-            raise NotImplementedError("Static checkpoints do not store block-Dyson references.")
+            raise NotImplementedError("Block-Dyson static checkpoints are not supported; save() exports results.")
         from .checkpoint import save_checkpoint
         return save_checkpoint(self, path)
 
@@ -633,9 +881,10 @@ class BSE(object):
         return_info=False,
         return_vectors=False,
         batch_columns='auto',
+        guess=None,
     ):
         if not use_qp and getattr(self, "qp_blocks", None) is not None:
-            raise ValueError("Block Dyson requires use_qp=True.")
+            raise ValueError("A block-Dyson reference requires use_qp=True.")
         if not use_qp or self.e_qp is None:
             self.e_qp = self.e_mf.copy()
             if hasattr(self, "_screening_mf_energy"):
@@ -653,7 +902,7 @@ class BSE(object):
                 max_space=max_space,
                 return_info=return_info,
                 return_vectors=return_vectors,
-                batch_columns=batch_columns,
+                batch_columns=batch_columns, guess=guess,
             )
             return self
 
@@ -663,6 +912,8 @@ class BSE(object):
             batch_columns = None
         if batch_columns is not None:
             raise ValueError('batch_columns requires the iterative TDA path; set low_rank=True')
+        if guess is not None:
+            raise ValueError('TDA guesses require the iterative solver; set low_rank=True')
         self._ensure_screening()
         e, vec = self.bse(using_tda=True, using_casida=False)
         e = e[:nroots]
@@ -699,7 +950,7 @@ class BSE(object):
         if eigensolver not in (None, "arpack", "davidson", "response", "lanczos"):
             raise ValueError("eigensolver must be response, lanczos, arpack or davidson")
         if not use_qp and getattr(self, "qp_blocks", None) is not None:
-            raise ValueError("Block Dyson requires use_qp=True.")
+            raise ValueError("A block-Dyson reference requires use_qp=True.")
         if not use_qp or self.e_qp is None:
             self.e_qp = self.e_mf.copy()
             if hasattr(self, "_screening_mf_energy"):
@@ -789,6 +1040,7 @@ class BSE(object):
         return_info=False,
         return_vectors=True,
         batch_columns='auto',
+        guess=None,
     ):
         return solve_tda(
             self,
@@ -798,7 +1050,7 @@ class BSE(object):
             max_space=max_space,
             return_info=return_info,
             return_vectors=return_vectors,
-            batch_columns=batch_columns,
+            batch_columns=batch_columns, guess=guess,
         )
 
     def as_scanner(
@@ -810,6 +1062,10 @@ class BSE(object):
         mf_kwargs=None,
         run_kwargs=None,
         return_object=False,
+        *,
+        with_nac=False,
+        device="cpu",
+        response_method="forward",
     ):
         """Return a callable scanner for GW/BSE potential-energy scans.
 
@@ -817,6 +1073,11 @@ class BSE(object):
         ``[E0, E0 + Omega_1, ...]`` using the SCF ground-state reference.
         Use ``energy="excitation"`` for only BSE/TDA excitation energies, or
         ``energy="rpa"`` for an RPA-shifted ground-state reference.
+
+        For solved molecular GW/TDA, ``as_scanner(with_nac=True)`` returns a
+        callable yielding (energies, gradients, NACs). Each call warm-starts
+        from that scanner's last successful geometry. The scanner captures the
+        TDA object's nac_method at construction.
         """
         return GWBSEScanner(
             self,
@@ -828,242 +1089,8 @@ class BSE(object):
             run_kwargs=run_kwargs,
             return_object=return_object,
             solver_cls=self.__class__,
+            with_nac=with_nac, device=device, response_method=response_method,
         )
-
-
-    def clear_derivative_cache(self):
-        """Release the geometry-local adjoint workspace and its disk files."""
-        from .adjoint_workspace import clear
-        clear(self)
-        self._adjoint_workspace = None
-        self._first_response_cache = None
-
-    @contextmanager
-    def derivative_workspace(self):
-        """Reuse derivative intermediates within a block; release them on exit.
-
-        Standalone gradient(), hessian(), and derivatives() calls each own
-        a temporary workspace. Nesting them inside this context retains
-        compatible intermediates until the outermost block exits. A failed
-        calculation clears the workspace immediately. Copies do not inherit
-        the original object's active context.
-        """
-        owner, depth = getattr(self, '_derivative_context', (None, 0))
-        depth = depth if owner == id(self) else 0
-        self._derivative_context = (id(self), depth + 1)
-        try:
-            yield self
-        except BaseException:
-            self.clear_derivative_cache()
-            raise
-        finally:
-            self._derivative_context = (id(self), depth)
-            if depth == 0:
-                self.clear_derivative_cache()
-
-    def derivatives(self, state_ids=None, modes=None, *, order=2, **kwargs):
-        """Return a gradient (order=1) or (gradient, Hessian) (order=2).
-
-        Uses the methods, units and restrictions documented by gradient()
-        and hessian(). The second-order path computes both arrays in one
-        Hessian evaluation, without a separate gradient call. Existing
-        compatible intermediates may be reused; derivative caches and their
-        temporary files are released on return or failure. Output arrays
-        remain available as energy_gradient and energy_hessian. Selected
-        Hessian columns retain the gradient along all requested modes.
-        """
-        with self.derivative_workspace():
-            if isinstance(order, (bool, np.bool_)) or order not in (1, 2):
-                raise ValueError('Derivative order must be 1 or 2.')
-            if order == 1:
-                return self.gradient(state_ids, modes, **kwargs)
-            hessian = self.hessian(state_ids, modes, **kwargs)
-            return self.energy_gradient, hessian
-
-    def gradient(self, state_ids=None, modes=None, *, method="adjoint", **kwargs):
-        """Return relaxed total-energy gradients, shape (nstates, nmodes).
-
-        States index excitations from zero; energies are RHF plus excitation.
-        Modes are Cartesian dR/dQ in bohr. Without modes the final axis is
-        flattened Cartesian (3*natom). Results are stored in energy_gradient.
-        Uses the analytic response adaptation of Tölle, Kitsaras and
-        Loos, JPCL 16, 11134–11143 (2025), doi:10.1021/acs.jpclett.5c02219.
-        Exact spectral RHF-G0W0 and full orbital spaces are required. See
-        vibronic_couplings for reference fidelity and response restrictions.
-        Individual surface derivatives are NaN at electronic degeneracies.
-        The default method="adjoint" uses state-specific Z-vectors (optional PyTorch),
-        currently requiring nondegenerate HF orbitals; see gw.adjoint for
-        fidelity and limits. Standalone calls release their derivative caches
-        on return or failure. Use ``with bse.derivative_workspace():`` to
-        reuse spectra, Z-vectors, and first integral derivatives across calls.
-        Saved graph tensors use temporary disk storage by default;
-        storage="memory" retains them in RAM until the workspace exits.
-        Explicit method="forward" computes only first derivatives.
-        Integral, RHF, GW and BSE first-order
-        responses can be reused inside derivative_workspace(). Content checks
-        invalidate the cache when the reference or requested directions change.
-        Above the memory budget, directions are processed individually and
-        reusable first responses are stored in temporary disk files.
-        """
-        with self.derivative_workspace():
-            if method == 'adjoint':
-                from .adjoint import gradients
-                return gradients(self, state_ids, modes, **kwargs)
-            if method != 'forward':
-                raise ValueError("Gradient method must be forward or adjoint.")
-            from .response import energy_derivatives
-            return energy_derivatives(self, state_ids, modes, order=1, **kwargs)[0]
-
-    def hessian(self, state_ids=None, modes=None, *, method='adjoint', **kwargs):
-        """Return relaxed total-energy Hessians, shape (nstates, nmodes, nmodes).
-
-        Includes response through the complete excitation space. These are
-        surface curvatures, distinct from diagonal local-Hamiltonian G.
-        See gradient for units, method reference, and restrictions. Results
-        are stored in energy_hessian (energy_gradient is also computed).
-        The default method='adjoint' analytically differentiates the Z-vector gradient,
-        reusing first RHF response and mixed integral curvature; no second
-        electronic response tensors or finite differences. This extends the
-        gradient adaptation of Tölle, Kitsaras and Loos (2025),
-        doi:10.1021/acs.jpclett.5c02219; see gw.adjoint.hessians for fidelity
-        and restrictions. Saved tensors default to storage='disk'.
-        excitation_response='projected' uses the existing matrix-free BSE
-        actions and projected GMRES for eigenvector tangents; 'dense' remains
-        the default reference. GW screening and square-root derivatives remain
-        dense. excitation_response='physical' uses the stationary XY form
-        and exact static dielectric contractions to remove BSE square-root
-        derivatives; dynamic GW remains dense. See gw.adjoint.hessians for
-        references, fidelity, residual and degeneracy checks.
-        gw_response='spectral' replaces nested dynamic-GW root/inverse
-        derivatives with full-pole divided differences and one Sylvester
-        pullback. It retains the dense reference spectrum and response
-        contractions; it is not a matrix-free or truncated-pole method.
-        For adjoint response, columns=[...] selects direction indices and
-        returns shape (nstates, nmodes, nselected), retaining all rows.
-        For memory-bounded requests, method='polarization' uses summed
-        directional curvatures. method='mixed' propagates one direct mixed
-        second derivative from two disk-backed first responses and retains
-        Hessian-only first frequency responses after diagonal passes. Both
-        keep all mixed entries without finite differences. Small requests use
-        the full analytic response tensor with either selection.
-        """
-        with self.derivative_workspace():
-            if method == "adjoint":
-                from .adjoint import hessians
-                return hessians(self, state_ids, modes, **kwargs)
-            from .response import energy_derivatives
-            return energy_derivatives(self, state_ids, modes, hessian_method=method, **kwargs)[1]
-
-    def block_quasiparticles(self, tolerance=1e-4):
-        """Prepare coupled matrix-Dyson orbital blocks, then call run().
-
-        Groups occupied and virtual orbitals separately by mean-field energy spread
-        (Hartree). Reuses the full frequency-dependent spectral self-energy,
-        including off-diagonal terms within each group. Distinct groups are
-        uncoupled in the local reference-projected orbital frame. This is an
-        explicit block-GW approximation, not a frozen-QP correction or SCGW.
-        Requires RHF or PBE0 RKS, exact spectral GW, full orbitals and
-        mean-field screening gaps.
-        See gw.block_dyson for construction and references.
-        """
-        from .block_dyson import prepare
-        return prepare(self, tolerance)
-
-    def vibronic_couplings(self, state_ids=None, modes=None, frame=None, *,
-                           order=2, method="forward", **kwargs):
-        r"""Analytic relaxed local Hamiltonian derivatives F and G.
-
-        With block_quasiparticles(), frame defaults to 'projected': occupied
-        and virtual orbitals are polar-aligned via C0.T S(Q) C(Q), a local
-        AO-coefficient projection. Diagonal-QP references default to 'relaxed'.
-        order=1 returns F alone. order=2 returns (F, G). The default
-        method='forward' uses analytic response.
-
-        Forward first/second differentiation of RHF CPHF, charge RPA,
-        zero-broadening diagonal G0W0 Dyson roots and static singlet BSE.
-        This adapts the fully relaxed gradient formulation of Tölle,
-        Kitsaras and Loos, JPCL 16, 11134–11143 (2025),
-        doi:10.1021/acs.jpclett.5c02219, using forward response instead of
-        their Lagrangian. Integral response reuses PyQED's analytic Gaussian
-        and fixed-rank RI/CD implementations. No finite differences.
-
-        Projected forward response also supports builtin closed-shell PBE0
-        (Adamo and Barone, JCP 110, 6158, doi:10.1063/1.478522) with
-        mean-field screening gaps. It differentiates the discrete moving-grid
-        hybrid KS equations and the block-local exchange minus XC shift.
-        This adapts Johnson and Frisch, JCP 100, 7429, doi:10.1063/1.466887,
-        with Libxc third derivatives for the second KS potential response.
-
-        Builtin real closed-shell orbitals, exact spectral G0W0, TDH screening
-        and complete orbital spaces are required. Degenerate orbital blocks
-        use a parallel subspace gauge; repeated screening poles use analytic
-        matrix square roots/resolvents. ``degeneracy_tol`` groups reference
-        orbital energies in Hartree (default 1e-7). Occupied/virtual subspaces
-        must remain separated by a gap. RI requires an unscreened
-        Cholesky metric; CD retains fixed pivots/rank. Response is dense in
-        transition space, with an explicit memory gate; factors stay factored.
-
-        Inside a degenerate block, full self-energy response replaces the
-        basis-dependent diagonal-only derivative. The symmetry-protected QP
-        root and its frequency residue must be scalar within that block.
-        Second-order Hermitian Dyson partitioning adapts Löwdin, JCP 19,
-        1396 (1951), doi:10.1063/1.1748067; matrix-function response adapts
-        Higham and Relton, SIMAX 35, 1019 (2014), doi:10.1137/130945259.
-        Couplings between distinct reference orbital blocks are omitted.
-        This is a block extension of diagonal G0W0, not full matrix GW.
-
-        ``frame='relaxed'`` freezes reference exciton amplitudes in the
-        smoothly continued canonical excitation frame (TDA), or the
-        positive-frequency Hermitian Casida frame (full BSE). These are
-        effective-Hamiltonian derivatives, not fixed real-space many-electron
-        matrix elements or exact nonadiabatic couplings. The moving-frame
-        transverse kinetic connection is not included. Use in RSH/CGLDR is
-        the explicitly Q-independent-link approximation documented there.
-
-        F has shape (nstates,nstates,nmodes), G has shape
-        (nstates,nstates,nmodes,nmodes); without modes the trailing axes are
-        (natom,3) and (natom,3,natom,3). Modes are dR/dQ in bohr.
-        State indices are zero-based EXCITATIONS; no ground state is included.
-        Total energies include the mean-field ground energy and its common
-        relaxed derivatives. For isolated states diagonal F equals surface gradients;
-        diagonal G is not a surface Hessian. ``self.energy_gradient`` and
-        ``self.energy_hessian`` store mode-space surface derivatives, including
-        response through ALL excitation states. Surface gradients/Hessians are NaN at electronic
-        degeneracies (F/G remain defined); ``derivative_info`` records this.
-        ``subspace_gradient``/``subspace_hessian`` instead differentiate the
-        retained energy trace, including omitted-state response; these are
-        defined for complete multiplets separated from the discarded states.
-        F supplies LVC coefficients, G supplies QVC coefficients in this
-        effective frame. Keep entire electronic multiplets in a vibronic model.
-        """
-        if frame is None:
-            frame = 'projected' if getattr(self, 'qp_blocks', None) is not None else 'relaxed'
-        if order not in (1, 2):
-            raise ValueError('order must be 1 or 2')
-        if method != 'forward':
-            raise ValueError("Matrix vibronic couplings require method='forward'.")
-        if order == 2:
-            from .response import _derivatives
-            return _derivatives(self, state_ids, modes, frame, order=2, **kwargs)
-        from pyqed.qchem.geometric import _as_cartesian_mode_matrix
-        from .response import _derivatives
-        directions = (np.eye(3*self.mol.natom) if modes is None else
-                      _as_cartesian_mode_matrix(modes, self.mol.natom))
-        with self.derivative_workspace():
-            blocks = [_derivatives(self, state_ids, direction[None], frame,
-                                   order=1, matrix_first=True, **kwargs)
-                      for direction in directions]
-        self.F = np.concatenate(blocks, axis=-1)
-        self.G = None
-        return (self.F.reshape(*self.F.shape[:2], self.mol.natom, 3)
-                if modes is None else self.F)
-
-    @property
-    def e_tot(self):
-        """RHF reference plus neutral excitation energies (excited roots only)."""
-        if self.e is None:
-            return None
-        return float(self._scf.e_tot) + np.asarray(self.e)
 
 
 class TDA(BSE):
@@ -1073,6 +1100,70 @@ class TDA(BSE):
     the TDA eigenproblem and uses the TDA wavefunction-overlap metric by
     default.
     """
+
+    _nac_method = "pwa"
+
+    @property
+    def nac_method(self):
+        """NAC approximation used by nac() and newly constructed scanners."""
+        return self._nac_method
+
+    @nac_method.setter
+    def nac_method(self, value):
+        if value not in ("pwa", "quadratic", "quadratic_force"):
+            raise ValueError("nac_method must be 'pwa', 'quadratic', or 'quadratic_force'.")
+        self._nac_method = value
+
+    def nac(self, state_ids=None, modes=None, *, include_ground=True,
+            degeneracy_tol=1e-7, max_memory=None):
+        """Analytic derivative couplings <I|dJ> of molecular singlet TDA states.
+
+        Select zero-based excitation indices in the desired order. By default
+        prepend the RHF ground state. Return (states,states,atoms,3) in inverse
+        bohr, or (states,states,modes) for supplied displacement directions.
+        Requires isolated roots and the real diagonal-QP RHF/G0W0 reference
+        supported by vibronic_couplings. Retain converged TDA vectors.
+
+        Differentiates the spin-adapted singles representation, adapting the
+        moving-basis CIS connection of Fatehi et al., JCP 135, 234101 (2011),
+        https://pubmed.ncbi.nlm.nih.gov/22191862/, to PyQED's relaxed static
+        GW/TDA Hamiltonian (Tölle et al., JPCL 16, 11134, 2025,
+        doi:10.1021/acs.jpclett.5c02219). Returns the lab-frame connection without
+        electron-translation factors. The default nac_method="pwa" differentiates singles.
+        "quadratic" adapts Zhang and Herbert, JCP 142, 064109 (2015),
+        doi:10.1063/1.4907376, to the static BSE kernel with the difference-frequency
+        pair response of Himmelsbach and Holzer (arXiv:2410.11406), neglecting
+        the electronic hyperkernel. This moving-basis model is an adaptation.
+        "quadratic_force" contracts the pair density with the bare nuclear operator
+        and divides by the gap (complete-basis force-form estimate).
+        """
+        return self._surface_response(state_ids, modes, include_ground, degeneracy_tol, max_memory)[1]
+
+    def _surface_response(self, state_ids=None, modes=None, include_ground=True,
+                          degeneracy_tol=1e-7, max_memory=None, device="cpu",
+                          response_method="forward"):
+        from .response import _derivatives
+        nac_method = self.nac_method
+
+        if getattr(self, 'qp_blocks', None) is not None:
+            raise NotImplementedError('TDA NACs currently require diagonal quasiparticle energies.')
+        if getattr(self, 'x', None) is None:
+            raise ValueError('TDA NACs require a completed solve with excitation vectors.')
+        if self.bse_metric != 'tda':
+            raise ValueError('TDA NACs require TDA excitation vectors.')
+        if not isinstance(include_ground, (bool, np.bool_)):
+            raise ValueError('include_ground must be boolean.')
+        with self.derivative_workspace():
+            if response_method == 'adjoint':
+                if device != 'cpu' or nac_method != 'pwa':
+                    raise ValueError('Surface adjoints require CPU and PWA NACs.')
+                from .pwa_adjoint import surface_response
+                return surface_response(self, state_ids, modes, include_ground, degeneracy_tol, max_memory)
+            if response_method != 'forward':
+                raise ValueError('response_method must be forward or adjoint.')
+            return _derivatives(self, state_ids, modes, order=1, matrix_first=True,
+                                nac_ground=include_ground, nac_method=nac_method, degeneracy_tol=degeneracy_tol,
+                                max_memory=max_memory, device=device)
 
     def run(
         self,
@@ -1085,11 +1176,14 @@ class TDA(BSE):
         return_info=False,
         return_vectors=False,
         batch_columns='auto',
+        guess=None,
     ):
         """Solve TDA; ``batch_columns`` enables batched iterative actions.
 
         With factorized integrals, ``low_rank='auto'`` selects this path.
         Otherwise set ``low_rank=True`` explicitly; dense solves reject batching.
+        For iterative solves, guess supplies one excitation-space column per
+        requested root. The initial subspace also includes low diagonal entries.
         """
         return self._run_tda(
             nroots=nroots,
@@ -1100,7 +1194,7 @@ class TDA(BSE):
             max_space=max_space,
             return_info=return_info,
             return_vectors=return_vectors,
-            batch_columns=batch_columns,
+            batch_columns=batch_columns, guess=guess,
         )
 
     def wavefunction_overlap(
@@ -1118,7 +1212,12 @@ class TDA(BSE):
 
 
 class GWBSEScanner:
-    """Callable GW/BSE scanner for geometry-dependent excitation energies."""
+    """Detached GW/BSE scanner; ``point`` exposes CGLDR electronic objects.
+
+    ``point`` uses excited-only ``BSE.e_tot`` indexing. The existing callable
+    energy views can additionally include a ground root, but that root is not
+    a BSE response state. Previous points and the input reference stay intact.
+    """
 
     def __init__(
         self,
@@ -1131,9 +1230,12 @@ class GWBSEScanner:
         run_kwargs=None,
         return_object=False,
         solver_cls=BSE,
+        *, with_nac=False, device="cpu", response_method="forward",
     ):
         if getattr(base, "qp_blocks", None) is not None:
-            raise NotImplementedError("Block-Dyson scanners require orbital block tracking.")
+            raise NotImplementedError("Block-Dyson scans require reference-block and projected-orbital tracking.")
+        from .response import _detached
+        base = _detached(base)
         self.base = base
         self.mol = base.mol
         self.mf = base._scf
@@ -1147,14 +1249,20 @@ class GWBSEScanner:
         self.mf_kwargs = {} if mf_kwargs is None else dict(mf_kwargs)
         self.run_kwargs = {} if run_kwargs is None else dict(run_kwargs)
         self.return_object = return_object
+        self.with_nac = with_nac
+        self.frame = None
+        self.device = device
+        self.response_method = response_method
         self.e_scf = None
         self.e0 = None
         self.e = None
+        if with_nac:
+            self.validate_surface_hopping()
 
-    def _prepare_mol(self, mol_or_geom):
+    def _prepare_mol(self, mol_or_geom, template):
         if isinstance(mol_or_geom, np.ndarray):
             from .response import _detached
-            mol = _detached(self.mol)
+            mol = _detached(template)
             mol.set_geom(np.asarray(mol_or_geom, dtype=float).reshape(mol.natom, 3))
             return _rebuild_scan_mol(mol)
 
@@ -1165,33 +1273,43 @@ class GWBSEScanner:
             return _rebuild_scan_mol(mol)
         return mol
 
-    def _run_mf(self, mol):
+    def _run_mf(self, mol, reference, surface):
         from pyqed.qchem.hf.rhf import RHF
 
-        kwargs = _copy_mf_scan_options(self.mf)
+        kwargs = _copy_mf_scan_options(reference)
+        if surface:
+            kwargs.update(tol=reference.conv_tol, conv_tol_dm=reference.conv_tol_dm,
+                          conv_tol_grad=reference.conv_tol_grad)
         kwargs.update(self.mf_kwargs)
-        mf = RHF(mol, init_guess=getattr(self.mf, "init_guess", "hcore"))
-        mf.max_cycle = getattr(self.mf, "max_cycle", mf.max_cycle)
+        mf = RHF(mol, init_guess=getattr(reference, "init_guess", "hcore"))
+        mf.max_cycle = getattr(reference, "max_cycle", mf.max_cycle)
         mf.run(**kwargs)
         return mf
 
-    def _run_gw(self, mf):
+    def _run_gw(self, mf, previous, surface):
         from pyqed.gw.gw import GW
 
-        freq_int = getattr(self.gw, "freq_int", "ac") if self.gw is not None else "ac"
+        freq_int = getattr(previous.gw, "freq_int", "ac")
         gw = GW(mf, screening=self.base.screening, eta=self.base.eta, freq_int=freq_int,
-                threads=getattr(self.gw, 'threads', 1), vhf_df=getattr(self.gw, 'vhf_df', False))
-        gw.run(method=self.gw_method, **self.gw_kwargs)
+                threads=getattr(previous.gw, 'threads', 1), vhf_df=getattr(previous.gw, 'vhf_df', False))
+        options = self.gw_kwargs.copy()
+        if surface:
+            from pyqed import num_workers
+            from .gw import _dyson
+            options.setdefault('qp_guess', previous.e_qp)
+            if _dyson is not None and _dyson.openmp_available():
+                options.setdefault('qp_workers', min(num_workers(), mf.mol.workers))
+        gw.run(method=self.gw_method, **options)
         return gw
 
-    def __call__(self, mol_or_geom):
-        mol = self._prepare_mol(mol_or_geom)
-        mf = self._run_mf(mol)
-        gw = self._run_gw(mf)
+    def _solve(self, mol_or_geom, previous, *, surface=False):
+        mol = self._prepare_mol(mol_or_geom, self.base.mol if surface else previous.mol)
+        mf = self._run_mf(mol, previous._scf, surface)
+        gw = self._run_gw(mf, previous, surface)
 
         nroots = self.nroots
         if nroots is None:
-            nroots = len(self.bse.e) if self.bse.e is not None else 10
+            nroots = len(previous.e) if previous.e is not None else 10
         run_kwargs = dict(self.run_kwargs)
         run_kwargs.setdefault("nroots", nroots)
 
@@ -1200,13 +1318,39 @@ class GWBSEScanner:
             orbital_window=getattr(self.base, 'orbital_window', None),
             threads=getattr(self.base, 'threads', 1),
             screening_energies=self.base.screening_energies,
-        ).run(**run_kwargs)
+        )
+        if isinstance(bse, TDA):
+            bse.nac_method = self.base.nac_method
+        if surface:
+            run_kwargs.setdefault('tol', 1e-9)
+            run_kwargs.setdefault('return_vectors', True)
+            if (bse._pair_factors is not None and run_kwargs.get('low_rank', 'auto') is not False
+                    and 'guess' not in run_kwargs):
+                overlap = _bse_cross_mo_overlap(previous, bse)
+                no = bse.nocc
+                x = previous.x.reshape(no, -1, nroots)
+                run_kwargs['guess'] = np.einsum('ij,iar,ab->jbr', overlap[:no, :no], x,
+                                                overlap[no:, no:], optimize=True).reshape(-1, nroots)
+        bse.run(**run_kwargs)
+        if surface and not bse.info['converged']:
+            if run_kwargs.pop('guess', None) is not None:
+                bse.run(**run_kwargs)
+            if not bse.info['converged']:
+                raise RuntimeError('GW/TDA hopping requires converged excitation vectors.')
+        return bse
 
-        self.mol = mol
-        self.mf = mf
-        self.gw = gw
+    def __call__(self, mol_or_geom):
+        if self.with_nac:
+            return self._surfaces(mol_or_geom)
+        return self._energy_scan(mol_or_geom)
+
+    def _energy_scan(self, mol_or_geom):
+        bse = self._solve(mol_or_geom, self.bse)
+        self.mol = bse.mol
+        self.mf = bse._scf
+        self.gw = bse.gw
         self.bse = bse
-        self.e_scf = float(mf.e_tot)
+        self.e_scf = float(self.mf.e_tot)
 
         if self.energy in ("excitation", "excited", "omega"):
             self.e0 = None
@@ -1215,14 +1359,12 @@ class GWBSEScanner:
             self.e0 = self.e_scf
             self.e = np.r_[self.e0, self.e0 + np.asarray(bse.e, dtype=float)]
         elif self.energy in ("rpa", "rpa_pes", "rpa-total", "rpa_total"):
-            self.e0 = float(gw.total_energy(method="rpa"))
+            self.e0 = float(self.gw.total_energy(method="rpa"))
             self.e = np.r_[self.e0, self.e0 + np.asarray(bse.e, dtype=float)]
         else:
             raise ValueError("energy must be 'pes', 'excitation', or 'rpa'.")
 
         return bse if self.return_object else self.e
-
-
 
     def point(self, geometry):
         """Return a detached BSE point with analytic derivative capabilities.
@@ -1231,8 +1373,59 @@ class GWBSEScanner:
         roots; explicit caller run controls take precedence.
         """
         self.run_kwargs.setdefault('tol',1e-9)
-        self(geometry)
+        self._energy_scan(geometry)
         return self.bse
+
+    @property
+    def nstates(self):
+        """Number of surfaces including the ground state for a solved reference."""
+        return 1 + (len(self.base.e) if self.nroots is None else self.nroots)
+
+    def validate_surface_hopping(self):
+        """Check the solved molecular reference before evaluating TDA surfaces."""
+        tda = self.base
+        if self.device not in ("cpu", "cuda"):
+            raise ValueError("GW/TDA surface device must be cpu or cuda.")
+        if not isinstance(tda, TDA) or tda.x is None:
+            raise ValueError('GW/TDA hopping requires a solved molecular TDA with vectors.')
+        if (tda.gw is None or tda.gw.method != 'g0w0' or tda.gw.freq_int != 'exact'
+                or tda.bse_metric != 'tda' or tda.orbital_window is not None
+                or not np.allclose(tda.e_qp, tda.gw.e_qp, atol=1e-12, rtol=0)):
+            raise ValueError('GW/TDA hopping requires full-space exact-spectral G0W0/TDA roots.')
+        if (self.nstates != len(tda.e) + 1 or self.run_kwargs.get('nroots', len(tda.e)) != len(tda.e)
+                or self.gw_method != 'g0w0' or not self.run_kwargs.get('use_qp', True)):
+            raise ValueError('GW/TDA hopping requires the solved reference root count and G0W0 energies.')
+        if self.device == "cuda" and getattr(tda.mol, "eri_factors", None) is None:
+            raise ValueError("CUDA GW/TDA surfaces require RI or Cholesky integral factors.")
+
+    def _surfaces(self, coords):
+        """Evaluate GW/TDA energies, gradients and couplings for one trajectory.
+
+        The previous density, dominant Dyson energies and MO-projected Davidson
+        vectors seed a fresh solve. PoleSpectrum checks the largest spectral weight
+        and Davidson checks excitation residuals (doi:10.1016/0021-9991(75)90065-0).
+        """
+        coords = np.asarray(coords, dtype=float).reshape(-1, 3)
+        if np.array_equal(coords, self.base.mol.atom_coords()):
+            tda = self.base
+        else:
+            old = self.base if self.frame is None else self.frame['tda']
+            tda = self._solve(coords, old, surface=True)
+        gradients, couplings = tda._surface_response(max_memory=self.base.max_memory, device=self.device,
+                                                     response_method=self.response_method)
+        energies = tda._scf.e_tot + np.r_[0., tda.e]
+        grads = gradients.reshape(self.nstates, -1)
+        nac = couplings.reshape(self.nstates, self.nstates, -1)
+        self.frame = dict(tda=tda, energies=energies, grads=grads, nac=nac)
+        return energies, grads, nac
+
+    @staticmethod
+    def tracking_overlap(left, right):
+        from pyqed.qchem.singles_overlap import singlet_singles_overlap
+        bra, ket = left['tda'], right['tda']
+        return singlet_singles_overlap(_bse_cross_mo_overlap(bra, ket), bra.x, ket.x,
+                                       occupied_bra=np.arange(bra.nocc),
+                                       occupied_ket=np.arange(ket.nocc), include_ground=True)
 
 
 
@@ -1372,17 +1565,6 @@ def _bse_tda_matvec(gw, x):
     return _bse_tda_matmat(gw, np.asarray(x).reshape(-1, 1), 1)[:, 0]
 
 
-def _qp_matrix_action(gw, vectors):
-    matrix = getattr(gw, 'qp_matrix', None)
-    if matrix is None:
-        return np.zeros_like(vectors)
-    no, nv = gw.nocc, gw.nso-gw.nocc
-    delta = matrix-np.diag(gw.e_qp)
-    x = np.asarray(vectors).reshape(no,nv,-1)
-    return (np.einsum('ab,ibk->iak',delta[no:,no:],x,optimize=True)
-            -np.einsum('ji,jak->iak',delta[:no,:no],x,optimize=True)).reshape(vectors.shape)
-
-
 def _factorized_bse_action(gw, vectors, batch_columns, kind):
     """Stream matching real RI/static factors without transition matrices."""
     threads = getattr(gw, 'threads', 1)
@@ -1444,6 +1626,17 @@ def _factorized_bse_action(gw, vectors, batch_columns, kind):
         out[:dim] += _qp_matrix_action(gw, vectors[:dim])
         out[dim:] -= _qp_matrix_action(gw, vectors[dim:])
     return out
+
+
+def _qp_matrix_action(gw, vectors):
+    matrix = getattr(gw, 'qp_matrix', None)
+    if matrix is None:
+        return np.zeros_like(vectors)
+    no, nv = gw.nocc, gw.nso-gw.nocc
+    delta = matrix-np.diag(gw.e_qp)
+    x = np.asarray(vectors).reshape(no,nv,-1)
+    return (np.einsum('ab,ibk->iak',delta[no:,no:],x,optimize=True)
+            -np.einsum('ji,jak->iak',delta[:no,:no],x,optimize=True)).reshape(vectors.shape)
 
 
 def _bse_tda_matmat(gw, vectors, batch_columns=8):
@@ -1643,8 +1836,12 @@ def solve_tda(
     return_info=False,
     return_vectors=True,
     batch_columns='auto',
+    guess=None,
 ):
     '''Lowest TDA-BSE roots from a factorized/matrix-free Davidson solve.
+
+    Supply one excitation-space column per root as ``guess``. Low-diagonal
+    directions supplement these columns within the Davidson space limit.
 
     ``batch_columns='auto'`` uses a memory-limited cap of eight columns,
     accounting for requested threads without equating columns with threads.
@@ -1664,12 +1861,22 @@ def solve_tda(
 
     _ensure_bse_screening(gw)
 
+    if guess is not None:
+        # Include the usual lowest-diagonal starts when a state crosses into the root window.
+        guess = np.asarray(guess)
+        if nroots == 1 and guess.ndim == 1:
+            guess = guess[:, None]
+        if guess.shape != (diag.size, nroots):
+            raise ValueError('TDA guess must have one excitation-space column per requested root.')
+        cold = np.zeros((diag.size, nroots))
+        cold[np.argsort(diag)[:nroots], np.arange(nroots)] = 1.
+        guess = np.column_stack((guess, cold))[:, :min(diag.size, 2*nroots, max_space or diag.size)]
     eigvals, eigvecs, info = davidson(
         lambda vec: _bse_tda_matvec(gw, vec),
         roots=nroots,
         tolerance=tol,
         iterations=max_cycle,
-        diag=diag,
+        diag=diag, guess=guess,
         space=max_space,
         return_info=True,
         return_partial=True,
@@ -2000,36 +2207,6 @@ def _bse_cross_mo_overlap(bra, ket, ao_overlap=None):
     )
 
 
-def _single_excitation_list(nocc, nmo):
-    occ = np.arange(nocc, dtype=int)
-    excitations = []
-    for i in range(nocc):
-        for a in range(nocc, nmo):
-            exc = occ.copy()
-            exc[i] = a
-            excitations.append((i, a, exc))
-    return occ, excitations
-
-
-def _singlet_single_excitation_metric(s_mo, nocc):
-    nmo_bra, nmo_ket = s_mo.shape
-    if nocc > nmo_bra or nocc > nmo_ket:
-        raise ValueError("nocc is larger than one of the MO spaces.")
-
-    occ_bra, bra_excitations = _single_excitation_list(nocc, nmo_bra)
-    occ_ket, ket_excitations = _single_excitation_list(nocc, nmo_ket)
-    occ_det = np.linalg.det(s_mo[np.ix_(occ_bra, occ_ket)])
-
-    metric = np.zeros((len(bra_excitations), len(ket_excitations)), dtype=s_mo.dtype)
-    for p, (_i, _a, bra_exc) in enumerate(bra_excitations):
-        det_bra_exc_occ = np.linalg.det(s_mo[np.ix_(bra_exc, occ_ket)])
-        for q, (_j, _b, ket_exc) in enumerate(ket_excitations):
-            det_exc_exc = np.linalg.det(s_mo[np.ix_(bra_exc, ket_exc)])
-            det_occ_ket_exc = np.linalg.det(s_mo[np.ix_(occ_bra, ket_exc)])
-            metric[p, q] = occ_det * det_exc_exc + det_bra_exc_occ * det_occ_ket_exc
-    return metric
-
-
 def bse_wavefunction_overlap(
     bra,
     ket,
@@ -2050,11 +2227,19 @@ def bse_wavefunction_overlap(
         raise ValueError("BSE wavefunction overlap requires the same electron count.")
 
     s_mo = _bse_cross_mo_overlap(bra, ket, ao_overlap=ao_overlap)
-    config_metric = _singlet_single_excitation_metric(s_mo, bra.nocc)
+    from pyqed.qchem.singles_overlap import singlet_singles_overlap
+    if bra.nocc > min(s_mo.shape):
+        raise ValueError("nocc is larger than one of the MO spaces.")
+
+    def contract_singles(left, right):
+        return singlet_singles_overlap(
+            s_mo, left, right, occupied_bra=np.arange(bra.nocc),
+            occupied_ket=np.arange(ket.nocc))
+
     bra_arr, bra_was_vector = _as_state_matrix(bra_vectors, "bra_vectors")
     ket_arr, ket_was_vector = _as_state_matrix(ket_vectors, "ket_vectors")
 
-    dim_bra, dim_ket = config_metric.shape
+    dim_bra, dim_ket = (bra.nocc * (size - bra.nocc) for size in s_mo.shape)
     mode = str(metric).lower()
     if mode == "auto":
         if bra_arr.shape[0] == dim_bra and ket_arr.shape[0] == dim_ket:
@@ -2067,13 +2252,16 @@ def bse_wavefunction_overlap(
     if mode == "tda":
         if bra_arr.shape[0] != dim_bra or ket_arr.shape[0] != dim_ket:
             raise ValueError("TDA BSE overlap expects vectors of length nocc*nvir.")
-        overlap = bra_arr.conj().T @ config_metric @ ket_arr
+        overlap = contract_singles(bra_arr, ket_arr)
     elif mode in {"full", "xy", "symplectic"}:
         if bra_arr.shape[0] != 2 * dim_bra or ket_arr.shape[0] != 2 * dim_ket:
             raise ValueError("Full BSE overlap expects vectors of length 2*nocc*nvir.")
         xb, yb = bra_arr[:dim_bra], bra_arr[dim_bra:]
         xk, yk = ket_arr[:dim_ket], ket_arr[dim_ket:]
-        overlap = xb.conj().T @ config_metric @ xk - yb.conj().T @ config_metric @ yk
+        # Stack X/Y columns so both terms share one occupied factorization.
+        nx, ny = xb.shape[1], xk.shape[1]
+        blocks = contract_singles(np.column_stack((xb, yb)), np.column_stack((xk, yk)))
+        overlap = blocks[:nx, :ny] - blocks[nx:, ny:]
     else:
         raise ValueError("metric must be 'auto', 'tda', or 'full'.")
 

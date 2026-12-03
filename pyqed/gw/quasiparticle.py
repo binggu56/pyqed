@@ -12,8 +12,11 @@ class PoleSpectrum:
     selection follows the quasiparticle definition discussed by Marie and
     Loos, JCTC 19, 3943–3957 (2023), doi:10.1021/acs.jctc.3c00281; this is not their SRG
     approximation. The arrowhead secular equation is monotone between poles.
-    Interval bounds on spectral weights discard intervals only when they
-    cannot beat the selected root. No finite real-frequency search window.
+    Bands of consecutive pole intervals are split in descending order of
+    their weight bound. Cauchy-Schwarz bounds the contribution from poles
+    in the band using their summed residues and the residual from outside
+    poles. A previous-frame energy prioritizes one interval. Every competing
+    band must still be excluded by weight or searched. No finite search window.
 
     Roots use the zero-broadening limit. Numerically negligible couplings
     with residue <= tol**2/(100*N) are omitted in selection only: their total
@@ -38,6 +41,7 @@ class PoleSpectrum:
             if poles is None:
                 poles,vectors = _charge_rpa(gw)
             self.poles = np.asarray(poles)
+            self.vectors = vectors
             self.couplings = _charge_spatial_couplings(gw,poles,vectors)
         self.centers = np.r_[self.energy[:self.nocc,None]-poles,
                              self.energy[self.nocc:,None]+poles].ravel()
@@ -50,6 +54,22 @@ class PoleSpectrum:
         self.static = np.full(len(self.energy),np.nan)
         self.searched = np.zeros(len(self.energy),dtype=int)
 
+    def _refine_orbital(self, p, root, bracket, static, residue, tol):
+        from scipy.optimize import newton
+        active = residue > 0
+        centers, residue = self.centers[active], residue[active]
+        def equation(x):
+            return x-self.reference[p]-static-np.sum(residue/(x-centers))
+        def slope(x):
+            return 1+np.sum(residue/(x-centers)**2)
+        root = newton(equation,root,fprime=slope,tol=tol/10,maxiter=50)
+        if not bracket[0] < root < bracket[1]:
+            raise RuntimeError(f'QP refinement crossed a pole interval for orbital {p}.')
+        error = abs(equation(root))
+        if error > max(tol,100*np.finfo(float).eps*max(1.,abs(root))):
+            raise RuntimeError(f'QP refinement residual for orbital {p}: {error:g}')
+        return root, 1/slope(root), error
+
     def refine(self, gw, tol=1e-12):
         """Refine the selected branches against the full zero-width self-energy.
 
@@ -59,32 +79,20 @@ class PoleSpectrum:
         pole intervals and all residues; it does not repeat or change the
         largest-weight search described in the class references.
         """
-        from scipy.optimize import newton
         if not np.isfinite(tol) or tol <= 0:
-            raise ValueError('Root refinement tolerance must be positive.')
+            raise ValueError("Root refinement tolerance must be positive.")
         roots, weights, residuals = self.roots.copy(), self.weights.copy(), self.residuals.copy()
         for p in np.flatnonzero(np.isfinite(roots)):
-            residue = (2*self.couplings[p]**2).ravel()
-            active = residue > 0
-            centers, residue = self.centers[active], residue[active]
-            def equation(x):
-                return x-self.reference[p]-self.static[p]-np.sum(residue/(x-centers))
-            def slope(x):
-                return 1+np.sum(residue/(x-centers)**2)
-            root = newton(equation,roots[p],fprime=slope,tol=tol/10,maxiter=50)
-            if not self.brackets[p,0] < root < self.brackets[p,1]:
-                raise RuntimeError(f'QP refinement crossed a pole interval for orbital {p}.')
-            error = abs(equation(root))
-            if error > max(tol,100*np.finfo(float).eps*max(1.,abs(root))):
-                raise RuntimeError(f'QP refinement residual for orbital {p}: {error:g}')
-            roots[p], weights[p], residuals[p] = root, 1/slope(root), error
+            roots[p], weights[p], residuals[p] = self._refine_orbital(
+                p, roots[p], self.brackets[p], self.static[p], (2*self.couplings[p]**2).ravel(), tol)
         self.roots, self.weights, self.residuals = roots, weights, residuals
         gw.qp_weights, gw.qp_residuals = weights.copy(), residuals.copy()
         gw.qp_selection_info = dict(gw.qp_selection_info, refinement='full-residue fixed-branch Newton')
         return roots.copy()
 
-    def solve(self,gw,orbs,tol=1e-9):
+    def solve(self,gw,orbs,tol=1e-9,*,guesses=None,workers=None):
         from .gw import _dyson,_sigma_x_diagonal
+        from pyqed.parallel import resolve_workers
         if _dyson is None or not hasattr(_dyson,'dominant'):
             raise RuntimeError('Build the GW Dyson kernel for dominant quasiparticle selection')
         ids=np.asarray(list(orbs))
@@ -93,20 +101,34 @@ class PoleSpectrum:
             raise ValueError('Require unique valid spatial orbital indices')
         if not np.isfinite(tol) or tol<=0:
             raise ValueError('Require a positive finite root tolerance')
+        if guesses is not None:
+            guesses = np.asarray(guesses, dtype=float)
+            if guesses.shape != self.energy.shape or not np.all(np.isfinite(guesses)):
+                raise ValueError('Provide one finite Dyson energy guess per orbital.')
         all_static=_sigma_x_diagonal(gw,ids)-np.diag(gw.v_mf)[2*ids]
         stale=(~np.isfinite(self.roots[ids]) | (self.tolerances[ids]>tol)
                | (self.static[ids]!=all_static))
         missing=ids[stale]
         static=all_static[stale]
-        batch=max(1,min(gw.threads,int(max(1e-6,gw.max_memory)*1e6/(128*len(self.centers)))))
+        workers = gw.threads if workers is None else resolve_workers(workers)
+        # Factorized batched indexing also gathers rank x orbital-pair data.
+        per_orbital = 128*len(self.centers)
+        if self.factors is not None:
+            per_orbital = max(per_orbital, 24*len(self.factors)*len(self.energy) + 16*len(self.centers))
+        batch=max(1,min(workers,int(max(1e-6,gw.max_memory)*1e6/per_orbital)))
         actual=1
         for first in range(0,len(missing),batch):
             targets=missing[first:first+batch]
             with threadpool_limits(limits=gw.threads,user_api='blas'):
-                residue=np.stack([(2*self.couplings[int(p)]**2).ravel() for p in targets])
+                residue = np.square(self.couplings[targets]).reshape(len(targets), -1)
+                residue *= 2
             result=_dyson.dominant(self.centers,residue,self.reference[targets],
-                                  static[first:first+batch],gw.threads,tol)
+                                  static[first:first+batch],workers,tol,
+                                  None if guesses is None else guesses[targets])
             roots,weights,residuals,used,bounds,searched,brackets=result
+            for j, p in enumerate(targets):
+                roots[j], weights[j], residuals[j] = self._refine_orbital(
+                    p, roots[j], brackets[j], static[first+j], residue[j], min(tol,1e-12))
             self.roots[targets],self.weights[targets],self.residuals[targets]=roots,weights,residuals
             self.excluded_bounds[targets],self.searched[targets],self.brackets[targets]=bounds,searched,brackets
             self.tolerances[targets]=tol
@@ -114,13 +136,14 @@ class PoleSpectrum:
             actual=max(actual,used)
         gw.qp_weights=self.weights.copy();gw.qp_residuals=self.residuals.copy()
         gw.qp_selection_info=dict(method='largest spectral weight',zero_broadening=True,
+            refinement='full-residue fixed-branch Newton',
             weight_bounds_checked=True,orbitals=ids.tolist(),
             excluded_weight_bounds=self.excluded_bounds[ids].tolist(),
             searched_intervals=self.searched[ids].tolist(),coupling_energy_error_bound_Ha=tol/10,
             fragmented_orbitals=ids[self.weights[ids]<.5].tolist())
         gw.threading_info=dict(algorithm='dominant Dyson poles',openmp=_dyson.openmp_available(),
-            requested_threads=gw.threads,actual_threads=actual,batch_orbitals=batch)
-        return self.refine(gw, tol=min(tol,1e-12)) if len(missing) else self.roots.copy()
+            requested_threads=workers,actual_threads=actual,batch_orbitals=batch)
+        return self.roots.copy()
 
 
 def spectrum(gw):

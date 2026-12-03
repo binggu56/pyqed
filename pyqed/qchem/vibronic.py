@@ -153,6 +153,16 @@ class LVC:
             )
         return h
 
+    def electronic_gradient(self, q: ArrayLike, include_harmonic=False) -> np.ndarray:
+        """Return dH/dq with shape (nstates, nstates, nmodes)."""
+        q = _as_1d(q, "q")
+        if q.size != self.nmodes:
+            raise ValueError(f"q must have shape ({self.nmodes},), got {q.shape}.")
+        gradient = self.linear_couplings.copy()
+        if include_harmonic:
+            gradient[np.diag_indices(self.nstates)] += self.omega * q
+        return gradient
+
     def adiabatic_energies(self, q: ArrayLike, include_harmonic=False) -> np.ndarray:
         """Return eigenvalues of the vibronic matrix at ``q``."""
 
@@ -418,6 +428,10 @@ class QVC(LVC):
                 self.omega, q**2
             )
         return h
+
+    def electronic_gradient(self, q: ArrayLike, include_harmonic=False) -> np.ndarray:
+        gradient = super().electronic_gradient(q, include_harmonic)
+        return gradient + np.einsum("abmn,n->abm", self.quadratic_couplings, q)
 
 
 def build_lvc(

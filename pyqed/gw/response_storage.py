@@ -6,12 +6,14 @@ changes evaluation/storage order only; the method approximations and primary
 references are those in response.py.
 """
 from contextlib import contextmanager, nullcontext
+from collections import OrderedDict
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import logging
 import mmap
+import os
 
 import numpy as np
 
@@ -20,6 +22,7 @@ _reference = ContextVar('response_reference', default=None)
 _pair_columns = ContextVar('response_pair_columns', default=None)
 _first_columns = ContextVar('response_first_columns', default=None)
 _ARRAY_MEMORY_BYTES = 65536
+_read_cache = ContextVar('response_read_cache', default=None)
 
 
 class _DiskArray:
@@ -27,9 +30,44 @@ class _DiskArray:
         self.path, self.offset = path, offset
         self.shape, self.dtype = array.shape, array.dtype
 
-    def read(self):
-        return np.memmap(self.path, mode='r', offset=self.offset,
-                         shape=self.shape, dtype=self.dtype)
+    def read(self, mode='r'):
+        context = _read_cache.get()
+        size = int(np.prod(self.shape))*self.dtype.itemsize
+        if context is None or size > context[1]:
+            return np.memmap(self.path, mode=mode, offset=self.offset,
+                             shape=self.shape, dtype=self.dtype)
+        cache, budget = context
+        window = max(mmap.ALLOCATIONGRANULARITY,
+                     min(64*1024**2, int(budget))//mmap.ALLOCATIONGRANULARITY*mmap.ALLOCATIONGRANULARITY)
+        start = self.offset//window*window
+        key = (self.path,start,mode)
+        needed = self.offset-start+size
+        block = cache.get(key)
+        if block is None or block.nbytes < needed:
+            length = min(os.path.getsize(self.path)-start,max(window,needed))
+            block = np.memmap(self.path,mode=mode,offset=start,shape=(length,),dtype='u1')
+            if length <= budget:
+                cache[key] = block
+        if key in cache:
+            cache.move_to_end(key)
+        while sum(a.nbytes for a in cache.values()) > budget:
+            cache.popitem(last=False)
+        value = block[self.offset-start:needed].view(self.dtype).reshape(self.shape)
+        value.offset = self.offset
+        # NumPy memmap slicing/copying does not inherit this tag. Only the
+        # exact immutable read view may be stored again without copying.
+        if mode == 'r':value._response_disk = self
+        return value
+
+
+@contextmanager
+def mapped_reads(max_bytes):
+    """Bound reuse of immutable mappings to this response call's lifetime."""
+    token = _read_cache.set((OrderedDict(), max_bytes))
+    try:
+        yield
+    finally:
+        _read_cache.reset(token)
 
 
 class _LinearArray:
@@ -63,6 +101,9 @@ class ResponseStore:
 
     def put(self, value):
         # Full mappings returned by read() already belong to a live store.
+        original = getattr(value, '_response_disk', None)
+        if original is not None and value.flags.c_contiguous:
+            return _DiskArray(original.path, original.offset, value)
         if (isinstance(value, np.memmap) and isinstance(value.base, mmap.mmap)
                 and value.filename is not None and value.mode == 'r'):
             return _DiskArray(str(value.filename), value.offset, value)
@@ -208,7 +249,7 @@ def _retain_new_first(target, source):
             _retain_new_first(target[key], value)
 
 
-def directional_derivatives(bse, ids, modes, backend, groups, budget, tolerance, order, *, method="polarization"):
+def directional_derivatives(bse, ids, modes, backend, groups, budget, tolerance, order, *, method="polarization", frame="relaxed"):
     """Evaluate individual gradients and selected Hessian pairs with disk caches.
 
     ``mixed`` propagates one cross derivative and retains Hessian-only first
@@ -227,13 +268,15 @@ def directional_derivatives(bse, ids, modes, backend, groups, budget, tolerance,
         cache = dict(key=key, store=ResponseStore(), directions={}, reference={})
     n, ns = len(modes), len(ids)
     gradient = np.empty((ns,n))
-    arguments = dict(state_ids=ids, backend=backend, max_memory=budget,
+    arguments = dict(state_ids=ids, backend=backend, max_memory=budget, frame=frame,
                      degeneracy_tol=tolerance, _bounded=True)
     try:
-        for i in range(n):
+        first_batches = _batched_columns(bse, modes, [(i,i) for i in range(n)], 'first', budget)
+        for (i, _), columns in first_batches:
             logging.getLogger(__name__).info('First response direction %d/%d', i+1, n)
             bse._first_response_cache = cache['directions'].get(i)
-            with storage(cache['store']), reference_scope(cache['reference'], cache['store']):
+            with storage(cache['store']), reference_scope(cache['reference'], cache['store']), \
+                    first_columns(columns), mapped_reads(min(budget*1e6/4, 512*1024**2)):
                 _derivatives(bse, modes=modes[i:i+1], order=1, **arguments)
             cache['directions'][i] = bse._first_response_cache
             gradient[:,i] = bse.energy_gradient[:,0]
@@ -258,7 +301,8 @@ def directional_derivatives(bse, ids, modes, backend, groups, budget, tolerance,
             scratch = ResponseStore()
             token = _pair_columns.set(columns)
             try:
-                with storage(scratch), reference_scope(cache['reference'], cache['store']):
+                with storage(scratch), reference_scope(cache['reference'], cache['store']), \
+                        mapped_reads(min(budget*1e6/4, 512*1024**2)):
                     with mixed_response() if mixed else nullcontext():
                         _derivatives(bse, modes=direction, order=2, **arguments)
             finally:
@@ -288,6 +332,7 @@ def directional_derivatives(bse, ids, modes, backend, groups, budget, tolerance,
                                    retained_subspace_trace_hessian=trace.tolist())
         return f,g
     finally:
+        first_batches.close()
         bse._first_response_cache = cache
 
 

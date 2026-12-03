@@ -4,16 +4,17 @@
 Native nuclear gradients for AO-based RKS.
 """
 
+from copy import copy
+
 import numpy as np
 
 from pyqed.qchem.mol import grad_nuc
-
-from .grid import (
-    becke_weight_response,
-    density_gradient_on_grid,
-    density_hessian_on_grid,
-    density_on_grid,
+from pyqed.qchem.basis_derivatives import (
+    _ao_atom_indices, one_electron_derivatives,
+    one_index_one_electron_derivatives,
 )
+
+from .grid import becke_weight_response
 from .xc import eval_xc, hybrid_coeff, xc_type
 
 
@@ -23,10 +24,26 @@ class Gradients:
 
     Notes
     -----
-    Native frozen-grid LDA and pure-GGA paths are implemented. More general cases still
-    need additional machinery:
-    - moving-grid response for atom-centered quadratures;
-    - hybrid exchange response for hybrid functionals.
+    Restricted LDA, GGA and global-hybrid GGA gradients include frozen-grid
+    and atom-centered moving-grid response. The finite-basis KS formulation
+    follows Pople, Gill and Johnson, Chem. Phys. Lett. 199, 557-560 (1992),
+    https://doi.org/10.1016/0009-2614(92)85009-Y, with the global-hybrid
+    exact-exchange energy differentiated explicitly. This is an adaptation. Range-separated hybrids, meta-GGAs, unrestricted references, and dispersion forces are unsupported.
+    AO integral derivatives use the project-local Gaussian engine explicitly;
+    there is no libcint/PySCF derivative fallback. Exact and CD/RI ERIs are
+    supported. The latter include factor and auxiliary-metric response;
+    see ``eri_response`` for references and fixed-pivot/rank restrictions.
+    XC forces contract the Hermitian density before quadrature and share
+    density/XC intermediates within each call, including moving-grid response.
+    The active gradient evaluates XC in ``grid_block_size`` point blocks
+    (default 2048), retaining only block-local AO Hessians and density products.
+    SCF AO values and first derivatives may still span the full grid. Public
+    matrix-response helpers retain their full-grid reference behavior.
+    This changes contraction order only, with no additional approximation.
+    Hartree and exact-exchange forces use contracted reverse differentiation, adapting the
+    fixed-pivot CD derivatives of Aquilante, Lindh and Pedersen, JCP 129,
+    034106 (2008), https://doi.org/10.1063/1.2955755; pivot/rank switches
+    are not differentiated. This contraction changes no gradient terms.
     """
 
     def __init__(self, mf):
@@ -36,7 +53,8 @@ class Gradients:
         self.de = None
         self.de_elec = None
         self.de_nuc = None
-        self._cbasis = None
+        self.derivative_info = None
+        self.grid_block_size = 2048
 
     def dump_flags(self):
         return self
@@ -48,20 +66,10 @@ class Gradients:
             )
 
     def _unsupported_reasons(self):
-        reasons = [
-            "AO derivative integrals require a local libcint-compatible backend.",
-        ]
-
+        reasons = []
         if xc_type(self.base.xc) not in ('LDA', 'GGA'):
             reasons.append(
                 f"XC functional '{self.base.xc}' needs native {xc_type(self.base.xc)} response terms."
-            )
-
-        hyb = hybrid_coeff(self.base.xc)
-        if hyb != 0.0:
-            reasons.append(
-                f"XC functional '{self.base.xc}' uses exact exchange (hyb={hyb:.6f}), "
-                "so exchange-gradient terms are also required."
             )
 
         if getattr(self.grid, 'moves_with_atoms', False):
@@ -75,19 +83,6 @@ class Gradients:
                 )
 
         return reasons
-
-    def _gradient_supported(self):
-        return (
-            hybrid_coeff(self.base.xc) == 0.0
-            and xc_type(self.base.xc) in ('LDA', 'GGA')
-            and (
-                not getattr(self.grid, 'moves_with_atoms', False)
-                or (
-                    getattr(self.grid, 'owners', None) is not None
-                    and getattr(self.grid, 'local_weights', None) is not None
-                )
-            )
-        )
 
     def _ensure_ao_grad(self):
         if getattr(self.grid, 'ao_grad', None) is None:
@@ -105,38 +100,6 @@ class Gradients:
                 )
             self.grid.attach_hessians(self.mol)
 
-    def _build_cbasis(self):
-        if self._cbasis is not None:
-            return self._cbasis
-
-        try:
-            from pyqed.qchem._libcint import CBasis1e
-        except Exception as exc:
-            raise NotImplementedError(
-                "Native analytic RKS gradients require the local libcint wrapper "
-                "and a libcint-compatible shared library."
-            ) from exc
-
-        if getattr(self.mol, '_bas', None) is None:
-            raise ValueError(
-                "mol._bas is not available. Build the molecule first."
-            )
-
-        coord_type = getattr(self.mol._bas[0], 'coord_type', 'spherical')
-        self._cbasis = CBasis1e(
-            self.mol._bas,
-            self.mol.atom_symbols(),
-            self.mol.atom_coords(),
-            coord_type=coord_type,
-        )
-        return self._cbasis
-
-    def _move_comp_axis_first(self, arr):
-        arr = np.asarray(arr)
-        if arr.ndim == 2:
-            return arr[None, ...]
-        return np.moveaxis(arr, -1, 0)
-
     def make_rdm1e(self, mo_energy=None, mo_coeff=None, mo_occ=None):
         if mo_energy is None:
             mo_energy = self.base.mo_energy
@@ -150,121 +113,68 @@ class Gradients:
         return np.dot(mo0e, mo0.T.conj())
 
     def get_ovlp(self):
-        cbas = self._build_cbasis()
-        ipovlp = self._move_comp_axis_first(
-            cbas.int1e('int1e_ipovlp', components=(3,), hermi=False)
+        """Bra-center overlap derivatives, shaped (natom, 3, nao, nao)."""
+        return one_index_one_electron_derivatives(
+            self.mol, kernel='overlap', index='bra', backend='native'
         )
-        return -ipovlp
 
     def hcore_generator(self):
-        cbas = self._build_cbasis()
-        ipkin = self._move_comp_axis_first(
-            cbas.int1e('int1e_ipkin', components=(3,), hermi=False)
-        )
-        ipnuc = self._move_comp_axis_first(
-            cbas.int1e('int1e_ipnuc', components=(3,), hermi=False)
-        )
-        h1 = -(ipkin + ipnuc)
+        derivatives = one_electron_derivatives(self.mol, kernel='hcore', backend='native')
+        return lambda atom: derivatives[atom]
 
-        def hcore_deriv(atm_id):
-            p0, p1 = cbas.ao_slice_by_atom(atm_id)
-            vrinv = self._move_comp_axis_first(
-                cbas.int1e(
-                    'int1e_iprinv',
-                    components=(3,),
-                    inv_origin=self.mol.atom_coord(atm_id),
-                    hermi=False,
-                )
-            )
-            vrinv *= -self.mol.atom_charge(atm_id)
-            vrinv[:, p0:p1, :] += h1[:, p0:p1, :]
-            return vrinv + vrinv.transpose(0, 2, 1)
-
-        return hcore_deriv
-
-    def _hartree_potential_on_grid(self, dm):
-        cbas = self._build_cbasis()
-        coords = np.asarray(self.grid.coords, dtype=float)
-        v_h = np.zeros(coords.shape[0], dtype=float)
-        for g, coord in enumerate(coords):
-            rinv = cbas.int1e('int1e_rinv', inv_origin=coord)
-            v_h[g] = np.einsum('uv,vu->', dm, rinv).real
-        return v_h
-
-    def get_jk(self, dm=None):
-        if dm is None:
-            dm = self.base.dm
-
-        cbas = self._build_cbasis()
-        try:
-            from pyscf.scf import _vhf
-        except Exception as exc:
-            raise NotImplementedError(
-                "Native analytic RKS gradients require a local libcvhf backend "
-                "to build two-electron derivative contractions."
-            ) from exc
-
-        intor = 'int2e_ip1' + cbas._suffix
-        vj, vk = _vhf.direct_mapdm(
-            intor,
-            's2kl',
-            ('lk->s1ij', 'jk->s1il'),
-            np.asarray(dm),
-            3,
-            cbas.atm,
-            cbas.bas,
-            cbas.env,
-        )
-        return -np.asarray(vj), -np.asarray(vk)
-
-    def get_veff(self, dm=None):
-        if dm is None:
-            dm = self.base.dm
+    def _xc_data(self, dm):
         self._ensure_ao_grad()
+        # Real AO values and a Hermitian RKS density let both differentiated
+        # density factors share the same AO-density product.
+        ao_dm = self.grid.ao @ dm.T
+        rho = np.einsum('gu,gu->g', self.grid.ao, ao_dm).real
+        rho_grad = None
+        gga = xc_type(self.base.xc) != 'LDA'
+        if gga or getattr(self.grid, 'moves_with_atoms', False):
+            rho_grad = 2.0 * np.einsum('kgu,gu->kg', self.grid.ao_grad, ao_dm).real
+        grad_dm = self.grid.ao_grad @ dm.T if gga else None
+        eps, potential = eval_xc(rho, xc=self.base.xc, grad_rho=rho_grad)
+        return rho, rho_grad, eps, potential, ao_dm, grad_dm
 
-        rho = density_on_grid(dm, self.grid.ao)
-        vj, _ = self.get_jk(dm)
-        if xc_type(self.base.xc) == 'LDA':
-            _, v_xc = eval_xc(rho, xc=self.base.xc)
-            v_eff = np.asarray(v_xc, dtype=float)
-            vxc = -np.einsum(
-                'g,kgu,gv->kuv',
-                self.grid.weights * v_eff,
-                self.grid.ao_grad,
-                self.grid.ao,
-                optimize=True,
-            )
-        else:
+    def get_xc(self, dm=None):
+        if dm is None:
+            dm = self.base.dm
+        return self._xc_basis_response(self._xc_data(dm))
+
+    def _xc_basis_response(self, data, *, atom_resolved=False):
+        _, rho_grad, _, potential, ao_dm, grad_dm = data
+        lda = xc_type(self.base.xc) == 'LDA'
+        vrho = potential if lda else potential[0]
+        # Contract the density before quadrature to avoid AO-pair intermediates
+        # when only the final atomic gradient is needed.
+        ao = ao_dm if atom_resolved else self.grid.ao
+        output = 'ku' if atom_resolved else 'kuv'
+        partner = 'gu' if atom_resolved else 'gv'
+        vxc = -np.einsum(
+            f'g,kgu,{partner}->{output}',
+            self.grid.weights * np.asarray(vrho, dtype=float),
+            self.grid.ao_grad, ao, optimize=True,
+        )
+        if not lda:
             self._ensure_ao_hess()
-            rho_grad = density_gradient_on_grid(dm, self.grid.ao, self.grid.ao_grad)
-            _, (vrho, vsigma) = eval_xc(rho, xc=self.base.xc, grad_rho=rho_grad)
-            weighted_vrho = self.grid.weights * np.asarray(vrho, dtype=float)
-            weighted_gga = 2.0 * self.grid.weights * np.asarray(vsigma, dtype=float)
-
-            vxc = -np.einsum(
-                'g,kgu,gv->kuv',
-                weighted_vrho,
-                self.grid.ao_grad,
-                self.grid.ao,
-                optimize=True,
-            )
+            weighted_gga = 2.0 * self.grid.weights * np.asarray(potential[1], dtype=float)
             vxc -= np.einsum(
-                'g,lg,lkgu,gv->kuv',
-                weighted_gga,
-                rho_grad,
-                self.grid.ao_hess,
-                self.grid.ao,
-                optimize=True,
+                f'g,lg,lkgu,{partner}->{output}',
+                weighted_gga, rho_grad, self.grid.ao_hess, ao, optimize=True,
             )
+            ao_grad = grad_dm if atom_resolved else self.grid.ao_grad
+            partner = 'lgu' if atom_resolved else 'lgv'
             vxc -= np.einsum(
-                'g,lg,kgu,lgv->kuv',
-                weighted_gga,
-                rho_grad,
-                self.grid.ao_grad,
-                self.grid.ao_grad,
-                optimize=True,
+                f'g,lg,kgu,{partner}->{output}',
+                weighted_gga, rho_grad, self.grid.ao_grad, ao_grad, optimize=True,
             )
-        return vj + vxc
+        if atom_resolved:
+            owners = _ao_atom_indices(self.mol)
+            return 2.0 * np.stack([
+                np.bincount(owners, weights=row.real, minlength=self.mol.natom)
+                for row in vxc
+            ], axis=1)
+        return vxc
 
     def get_xc_grid_response(self, dm=None, atmlst=None):
         if dm is None:
@@ -284,30 +194,23 @@ class Gradients:
                 "Moving-grid XC response requires grid owner and local-weight metadata."
             )
 
-        self._ensure_ao_grad()
-        rho = density_on_grid(dm, self.grid.ao)
-        rho_grad = density_gradient_on_grid(dm, self.grid.ao, self.grid.ao_grad)
+        return self._xc_grid_response(self._xc_data(dm), atmlst)
+
+    def _xc_grid_response(self, data, atmlst):
+        if not getattr(self.grid, 'moves_with_atoms', False):
+            return np.zeros((len(atmlst), 3), dtype=float)
+        rho, rho_grad, eps_xc, potential, ao_dm, grad_dm = data
         weights = np.asarray(self.grid.weights, dtype=float)
         owners = np.asarray(self.grid.owners, dtype=int)
-        dweights = becke_weight_response(
-            self.grid.coords,
-            self.mol.atom_coords(),
-            owners,
-            self.grid.local_weights,
-        )
-
         if xc_type(self.base.xc) == 'LDA':
-            eps_xc, v_xc = eval_xc(rho, xc=self.base.xc)
-            point_response = np.asarray(v_xc, dtype=float)[None, :] * rho_grad
+            point_response = np.asarray(potential, dtype=float)[None, :] * rho_grad
         else:
             self._ensure_ao_hess()
-            rho_hess = density_hessian_on_grid(
-                dm,
-                self.grid.ao,
-                self.grid.ao_grad,
-                self.grid.ao_hess,
-            )
-            eps_xc, (vrho, vsigma) = eval_xc(rho, xc=self.base.xc, grad_rho=rho_grad)
+            rho_hess = 2.0 * (
+                np.einsum('klgu,gu->klg', self.grid.ao_hess, ao_dm)
+                + np.einsum('kgu,lgu->klg', self.grid.ao_grad, grad_dm)
+            ).real
+            vrho, vsigma = potential
             point_response = np.asarray(vrho, dtype=float)[None, :] * rho_grad
             point_response += 2.0 * np.asarray(vsigma, dtype=float)[None, :] * np.einsum(
                 'lg,mlg->mg',
@@ -317,40 +220,57 @@ class Gradients:
             )
 
         exc_density = rho * np.asarray(eps_xc, dtype=float)
-        owner_masks = np.eye(natm, dtype=float)[owners].T
+        weight_response = becke_weight_response(
+            self.grid.coords, self.mol.atom_coords(), owners,
+            self.grid.local_weights, values=exc_density)
+        point_response = np.stack([
+            np.bincount(owners, weights=(weights * row).real, minlength=self.mol.natom)
+            for row in point_response
+        ], axis=1)
+        return (weight_response.real + point_response)[list(atmlst)]
 
-        de = np.zeros((len(atmlst), 3), dtype=float)
-        for k, ia in enumerate(atmlst):
-            de[k] += np.einsum(
-                'gx,g->x',
-                dweights[ia],
-                exc_density,
-                optimize=True,
-            ).real
-            de[k] += np.einsum(
-                'g,xg->x',
-                owner_masks[ia] * weights,
-                point_response,
-                optimize=True,
-            ).real
-        return de
+    def _xc_gradient_blocks(self, dm):
+        """Sum basis and moving-grid forces without retaining full-grid Hessians."""
+        if self.grid_block_size < 1:
+            raise ValueError('grid_block_size must be positive.')
+        grid = self.grid
+        basis_force = np.zeros((self.mol.natom, 3))
+        grid_force = np.zeros_like(basis_force)
+        for start in range(0, len(grid.weights), self.grid_block_size):
+            stop = min(start+self.grid_block_size, len(grid.weights))
+            block = copy(self)
+            block.grid = copy(grid)
+            for name in ('ao', 'weights', 'coords', 'owners', 'local_weights'):
+                value = getattr(grid, name)
+                setattr(block.grid, name, None if value is None else value[start:stop])
+            block.grid.ao_grad = None if grid.ao_grad is None else grid.ao_grad[:, start:stop]
+            block.grid.ao_hess = None if grid.ao_hess is None else grid.ao_hess[:, :, start:stop]
+            data = block._xc_data(dm)
+            basis_force += block._xc_basis_response(data, atom_resolved=True)
+            grid_force += block._xc_grid_response(data, range(self.mol.natom))
+        return basis_force, grid_force
 
-    def grad_elec(self, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None):
+    def grad_elec(self, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None,
+                  *, with_hartree=True):
+        """Electronic gradient; with_hartree=False omits both J and hybrid K response."""
         self._require_scf()
-        if not self._gradient_supported():
-            reasons = self._unsupported_reasons()
-            msg = "Native analytic RKS electronic gradients are not implemented yet"
-            if reasons:
-                msg += ": " + " ".join(reasons)
-            raise NotImplementedError(msg)
+        reasons = self._unsupported_reasons()
+        if reasons:
+            raise NotImplementedError(" ".join(reasons))
 
         dm0 = self.base.make_rdm1()
         dme0 = self.make_rdm1e(mo_energy=mo_energy, mo_coeff=mo_coeff, mo_occ=mo_occ)
         hcore_deriv = self.hcore_generator()
         s1 = self.get_ovlp()
-        vhf = self.get_veff(dm0)
+        xc_gradient, grid_gradient = self._xc_gradient_blocks(dm0)
+        if with_hartree:
+            from ..eri_response import CoulombIntegrals
+            coulomb = CoulombIntegrals(self.mol)
+            hartree = coulomb.contract_derivatives(
+                [[(.5, dm0, dm0)]], exchange_fraction=.5*hybrid_coeff(self.base.xc)
+            )[0]
+            self.derivative_info = getattr(coulomb, 'derivative_info', None)
 
-        cbas = self._build_cbasis()
         natm = self.mol.natom
         if atmlst is None:
             atmlst = tuple(range(natm))
@@ -359,16 +279,15 @@ class Gradients:
 
         de = np.zeros((len(atmlst), 3), dtype=float)
         for k, ia in enumerate(atmlst):
-            p0, p1 = cbas.ao_slice_by_atom(ia)
             h1ao = hcore_deriv(ia)
             de[k] += np.einsum('xij,ij->x', h1ao, dm0, optimize=True).real
-            de[k] += 2.0 * np.einsum(
-                'xij,ij->x', vhf[:, p0:p1], dm0[p0:p1], optimize=True
-            ).real
+            de[k] += xc_gradient[ia]
             de[k] -= 2.0 * np.einsum(
-                'xij,ij->x', s1[:, p0:p1], dme0[p0:p1], optimize=True
+                'xij,ij->x', s1[ia], dme0, optimize=True
             ).real
-        de += self.get_xc_grid_response(dm=dm0, atmlst=atmlst)
+            if with_hartree:
+                de[k] += hartree[ia].real
+        de += grid_gradient[list(atmlst)]
         return de
 
     def electronic(self, atmlst=None):
@@ -379,6 +298,7 @@ class Gradients:
         return grad_nuc(self.mol, atmlst=atmlst)
 
     def run(self, atmlst=None):
+        """Evaluate gradients using the molecule's integral execution settings."""
         self.de_nuc = self.nuclear(atmlst=atmlst)
         self.de_elec = self.electronic(atmlst=atmlst)
         self.de = self.de_nuc + self.de_elec
@@ -400,7 +320,7 @@ class Gradients:
         """
         self.de_nuc = self.nuclear(atmlst=atmlst)
         de_elec = None
-        if self._gradient_supported():
+        if not self._unsupported_reasons():
             try:
                 de_elec = self.electronic(atmlst=atmlst)
             except Exception:

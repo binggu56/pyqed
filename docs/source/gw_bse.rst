@@ -4822,3 +4822,241 @@ This implementation adapts the PBE0 functional of Adamo and Barone
 Loos (doi:10.1021/acs.jpclett.5c02219) to the local block-Dyson model and
 its second-order response. The tests compare projected first and mixed
 second derivatives against independent displaced full-BSE and TDA solves.
+
+Molecular TDA derivative couplings
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a converged real closed-shell RHF, exact-spectral diagonal G0W0 and static
+singlet GW/TDA reference, request Cartesian derivative couplings in inverse
+bohr or their projections along displacement directions::
+
+    tda = TDA(gw).run(nroots=2, tol=1e-9, return_vectors=True)
+    d = tda.nac()  # (3, 3, natom, 3), ordered ground, excitation 0, excitation 1
+    projected = tda.nac([1, 0], modes=dR_dQ, include_ground=False)
+
+The first index labels the bra, and the derivative acts on the ket. For
+distinct excited states the response combines the off-diagonal relaxed TDA
+Hamiltonian derivative divided by the signed excitation gap with the
+connection of the spin-adapted single excitations. The latter includes both
+the RHF coefficient response and the ket-center AO overlap derivative.
+The ground state is the closed-shell RHF determinant. Results follow the
+phases of the stored TDA eigenvectors. Individual adiabatic couplings require
+isolated excitation roots, including separation from unselected roots.
+
+The singles connection adapts Fatehi, Alguire, Shao and Subotnik, J. Chem.
+Phys. 135, 234101 (2011), https://pubmed.ncbi.nlm.nih.gov/22191862/.
+The excitation response differentiates the same relaxed static GW Hamiltonian
+as the molecular vibronic derivatives above (Tölle, Kitsaras and Loos,
+doi:10.1021/acs.jpclett.5c02219). This implementation gives the uncorrected
+lab-frame derivative of the singles model. Electron-translation factors,
+block-Dyson orbitals and full-BSE X/Y states are outside its scope.
+
+Quadratic-response NAC options
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For real isolated singlets on the diagonal-QP molecular GW/TDA path, use
+``tda.nac_method = "quadratic"`` for a moving-basis response coupling, or
+``tda.nac_method = "quadratic_force"`` for the interstate force estimate.
+The default is ``"pwa"``. Call ``tda.nac()`` to evaluate the current setting.
+Both ``tda.as_scanner()`` and ``FSSH.from_method(tda)`` capture it at
+construction, including for subsequent geometries.
+
+The pair response adapts Himmelsbach and Holzer, *Excited State Properties
+from the Bethe–Salpeter Equation*, https://arxiv.org/abs/2410.11406,
+to restricted TDA. Both frequency sectors are retained in the pair solve.
+In the spin-summed convention define :math:`U_{ov}=X_I` and
+:math:`V_{vo}=X_J^T` with all other blocks zero. The diagonal blocks of
+:math:`D^{IJ}` are the corresponding blocks of :math:`D_0=VU-UV`.
+With :math:`K(D)=2J_v(D)-K_W(D)` and occupied projector :math:`P`,
+the off-diagonal source is
+
+.. math::
+
+   S=[K(D_0),P]+[K(U),V]+[K(V),U].
+
+For :math:`g=\Omega_J-\Omega_I` the two systems are
+:math:`(g-A)(D_{vo})^T=(S_{vo})^T` and
+:math:`(g+A)D_{ov}=S_{ov}` in flattened occupied–virtual order.
+The static screened interaction uses a zero electronic hyperkernel
+(:math:`\delta W/\delta G\approx0`); the nuclear derivative of the
+relaxed GW/TDA Hamiltonian still includes its screening response.
+Resonant pair solves raise an error at the specified degeneracy tolerance.
+
+The moving-basis option adapts the quadratic-response expression of Zhang
+and Herbert, JCP **142**, 064109 (2015), doi:10.1063/1.4907376, to this
+effective GW/TDA model. It adds
+:math:`\sum_{ia} B^\alpha_{ia}(D^{IJ}_{ai}-D^{IJ}_{ia})`
+to the singles coupling, with the same ground-to-singlet linear orbital
+connection. Its response model uses RHF orbital motion, diagonal GW
+energies and the static BSE kernel. A full many-body nuclear vertex,
+dynamical screening and full-BSE X/Y response are outside this adaptation.
+
+The force form uses
+:math:`{\rm Tr}[(\partial_\alpha v_{en})D^{IJ}]/g`.
+Only nuclear charge centers move in this one-electron integral. For a
+ground-to-excited pair the density is the linear singlet transition density
+and the denominator is the excitation energy. This complete-basis
+interstate Hellmann–Feynman estimate can differ appreciably from the
+moving-basis coupling in a finite atom-centered basis.
+
+GW/TDA trajectory surface hopping
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Given a converged TDA reference as above, the molecular FSSH adapter uses
+Cartesian coordinates in bohr, momenta in atomic units, and times in atomic
+units. The default masses are inferred from the molecule::
+
+    from pyqed.namd import FSSH
+    from pyqed.units import au2fs
+
+    dyn = FSSH.from_method(tda, seed=7)
+    dyn.sample(1, position=tda.mol.atom_coords(), momentum=p0, initial_state=1)
+    dyn.run(dt=0.01 / au2fs, nt=10)
+
+The ground state and all retained singlet roots use the multistate SHARC
+propagator-based hop probabilities described in :doc:`pyqed.namd`.
+
+Use one callable scanner for successive geometries of a GW/TDA trajectory::
+
+    scanner = tda.as_scanner(with_nac=True, response_method="adjoint")
+    energies, gradients, nac = scanner(coords)
+
+FSSH manages one scanner history per trajectory. Each call seeds RHF with
+that scanner's previous density and GW with its previous dominant pole
+energies. For ordinary energy scans, ``tda.as_scanner()(coords)`` returns
+the selected energy view. For iterative TDA the trajectory scanner projects
+the previous amplitudes into the new occupied and virtual orbital subspaces
+using cross-geometry MO overlaps. Low-diagonal directions supplement the
+Davidson guesses. The new geometry supplies all integrals, derivatives and
+residual checks. State assignment uses the converged singles overlaps.
+With the OpenMP Dyson kernel the scanner distributes independent orbital
+root searches across the local worker budget. Ensemble processes assigned
+one worker therefore perform their own search serially. The orbital-worker
+setting does not increase BLAS threads.
+
+The matched pyrazine midpoint benchmark accepts ``--basis`` and
+``--max-memory`` (MB per trajectory). Its default is def2-SVP with a
+16000 MB adjoint-response budget per trajectory. To reproduce the minimal-basis
+timesteps, use ``--basis sto-3g --response-method forward --max-memory 400``. Each worker computes
+the initial gap and its gradient in the requested basis. Changing basis
+therefore also changes the prepared passage through the two-state region.
+
+For factorized references the CPU surface response uses the GW orbital-pair
+factors to build the RHF orbital-response matrix. When the occupied–virtual
+factors and gaps match, it also reuses the GW Casida eigenvectors and
+normalized screening weights at the current geometry. The pole derivatives
+retain their off-diagonal elements, including within degenerate pole blocks.
+
+The pyrazine benchmark selects ``FSSH.from_method(tda, response_method="adjoint")``
+for PWA forces and NACs. The general FSSH constructor defaults to forward
+response. The adjoint option requires CPU PyTorch, fixed-pivot CD integrals,
+real closed-shell RHF, full-space spectral G0W0 and isolated orbital and
+excitation roots. Both HF- and QP-gap static screening are supported.
+The implementation reuses PyQED's full-pole reverse-mode GW response, adapted
+from Tölle, Kitsaras and Loos, JPCL **16**, 11134 (2025), doi:10.1021/acs.jpclett.5c02219.
+It differentiates the same TDA single-excitation PWA expressions given below.
+Each surface energy or pair coupling supplies one scalar objective including
+the orbital connection. Its adjoints weight the one-electron derivatives and
+packed CD pivot columns across all Cartesian coordinates. The ket-overlap
+contribution to the PWA connection enters explicitly. This changes the order
+of differentiation and retains the excitation space, screening response and
+Dyson root selection of the forward PWA calculation.
+When memory and CPU workers permit, the scanner runs independent packed CD
+pullbacks alongside the next electronic adjoint. Each pullback uses the full
+triangular derivative of the pivot metric. All pullbacks finish before the
+batch contracts with nuclear integral derivatives. A single-worker trajectory
+performs these operations serially. RHF reverse contractions compute only
+derivatives with respect to inputs that vary in each orbital-response term.
+
+For RHF references with real RI or Cholesky factors, use
+``FSSH.from_method(tda, device="cuda")`` to evaluate the MO pair derivatives
+and first-order HF screening contractions on the current CuPy CUDA device.
+The CPU remains the default. Both paths use double precision, retain the full
+pole response, and use the same memory-bounded nuclear direction blocks.
+RHF, integral derivatives, quasiparticle response, optional quasiparticle
+rescreening, and nuclear propagation run on the CPU. The CUDA path requires
+CuPy and a compatible device. The ensemble benchmark
+``benchmarks/pyrazine_gw_tda_throughput.py --device cuda`` distributes
+independently seeded trajectories over the visible CUDA devices.
+
+For real normalized singlet amplitudes in occupied/virtual order, let
+:math:`A X_J=\Omega_J X_J` in the moving MO frame, and let
+:math:`B^\alpha_{pq}=\langle\phi_p|\partial_\alpha\phi_q\rangle`.
+With MO coefficients :math:`C`, AO overlap :math:`S`, and the ket-center
+overlap derivative :math:`S^\mathrm{ket}_\alpha`, the connection is
+
+.. math::
+
+   B^\alpha=C^T S^\mathrm{ket}_\alpha C+C^T S\,\partial_\alpha C.
+
+The code differentiates the relaxed GW/TDA Hamiltonian through the RHF
+orbitals, screening and diagonal quasiparticle energies. Writing
+:math:`F^\alpha_{IJ}=X_I^T (\partial_\alpha A) X_J`, the total energies,
+excited-state gradients and interstate couplings are
+
+.. math::
+
+   E_0=E_{\rm RHF},\quad E_I=E_0+\Omega_I,\quad
+   \partial_\alpha E_I=\partial_\alpha E_0+F^\alpha_{II},
+
+.. math::
+
+   d^\alpha_{IJ}=\frac{F^\alpha_{IJ}}{\Omega_J-\Omega_I}
+     +\sum_{iab} X^I_{ia}B^\alpha_{ab}X^J_{ib}
+     -\sum_{ija} X^I_{ia}B^\alpha_{ji}X^J_{ja},\qquad I\ne J>0,
+
+.. math::
+
+   d^\alpha_{0J}=\sqrt{2}\sum_{ia}X^J_{ia}B^\alpha_{ia},
+   \qquad d^\alpha_{J0}=-d^\alpha_{0J}.
+
+Each geometry supplies both gradients and couplings from one first-order
+response per batch of directions. The memory estimate sets the electronic
+batch size. When the remaining budget can hold additional packed Cholesky
+derivative columns, one integral shell traversal supplies several electronic
+batches at the same geometry. The overlap and core-Hamiltonian derivatives
+also share these wider batches when their AO matrices fit the remaining
+memory budget. For real RI and Cholesky factors, the two
+orbital-response terms in the MO factor derivative are transposes of each
+other. The surface response computes one term and adds its transpose. It
+normalizes the auxiliary-space screening weights before contracting them
+with the unique MO pairs. Screening and the TDA kernel share the same
+occupied–virtual Coulomb matrix and its derivatives. First-order screening
+diagonalizes the Casida matrix once per geometry and evaluates its square-root
+derivative directly in that pole basis. For isolated HF orbitals the code
+contracts the derivative of each scalar Dyson equation with its reference
+resolvent vector. The pole derivatives include off-diagonal matrix elements.
+Symmetry-degenerate orbital groups use the full block response described above.
+Successive singlet overlaps fix root order and signs independently for each
+trajectory.
+
+The FSSH driver adapts Tully, JCP 93, 1061 (1990), doi:10.1063/1.459170.
+The unitary electronic step averages the two endpoint generators in the
+tracked state basis. The same propagator determines the SHARC finite-step
+hop probabilities (see :doc:`pyqed.namd`).
+
+Velocity Verlet uses the active-surface force. Accepted hops conserve total
+energy by adjusting the momentum along the Cartesian NAC. The shared FSSH driver then applies Granucci–Persico energy-based
+decoherence. Set ``decoherence="none"`` for bare FSSH; see :doc:`pyqed.namd`.
+
+Run the reproducible H4 benchmark from the repository root::
+
+    PYTHONPATH=. OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1 python examples/namd/gw_tda_fssh.py --output /private/tmp/h4_gw_tda_fssh
+
+It times the same first derivatives with one direction per call and with
+batched directions, alternating order after warmup. Complete propagated step
+times exclude initial preparation. The script also halves the timestep at
+fixed duration and saves amplitudes, active states, coordinates, momenta,
+energies, timings and a diagnostic figure. Use ``--molecule formaldehyde``
+for a quick benchmark with more orbitals, or ``--molecule pyrazine --steps 2``
+for a 30-coordinate pilot. The pyrazine case uses the documented displacement
+in the example to break symmetry and a 400 MB response budget. Restricting
+the calculation to two excited roots requires monitoring their overlap at
+every step. Add ``--check-derivatives`` for an independent check along a seeded
+unit Cartesian direction: the report compares analytic gradients and NACs with
+centered differences of total energies and phase-aligned singles overlaps at
+three step sizes. Batched first derivatives share tensor contraction plans across
+directions and reuse geometry-specific orbital-response and spectral data
+across memory-limited batches. Tests in
+``tests/test_bse_vibronic_response.py`` compare the gradients with displaced
+total energies and the NACs with phase-aligned displaced singles overlaps.

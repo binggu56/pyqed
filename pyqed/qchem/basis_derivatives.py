@@ -593,7 +593,7 @@ def compact_eri_jk(compact, dm, *index):
     )
 
 
-def compact_eri_veff_many(compact, dm):
+def compact_eri_veff_many(compact, dm, hybrid=1.0):
     """
     Contract every leading block of a compact derivative ERI with one density.
     """
@@ -612,13 +612,13 @@ def compact_eri_veff_many(compact, dm):
         vj_cart[:, p, q] = vj_pair[:, idx]
         vj_cart[:, q, p] = vj_pair[:, idx]
 
-    exchange = data[
-        :,
-        lookup[:, :, None, None],
-        lookup[None, None, :, :],
-    ]
-    vk_cart = np.einsum("rs,bprqs->bpq", dm_cart, exchange, optimize=True)
-    veff_cart = vj_cart - 0.5 * vk_cart
+    # Gather one exchange row at a time to avoid a four-index ERI copy.
+    veff_cart = vj_cart
+    if hybrid:
+        for potential, block in zip(veff_cart, data):
+            for p in range(nao):
+                row = block[lookup[p, :, None, None], lookup[None, :, :]]
+                potential[p] -= (0.5 * hybrid) * np.einsum('rs,rqs->q', dm_cart, row)
     if transform is not None:
         veff = np.einsum("pa,bpq,qc->bac", transform, veff_cart, transform, optimize=True)
     else:
@@ -1188,6 +1188,7 @@ def _one_index_one_electron_derivatives_python(
     kernel="overlap",
     index="ket",
     order=1,
+    directions=None,
 ):
     """
     Return one-index derivatives of one-electron AO integrals.
@@ -1231,6 +1232,10 @@ def _one_index_one_electron_derivatives_python(
     atom_ids = _atom_ids_for_basis(basis, coords)
     natm = coords.shape[0]
     nao_cart = len(basis)
+    owners = atom_ids
+    if directions is not None:
+        natm = 1
+        atom_ids = np.zeros_like(owners)
 
     shape = (
         (natm, 3, nao_cart, nao_cart)
@@ -1266,7 +1271,20 @@ def _one_index_one_electron_derivatives_python(
                                 fn_p, fn_q, kernel, order_b=derivative
                             )
                         out[atom, axis_a, atom, axis_b, p, q] = value
+    if directions is not None:
+        out = _project_one_index(out, directions, owners, len(coords), index, order)
     return _transform_one(out, transform)
+
+
+def _project_one_index(out, directions, owners, natom, index, order):
+    """Project compact single-center derivatives before AO transformation."""
+    vectors = _as_direction_matrix(directions,natom).reshape(-1,natom,3)
+    weights = vectors[:,owners,:].transpose(0,2,1)
+    if order == 1:
+        return np.einsum('xap,apq->xpq' if index == 'bra' else 'xaq,apq->xpq',
+                         weights,out[0],optimize=True)
+    return np.einsum('xap,ybp,abpq->xypq' if index == 'bra' else 'xaq,ybq,abpq->xypq',
+                     weights,weights,out[0,:,0],optimize=True)
 
 
 def _one_index_one_electron_derivatives_cpp(
@@ -1274,6 +1292,7 @@ def _one_index_one_electron_derivatives_cpp(
     kernel="overlap",
     index="ket",
     order=1,
+    directions=None,
 ):
     if _integrals_cpp is None or not hasattr(
         _integrals_cpp, "compute_one_index_one_electron_derivatives"
@@ -1292,14 +1311,17 @@ def _one_index_one_electron_derivatives_cpp(
         np.ascontiguousarray(exps, dtype=np.float64),
         np.ascontiguousarray(weights, dtype=np.float64),
         np.ascontiguousarray(nprim, dtype=np.int64),
-        np.ascontiguousarray(atom_ids, dtype=np.int64),
-        int(coords.shape[0]),
+        np.ascontiguousarray(atom_ids if directions is None else np.zeros_like(atom_ids), dtype=np.int64),
+        int(coords.shape[0]) if directions is None else 1,
         int({"overlap": 0, "kinetic": 1}[kernel]),
         int({"bra": 0, "ket": 1}[index]),
         int(order),
         int(workers),
     )
-    return _transform_one(np.asarray(out, dtype=float), transform)
+    out = np.asarray(out,dtype=float)
+    if directions is not None:
+        out = _project_one_index(out,directions,atom_ids,len(coords),index,order)
+    return _transform_one(out, transform)
 
 
 def one_index_one_electron_derivatives(
@@ -1308,8 +1330,14 @@ def one_index_one_electron_derivatives(
     index="ket",
     order=1,
     backend="auto",
+    directions=None,
 ):
-    """Return one-index overlap or kinetic derivatives in the AO basis."""
+    """Return one-index overlap or kinetic derivatives in the AO basis.
+
+    Optional linear Cartesian directions project compact single-center
+    derivatives directly, avoiding Cartesian coordinate-pair storage.
+    Output leading axes are (mode,) or (mode, mode) when supplied.
+    """
 
     kernel = str(kernel).lower()
     if kernel not in {"overlap", "kinetic"}:
@@ -1325,17 +1353,17 @@ def one_index_one_electron_derivatives(
         raise ValueError("backend must be 'auto', 'native', or 'python'.")
     if backend == "python":
         return _one_index_one_electron_derivatives_python(
-            mol, kernel=kernel, index=index, order=order
+            mol, kernel=kernel, index=index, order=order, directions=directions
         )
     try:
         return _one_index_one_electron_derivatives_cpp(
-            mol, kernel=kernel, index=index, order=order
+            mol, kernel=kernel, index=index, order=order, directions=directions
         )
     except ImportError:
         if backend == "native":
             raise
     return _one_index_one_electron_derivatives_python(
-        mol, kernel=kernel, index=index, order=order
+        mol, kernel=kernel, index=index, order=order, directions=directions
     )
 
 
