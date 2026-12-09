@@ -25,8 +25,8 @@ def pcm_for_casci(mc, solvent_obj=None, dm=None):
 
 def pcm_for_casscf(mc, solvent_obj=None, dm=None):
     if solvent_obj is None:
-        if isinstance(getattr(mc._scf, 'with_solvent', None), PCM):
-            solvent_obj = mc._scf.with_solvent
+        if isinstance(getattr(mc.mf, 'with_solvent', None), PCM):
+            solvent_obj = mc.mf.with_solvent
         else:
             solvent_obj = PCM(mc.mol)
     return _attach_solvent._for_casscf(mc, solvent_obj, dm)

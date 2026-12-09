@@ -2,7 +2,7 @@
 Attach ddCOSMO to SCF, MCSCF, and post-SCF methods.
 '''
 
-from functools import reduce
+from copy import copy
 import numpy as np
 
 
@@ -460,46 +460,51 @@ class CASSCFWithSolvent(_Solvation):
         self.__dict__.update(mc.__dict__)
         self.with_solvent = solvent
 
-    def get_hcore(self, mol=None):
-        hcore = self.mf.get_hcore()
-        if self.with_solvent.v is not None:
-            print('add solvent to hcoreeeeee casscf')
-            hcore = hcore + self.with_solvent.v
-        return hcore
+    def run(self, *args, **kwargs):
+        """Optimize native CASSCF at fixed field, then update PCM from its density."""
+        ws = self.with_solvent
+        reference = self.mf
+        for _ in range(1 if ws.frozen else ws.max_cycle):
+            field = ws.v
+            embedded = copy(reference)
+            if field is not None:
+                embedded.get_hcore = lambda: reference.get_hcore() + field
 
-    def _make_casci(self, mf, ncas, nelecas):
-        mc = super()._make_casci(mf, ncas, nelecas)
-        mc = _for_casci(mc, self.with_solvent)
-        return mc
+                def get_hcore_mo(mo_coeff=None):
+                    c = reference.mo_coeff if mo_coeff is None else mo_coeff
+                    return reference.get_hcore_mo(c) + c.conj().T @ field @ c
 
-    def _hcore_mo_with_solvent(self):
-        """
-        return (hcore + v) with MO
-        """
-        mf = self.mf
-        h_ao = self.get_hcore()
-        C0 = mf.mo_coeff
-        return reduce(np.dot, (C0.conj().T, h_ao, C0))
+                embedded.get_hcore_mo = get_hcore_mo
 
-    def run(self, nstates=1, method='newton'):
-        """
-        调用原始 CASSCF.run，但临时 patch mf.get_hcore_mo：
-        - 外层 orbital optimization 用的 h1e = mf.get_hcore_mo() 能看到 v_solvent
-        - 内层 CASCI 已经通过 override _make_casci 自动变成 CASCIWithSolvent（自洽溶剂）
-        """
-        mf = self.mf
-        old_get_hcore_mo = getattr(mf, "get_hcore_mo", None)
+            self.mf = embedded
+            try:
+                super().run(*args, **kwargs)
+            finally:
+                self.mf = reference
 
-        # 如果 mf 没有 get_hcore_mo，就不 patch（但你的 CASSCF.run 用到它的话可能本来就需要它）
-        if old_get_hcore_mo is not None:
-            def new_get_hcore_mo():
-                return self._hcore_mo_with_solvent()
-            mf.get_hcore_mo = new_get_hcore_mo
+            weights = ws.state_weights
+            if weights is None:
+                weights = np.ones(len(self.e_tot)) if ws.state_average else self.weights
+            if weights is None:
+                weights = np.zeros(len(self.e_tot))
+                weights[ws.state_id] = 1.0
+            weights = np.asarray(weights, dtype=float)
+            if (weights.ndim != 1 or len(weights) > len(self.e_tot) or
+                    not np.isfinite(weights).all() or np.any(weights < 0) or weights.sum() <= 0):
+                raise ValueError("Invalid PCM state weights for the CASSCF roots")
+            dm = sum(w * self.make_rdm1(i, with_core=True, with_vir=True)
+                     for i, w in enumerate(weights / weights.sum()) if w)
+            c = self.mo_coeff
+            dm = c @ dm @ c.conj().T
+            if field is not None:
+                shift = float(ws.e - np.einsum('ij,ji->', field, dm).real)
+                self.e_tot = self.casci.e_tot = np.asarray(self.e_tot) + shift
+                self.pcm_reference_field = (field.copy(), shift)
+            if ws.frozen:
+                return self
+            ws.e, ws.v = ws.kernel(dm)
+            if field is not None and np.max(np.abs(ws.v - field)) < ws.conv_tol:
+                return self
 
-        try:
-            out = super().run(nstates=nstates, method=method)
-        finally:
-            if old_get_hcore_mo is not None:
-                mf.get_hcore_mo = old_get_hcore_mo
-
-        return out
+        self.converged = False
+        return self
