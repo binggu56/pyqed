@@ -1,5 +1,7 @@
 """CUDA contractions of the compiled reduced normal/complementary routes."""
 
+from collections.abc import Mapping
+
 import numpy as np
 from .multiplet_operator import dimension, routes
 
@@ -9,6 +11,27 @@ _SOURCE = r"""
 typedef long long I;
 __device__ double2 mul(double2 a,double2 b) {
     return make_double2(a.x*b.x-a.y*b.y,a.y*b.x+a.x*b.y);
+}
+extern "C" __global__ void assemble(const I* plan, const double2* weights,
+        const double2* env, double2* halves) {
+    const I* t = plan + blockIdx.x*8;
+    for (I ij=threadIdx.x; ij<t[6]*t[7]; ij+=blockDim.x) {
+        I i=ij/t[7], j=ij%t[7];
+        double2 z=mul(weights[blockIdx.x],env[t[0]+i*t[1]+j*t[2]]);
+        double2* dest=halves+t[3]+i*t[4]+j*t[5];
+        atomicAdd(&dest->x,z.x);
+        atomicAdd(&dest->y,z.y);
+    }
+}
+extern "C" __global__ void pair_diagonal(const I* plan, const double2* l,
+        const double2* r, double2* out) {
+    const I* t=plan+blockIdx.x*5;
+    I m=t[3], n=t[4];
+    for (I ij=threadIdx.x; ij<m*n; ij+=blockDim.x) {
+        double2 z=mul(l[t[0]+(ij/n)*(m+1)],r[t[1]+(ij%n)*(n+1)]);
+        atomicAdd(&out[t[2]+ij].x,z.x);
+        atomicAdd(&out[t[2]+ij].y,z.y);
+    }
 }
 extern "C" __global__ void contract_left(const I* plan, const double2* left,
         const double2* x, double2* tmp, int conjugate) {
@@ -46,7 +69,41 @@ extern "C" __global__ void contract_right(const I* plan,const double2* weights,
 """
 
 
+class PackedBoundary(Mapping):
+    """Block views of a single contiguous reduced environment."""
+    def __init__(self, data, blocks):
+        self.data = data
+        self.blocks = blocks
+
+    def __getitem__(self, key):
+        span, shape = self.blocks[key]
+        return self.data[span].reshape(shape)
+
+    def __contains__(self, key):
+        return key in self.blocks
+
+    def __iter__(self):
+        return iter(self.blocks)
+
+    def __len__(self):
+        return len(self.blocks)
+
+
+def packed_values(cp, env):
+    if isinstance(env, PackedBoundary):
+        return env.data
+    return cp.concatenate([v.ravel() for v in env.values()])
+
+
+def boundary_shapes(env):
+    if isinstance(env, PackedBoundary):
+        return tuple((k, shape) for k, (_, shape) in env.blocks.items())
+    return tuple((k, block.shape) for k, block in env.items())
+
+
 def layout(blocks):
+    if isinstance(blocks, PackedBoundary):
+        return blocks.blocks
     offset = 0
     result = {}
     for key, block in blocks.items():
@@ -153,9 +210,11 @@ def advance(sweep, site, parent, direction, *, identity=False):
         sweep.transfer_plans[key] = cached
     targets, size, op = cached
     vec = cp.ascontiguousarray(sweep.vectors[site])
-    parent_values = cp.concatenate([v.ravel() for v in parent.values()]).astype(complex, copy=False)
+    parent_values = packed_values(cp, parent).astype(complex, copy=False)
     result = cp.zeros(size, complex)
     op.apply(vec, parent_values, vec, result)
+    if sweep.pack_boundaries:
+        return PackedBoundary(result, targets)
     return {k: result[span].reshape(shape) for k, (span, shape) in targets.items()}
 
 
@@ -179,7 +238,7 @@ def site_action(sweep, site, left, right):
                 )
             )
     op = Contractions(cp, records)
-    lv, rv = (cp.concatenate([v.ravel() for v in env.values()]) for env in (left, right))
+    lv, rv = (packed_values(cp, env) for env in (left, right))
 
     def apply(x):
         out = cp.zeros_like(x)
@@ -232,3 +291,148 @@ def pair_action(cp, matrices, spans, halves, weights):
         return output * inv_weight
 
     return apply
+
+
+def _pair_plan(sweep, bond, matrices, layouts, lm, rm, envs, spans):
+    cp = sweep.xp
+    bounds = [layout(env) for env in envs]
+    halves = [{}, {}]
+    for side, key, source, copy, rows, cols, weight in sweep.half_routes(
+        bond, layouts, lm, rm, *envs
+    ):
+        parent = bounds[side][source]
+        m, _, n = parent[1]
+        halves[side].setdefault(key, []).append((view(parent, copy), rows, cols, m, n, weight))
+
+    records, diagonal = [], []
+    scatter = [[], []]
+    coefficients = [[], []]
+    sizes = [0, 0]
+    for key, pieces in halves[0].items():
+        if key not in halves[1]:
+            continue
+        out, inp, _ = key
+        m, p = matrices[out].shape
+        k, n = matrices[inp].shape
+        lo, ro = sizes
+        records.append(
+            (
+                (lo, k, 1),
+                (spans[inp].start, n, 1),
+                (ro, 1, n),
+                (spans[out].start, p, 1),
+                (m, k, n, p),
+                1.0,
+            )
+        )
+        if out == inp:
+            diagonal.append((lo, ro, spans[out].start, m, p))
+        for side, (items, stride) in enumerate(((pieces, k), (halves[1][key], n))):
+            for src, rows, cols, a, b, w in items:
+                start = sizes[side] + rows.start * stride + cols.start
+                scatter[side].append((*src, start, (rows.step or 1) * stride, cols.step or 1, a, b))
+                coefficients[side].append(w)
+        sizes[0] += m * k
+        sizes[1] += p * n
+    assembly = [
+        (cp.asarray(entries, dtype=np.int64), cp.asarray(ws, dtype=complex), size)
+        for entries, ws, size in zip(scatter, coefficients, sizes)
+    ]
+    return assembly, cp.asarray(diagonal, dtype=np.int64), Contractions(cp, records)
+
+
+def packed_pair(sweep, bond, matrices, layouts, lm, rm, left, right, spans, weights):
+    """Assemble small reduced channel matrices directly into packed GPU buffers."""
+    cp = sweep.xp
+    envs = left, right
+    key = tuple(
+        tuple((k, shape) for k, (_, shape) in fusion.blocks.items()) for fusion in (lm, rm)
+    ) + tuple(boundary_shapes(env) for env in envs)
+    cached = sweep.pair_plans.get(bond)
+    if cached is None or cached[0] != key:
+        cached = key, _pair_plan(sweep, bond, matrices, layouts, lm, rm, envs, spans)
+        sweep.pair_plans[bond] = cached
+    assembly, diag_plan, op = cached[1]
+    assemble = cp.RawKernel(_SOURCE, "assemble")
+    values = []
+    for (plan, ws, size), env in zip(assembly, envs):
+        data = cp.zeros(size, complex)
+        if len(plan):
+            parent = packed_values(cp, env).astype(complex, copy=False)
+            assemble((len(plan),), (128,), (plan, ws, parent, data))
+        values.append(data)
+    lhs, rhs = values
+    inv = 1 / cp.concatenate([w.ravel() for w in weights.values()])
+    diagonal = cp.zeros(inv.size, complex)
+    if len(diag_plan):
+        cp.RawKernel(_SOURCE, "pair_diagonal")(
+            (len(diag_plan),), (128,), (diag_plan, lhs, rhs, diagonal)
+        )
+
+    def apply(vector):
+        out = cp.zeros_like(vector)
+        op.apply(lhs, vector * inv, rhs, out)
+        return out * inv
+
+    return apply, diagonal * inv**2
+
+
+def _metric_plan(cp, sym, layouts, envs):
+    offsets = []
+    diagonal_masks = []
+    for env in envs:
+        sectors = {}
+        masks = []
+        offset = 0
+        for (a, _, b), block in env.items():
+            rows, channels, cols = block.shape
+            if a != b or channels != 1 or rows != cols:
+                raise ValueError("NC pair requires canonical multiplet boundaries.")
+            sectors[a] = offset + np.arange(rows) * (cols + 1)
+            masks.append(np.eye(rows, dtype=bool).ravel())
+            offset += block.size
+        offsets.append(sectors)
+        diagonal_masks.append(cp.asarray(np.concatenate(masks)))
+
+    left_indices, right_indices, dimensions = [], [], []
+    for rows, cols in layouts.values():
+        li = np.empty(max(span.stop for span, _ in rows.values()), dtype=np.int64)
+        ri = np.empty(max(span.stop for span, _ in cols.values()), dtype=np.int64)
+        dim = np.empty_like(ri)
+        for (a, _, _), (span, shape) in rows.items():
+            li[span] = np.repeat(offsets[0][a], shape[1])
+        for (_, _, b), (span, shape) in cols.items():
+            ri[span] = np.tile(offsets[1][b], shape[1])
+            dim[span] = dimension(sym, b)
+        left_indices.append(np.repeat(li, len(ri)))
+        right_indices.append(np.tile(ri, len(li)))
+        dimensions.append(np.tile(dim, len(li)))
+    indices = tuple(
+        cp.asarray(np.concatenate(parts)) for parts in (left_indices, right_indices, dimensions)
+    )
+    return diagonal_masks, indices
+
+
+def pair_weights(sweep, bond, matrices, layouts, envs, spans):
+    """Evaluate and validate the reduced norm metric for all sectors together."""
+    cp = sweep.xp
+    key = (
+        tuple(boundary_shapes(env) for env in envs),
+        tuple((q, tuple(rows.items()), tuple(cols.items())) for q, (rows, cols) in layouts.items()),
+    )
+    cached = sweep.metric_plans.get(bond)
+    if cached is None or cached[0] != key:
+        cached = key, _metric_plan(cp, sweep.sym, layouts, envs)
+        sweep.metric_plans[bond] = cached
+    masks, (li, ri, dim) = cached[1]
+    boundaries = [packed_values(cp, env) for env in envs]
+    valid = [
+        cp.all(cp.where(mask, abs(v.imag), abs(v)) <= 1e-11) for mask, v in zip(masks, boundaries)
+    ]
+    metric = dim * boundaries[0].real[li] * boundaries[1].real[ri]
+    if not (valid[0] & valid[1] & cp.all(metric > 0)):
+        raise ValueError(
+            "NC pair requires real diagonal canonical boundaries and a positive metric."
+        )
+    values = cp.sqrt(metric)
+    return {q: values[spans[q]].reshape(m.shape) for q, m in matrices.items()}

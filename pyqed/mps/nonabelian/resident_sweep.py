@@ -132,7 +132,10 @@ class ResidentSweep:
             tuple({k: xp.asarray(v) for k, v in env.items()} for env in solver._edge(right))
             for right in (False, True)
         ]
+        self.pack_boundaries = False
         self.transfer_plans = {}
+        self.pair_plans = {}
+        self.metric_plans = {}
         self.previous = [
             [{k: xp.asarray(v) for k, v in site.data.items()} for site in previous]
             for previous in solver._previous
@@ -193,11 +196,11 @@ class ResidentSweep:
 
     def _advance(self, site, h, norm, direction):
         left = direction == "lr"
-        data = self.blocks(site)
         if self.xp is not np:
             from .nc_transfers import advance
 
             return advance(self, site, h, direction), advance(self, site, norm, direction, identity=True)
+        data = self.blocks(site)
         out = {}
         for a, b, lk, rk, left_copy, right_copy, p, q, weight in self.entries(site, data, data):
             source, target = (lk, rk) if left else (rk, lk)
@@ -218,8 +221,7 @@ class ResidentSweep:
             out[target][:, channel, :] += (weight / dimension(self.sym, target[0])) * product
         return out, self.norm_advance(site, norm, data, data, direction)
 
-    def halves(self, bond, matrices, layouts, lm, rm, left_env, right_env, sparse=False):
-        halves = [{}, {}]
+    def half_routes(self, bond, layouts, lm, rm, left_env, right_env):
         for side, (fusion, env) in enumerate(((lm, left_env), (rm, right_env))):
             for a, b, lk, rk, left_copy, right_copy, p, q, weight in self.entries(
                 bond + side, fusion.blocks, fusion.blocks
@@ -235,7 +237,6 @@ class ResidentSweep:
                 key = oq, iq, channel
                 row, ashape = layouts[oq][side][a]
                 col, bshape = layouts[iq][side][b]
-                parent = env[source][:, copy, :]
                 if side == 0:
                     rows = slice(row.start + p, row.stop, ashape[1])
                     cols = slice(col.start + q, col.stop, bshape[1])
@@ -243,7 +244,15 @@ class ResidentSweep:
                     rows = slice(row.start + p * ashape[2], row.start + (p + 1) * ashape[2])
                     cols = slice(col.start + q * bshape[2], col.start + (q + 1) * bshape[2])
                     weight /= dimension(self.sym, oq)
-                halves[side].setdefault(key, []).append((rows, cols, weight, parent))
+                yield side, key, source, copy, rows, cols, weight
+
+    def halves(self, bond, matrices, layouts, lm, rm, left_env, right_env, sparse=False):
+        halves = [{}, {}]
+        for side, key, source, copy, rows, cols, weight in self.half_routes(
+            bond, layouts, lm, rm, left_env, right_env
+        ):
+            parent = (left_env, right_env)[side][source][:, copy, :]
+            halves[side].setdefault(key, []).append((rows, cols, weight, parent))
         result = {}
         for key, left in halves[0].items():
             if key in halves[1]:
@@ -259,7 +268,7 @@ class ResidentSweep:
                 )
         return result
 
-    def split(self, bond, direction, matrices, layouts):
+    def split(self, bond, direction, matrices, layouts, *, singular_values=None):
         xp = self.xp
         left, right = {}, {}
         factors = {}
@@ -273,6 +282,8 @@ class ResidentSweep:
         discarded = xp.zeros(())
         for sector, (u, s, vh, metric) in factors.items():
             keep = ranks.get(sector, 0)
+            if singular_values is not None and keep:
+                singular_values[sector] = s[:keep]
             discarded += dimension(self.sym, sector) * xp.sum(s[keep:] ** 2)
             u, vh = u[:, :keep], vh[:keep] / metric
             left[sector], right[sector] = (
@@ -291,16 +302,31 @@ class ResidentSweep:
     def pair_problem(self, bond, left, right, nl, nr):
         xp = self.xp
         matrices, layouts, lm, rm = kernels.multiplet_pair(self, bond, xp)
-        weights = kernels.spatial_nc_pair_weights(self, matrices, layouts, nl, nr, xp)
-        halves = self.halves(bond, matrices, layouts, lm, rm, left, right, sparse=True)
         spans = {}
         offset = 0
         for q, m in matrices.items():
             spans[q] = slice(offset, offset + m.size)
             offset += m.size
 
+        packed = xp is not np and all(max(m.shape) <= 48 for m in matrices.values())
+        if packed:
+            from .nc_transfers import pair_weights, packed_pair
+
+            weights = pair_weights(self, bond, matrices, layouts, (nl, nr), spans)
+            apply, diagonal = packed_pair(
+                self, bond, matrices, layouts, lm, rm, left, right, spans, weights
+            )
+        else:
+            weights = kernels.spatial_nc_pair_weights(self, matrices, layouts, nl, nr, xp)
+
         def unpack(x):
             return {q: x[spans[q]].reshape(m.shape) / weights[q] for q, m in matrices.items()}
+
+        guess = xp.concatenate([(m * weights[q]).ravel() for q, m in matrices.items()])
+        if packed:
+            return apply, diagonal, guess, unpack, layouts
+
+        halves = self.halves(bond, matrices, layouts, lm, rm, left, right, sparse=True)
 
         def apply(x):
             blocks = unpack(x)
@@ -314,7 +340,6 @@ class ResidentSweep:
             if out == inp:
                 diag[out] += lhs.diagonal()[:, None] * rhs.diagonal()
         diagonal = xp.concatenate([(m / weights[q] ** 2).ravel() for q, m in diag.items()])
-        guess = xp.concatenate([(m * weights[q]).ravel() for q, m in matrices.items()])
         if xp is not np:
             from .nc_transfers import pair_action
 

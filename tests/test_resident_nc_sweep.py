@@ -225,3 +225,30 @@ def test_batched_pair_action_with_large_sparse_channels():
         expected[out] += lhs.get() @ block.get() @ rhs.get().T
     ref = np.concatenate([(m / weights[q].get()).ravel() for q, m in expected.items()])
     np.testing.assert_allclose(apply(x).get(), ref, rtol=1e-12, atol=1e-12)
+
+
+def test_packed_norm_weights_follow_physical_and_bond_multiplicities():
+    from types import SimpleNamespace
+    from pyqed.mps.nonabelian import _su2_kernel
+    from pyqed.mps.nonabelian.multiplet_sites import OrbitalMultipletSite
+    from pyqed.mps.nonabelian.nc_transfers import pair_weights
+
+    site = OrbitalMultipletSite("C1", "A")
+    sector = site.leg.sectors[1]
+    key = (sector, sector, sector)
+    layouts = {sector: ({key: (slice(0, 4), (2, 2, 1))}, {key: (slice(0, 6), (1, 2, 3))})}
+    matrices = {sector: np.empty((4, 6))}
+    spans = {sector: slice(0, 24)}
+    envs = [
+        {key: np.diag(values).astype(complex)[:, None, :]}
+        for values in ([3.0, 5.0], [2.0, 7.0, 11.0])
+    ]
+    sweep = SimpleNamespace(xp=np, metric_plans={}, sym=site.symmetry, sites=[site])
+    for scale in (1, 2):
+        envs[0][key] *= scale
+        expected = _su2_kernel.spatial_nc_pair_weights(sweep, matrices, layouts, *envs)
+        actual = pair_weights(sweep, 0, matrices, layouts, envs, spans)
+        np.testing.assert_allclose(actual[sector], expected[sector])
+    envs[1][key][0, 0, 1] = 1e-8j
+    with pytest.raises(ValueError, match="diagonal"):
+        pair_weights(sweep, 0, matrices, layouts, envs, spans)

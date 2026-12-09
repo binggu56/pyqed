@@ -127,9 +127,10 @@ def calculate(lx=6, ly=6, *, D=30, nsweeps=1, hopping=1., onsite_u=4.,
     objectives = [u["local_objective"] for u in updates]
     max_residual = max((float(o["residual"]) for o in objectives), default=0.)
     failed = [i for i, o in enumerate(objectives)
-              if not o.get("davidson_converged", False)
+              if not o.get("davidson_converged", o.get("converged", False))
               or float(o["residual"]) > residual_tol]
-    sweep_energy = float(result["history"][-1]["energy"])
+    sweep_energy = float(result["best_energy"] if result["history"][-1].get("backend") == "cuda"
+                         else result["history"][-1]["energy"])
     verification = dict(energy=energy, norm=norm, sweep_energy=sweep_energy,
                         energy_difference=abs(energy-sweep_energy),
                         max_local_residual=max_residual, failed_local_solves=failed,
@@ -169,8 +170,8 @@ def save_results(result, output, parameters):
         for u in entry["updates"]:
             o = u["local_objective"]
             updates.append(dict(bond=int(u["bond"]), energy=float(o["energy"]),
-                residual=float(o["residual"]), converged=bool(o["davidson_converged"]),
-                iterations=int(o["davidson_iterations"]), kept=u.get("kept"),
+                residual=float(o["residual"]), converged=bool(o.get("converged", o.get("davidson_converged"))),
+                iterations=int(o.get("iterations", o.get("davidson_iterations"))), kept=u.get("kept"),
                 trunc_err=float(u["trunc_err"])))
         history.append(dict(direction=entry["direction"], energy=float(entry["energy"]),
                             energy_source=entry.get("energy_source"), updates=updates))
@@ -314,15 +315,20 @@ def main():
     parser.add_argument("--verbose", type=int, default=2)
     parser.add_argument("--output", type=Path, default=Path("/private/tmp/hubbard_su2_2d"))
     parser.add_argument("--grow-rows", action="store_true")
+    parser.add_argument("--device", default="cpu", help="cpu, cuda, or cuda:N")
     parser.add_argument("--initializer", choices=("idmrg", "random"),
                         help="Default: iDMRG at the requested electron count.")
     args = vars(parser.parse_args())
     output = args.pop("output")
-    if args.pop("grow_rows"):
-        grow_rows(output=output, **args)
-        return
-    result = calculate(**args)
-    summary = save_results(result, output, args)
+    from pyqed.tensor_execution import tensor_execution
+    device = args.pop("device")
+    with tensor_execution(device) as execution:
+        if args.pop("grow_rows"):
+            grow_rows(output=output, **args)
+            return
+        result = calculate(**args)
+        result["execution"].update(execution.snapshot())
+    summary = save_results(result, output, dict(args, device=device))
     print(json.dumps({k:v for k,v in summary.items() if k != "history"}, indent=2), flush=True)
     if not result["validated"]:
         raise RuntimeError("Calculation failed local residual or final energy validation.")

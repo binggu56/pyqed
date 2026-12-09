@@ -125,6 +125,46 @@ def _direct_step(sites, mpo, bond, settings):
                         kept=int(np.sum(split["bond_dims"])), norm=metric)
 
 
+def _cuda_step(sites, mpo, bond, settings):
+    """Contract both fixed blocks, solve the center and split it on CUDA."""
+    import cupy as cp
+    import cupyx
+    from pyqed.tensor_execution import current_execution
+    from .resident_sweep import _lowest
+    from .spin_sweep import SpinSweep
+    from .sweep_control import SweepControl
+
+    ctx = current_execution()
+    with cp.cuda.Device(ctx.device_id), cupyx.errstate(linalg="raise"):
+        sweep = SpinSweep(mpo[0].normal_complementary_owner, sites, cp,
+                          settings["max_bond"], SweepControl(1, max_bond_mode=settings["max_bond_mode"]),
+                          settings["cutoff"], False)
+        sweep.pack_boundaries = True
+        h, n = sweep._edge()
+        for i in range(bond):
+            h, n = sweep._advance(i, h, n, "lr")
+        rh, rn = sweep._edge(True)
+        for i in range(len(sites)-1, bond+1, -1):
+            rh, rn = sweep._advance(i, rh, rn, "rl")
+        apply, diagonal, guess, unpack, layouts = sweep.pair_problem(bond, h, rh, n, rn)
+        local, vector, info = _lowest(cp, apply, diagonal, guess, settings["residual_tol"],
+                                     max_space=settings["max_space"], maxiter=settings["itermax"])
+        singular = {}
+        discarded = sweep.split(bond, "lr", unpack(vector), layouts, singular_values=singular)
+        for i in range(bond, len(sites)):
+            h, n = sweep._advance(i, h, n, "lr")
+        norm = next(iter(n.values())).item().real
+        energy = next(iter(h.values()))[0, 0, 0].item().real / norm
+        a, b = sweep.export(bond+1).tensors[bond:bond+2]
+        values = {spatial_target_sector(q.charge[0], q.charge[1]): s.get()
+                  for q, s in singular.items()}
+        ctx.operations["cuda_growth_centers"] += 1
+        return a, b, _right_isometry(b, values), dict(
+            energy=energy, local_energy=local, residual=info["residual_norm"],
+            converged=info["converged"], trunc_err=discarded, kept=sum(map(len, values.values())),
+            norm=norm)
+
+
 def _unique_step(sites, mpo, bond):
     # Vacuum and full occupancy each span one singlet: no eigensolve or SVD.
     a, b = sites[bond:bond+2]
@@ -158,6 +198,10 @@ def infinite_system_warmup(nsites, mpo_builder, *, nelec=None, max_bond=30,
     the earliest blocks into vacuum/full states. The final count is exact.
     Only even site counts and even-electron singlets are supported.
     ``contractions='direct'`` uses the compiled reduced center solver and SVD;
+    In a CUDA execution context the direct path uses device contractions,
+    Davidson iteration and Schmidt SVD at each nontrivial center. Reduced
+    site blocks are staged on the host between superblocks; the changing
+    geometry requires new operator schedules.
     ``'reference'`` uses independent reduced MPO actions for validation.
     ``on_growth(sites, record)`` can checkpoint each completed superblock;
     it must not modify the supplied tensors.
@@ -174,6 +218,9 @@ def infinite_system_warmup(nsites, mpo_builder, *, nelec=None, max_bond=30,
     settings = dict(max_bond=max_bond, max_bond_mode=max_bond_mode, cutoff=cutoff,
                     residual_tol=residual_tol, itermax=itermax, max_space=max_space)
     step = _direct_step if contractions == "direct" else _reference_step
+    from pyqed.tensor_execution import cuda_active
+    if contractions == "direct" and cuda_active():
+        step = _cuda_step
     started = perf_counter()
     left, right, history, previous_nelec = [], [], [], 0
     for length in range(2, nsites + 1, 2):

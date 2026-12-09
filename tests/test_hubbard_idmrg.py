@@ -130,3 +130,25 @@ def test_onsite_vector_reproduces_dense_interactions_and_removes_pair_channels()
     assert energies[1] == pytest.approx(energies[0], abs=1e-12, rel=0.)
     assert owner.system_stats["stored_integral_elements"] == 4**2 + 4
     assert len(owner.normal_complementary_plan(3)["left_channel_quantum_numbers"]) == 2+2*4
+
+
+def test_cuda_center_growth_matches_cpu_at_fixed_multiplet_budget():
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("Requires a CUDA device")
+    from pyqed.tensor_execution import tensor_execution
+
+    def builder(indices, sites):
+        return build_2d_hubbard_mpo(sites, 6, 1, hopping_t=1., onsite_u=4.,
+                                    active_sites=indices)
+
+    cpu = infinite_system_warmup(6, builder, max_bond=8)
+    with tensor_execution("cuda") as ctx:
+        gpu = infinite_system_warmup(6, builder, max_bond=8)
+        assert ctx.operations["cuda_growth_centers"] == 3
+    for ref, actual in zip(cpu["history"], gpu["history"]):
+        assert actual["local_energy"] == pytest.approx(ref["local_energy"], abs=2e-7)
+        assert actual["energy"] == pytest.approx(ref["energy"], abs=2e-7)
+        assert actual["kept"] <= 8
+    mpo = builder(list(range(6)), gpu["sites"])
+    assert normalized_energy(gpu["sites"], mpo)[0] == pytest.approx(gpu["energy"], abs=1e-9)
