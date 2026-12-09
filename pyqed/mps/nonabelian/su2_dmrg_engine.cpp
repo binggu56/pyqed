@@ -1801,14 +1801,14 @@ System::System(
     std::int64_t two_s,
     const std::int64_t* orb_sym,
     double cutoff,
-    bool include_half
+    bool include_half, bool onsite_only
 ) :
     n_sites_(n_sites),
     n_elec_(n_elec),
     two_s_(two_s),
     ecore_(ecore),
     cutoff_(std::max(0.0, cutoff)),
-    include_half_(include_half) {
+    include_half_(include_half), onsite_only_(onsite_only) {
     if (n_sites_ == 0) {
         throw std::invalid_argument("System requires at least one active orbital.");
     }
@@ -1823,7 +1823,7 @@ System::System(
     }
 
     const std::size_t h1_size = n_sites_ * n_sites_;
-    const std::size_t eri_size = h1_size * h1_size;
+    const std::size_t eri_size = onsite_only_ ? n_sites_ : h1_size * h1_size;
     h1_.assign(h1, h1 + h1_size);
     eri_.assign(eri, eri + eri_size);
     orb_sym_.assign(orb_sym, orb_sym + n_sites_);
@@ -1863,6 +1863,11 @@ System::System(
     build_normal_complementary_primitives();
 }
 
+double System::integral(std::size_t p, std::size_t q, std::size_t r, std::size_t s) const noexcept {
+    if (onsite_only_) return p == q && q == r && r == s ? eri_[p] : 0.0;
+    return eri_[((p * n_sites_ + q) * n_sites_ + r) * n_sites_ + s];
+}
+
 void System::build_families() {
     std::map<Index2, double> h_entries;
     std::map<Index2, double> r_entries;
@@ -1894,35 +1899,34 @@ void System::build_families() {
         }
     }
 
-    for (std::size_t p = 0; p < n_sites_; ++p) {
-        for (std::size_t q = 0; q < n_sites_; ++q) {
-            for (std::size_t r = 0; r < n_sites_; ++r) {
-                for (std::size_t s = 0; s < n_sites_; ++s) {
-                    const std::size_t index =
-                        ((p * n_sites_ + q) * n_sites_ + r) * n_sites_ + s;
-                    const double value = scale * eri_[index];
-                    if (std::abs(value) <= cutoff_) {
-                        continue;
-                    }
-                    const auto pi = static_cast<std::int64_t>(p);
-                    const auto qi = static_cast<std::int64_t>(q);
-                    const auto ri = static_cast<std::int64_t>(r);
-                    const auto si = static_cast<std::int64_t>(s);
-                    // Lexicographic traversal already supplies unique sorted keys.
-                    p_family.indices.insert(p_family.indices.end(), {pi, qi, ri, si});
-                    p_family.values.push_back(value);
-                    a_entries[Index2{pi, qi}] = 1.0;
-                    a_entries[Index2{ri, si}] = 1.0;
-                    active_orbitals.insert(pi);
-                    active_orbitals.insert(qi);
-                    active_orbitals.insert(ri);
-                    active_orbitals.insert(si);
-                    if (q == r) {
-                        q_entries[Index3{pi, si, qi}] -= value;
-                    }
-                }
-            }
+    auto add_integral = [&](std::size_t p, std::size_t q, std::size_t r, std::size_t s, double value) {
+        if (std::abs(value) <= cutoff_) return;
+        const auto pi = static_cast<std::int64_t>(p);
+        const auto qi = static_cast<std::int64_t>(q);
+        const auto ri = static_cast<std::int64_t>(r);
+        const auto si = static_cast<std::int64_t>(s);
+        // Lexicographic traversal already supplies unique sorted keys.
+        p_family.indices.insert(p_family.indices.end(), {pi, qi, ri, si});
+        p_family.values.push_back(value);
+        a_entries[Index2{pi, qi}] = 1.0;
+        a_entries[Index2{ri, si}] = 1.0;
+        active_orbitals.insert(pi);
+        active_orbitals.insert(qi);
+        active_orbitals.insert(ri);
+        active_orbitals.insert(si);
+        if (q == r) {
+            q_entries[Index3{pi, si, qi}] -= value;
         }
+    };
+    if (onsite_only_) {
+        for (std::size_t p = 0; p < n_sites_; ++p)
+            add_integral(p, p, p, p, scale * eri_[p]);
+    } else {
+        for (std::size_t p = 0; p < n_sites_; ++p)
+            for (std::size_t q = 0; q < n_sites_; ++q)
+                for (std::size_t r = 0; r < n_sites_; ++r)
+                    for (std::size_t s = 0; s < n_sites_; ++s)
+                        add_integral(p, q, r, s, scale * integral(p, q, r, s));
     }
     erase_small(q_entries, cutoff_);
 
@@ -2028,6 +2032,7 @@ void System::update_integrals(
         }
     }
     h1_.assign(h1, h1 + n_h1_values);
+    onsite_only_ = false;
     eri_.assign(eri, eri + n_eri_values);
     ecore_ = ecore;
     revision_ = mix_revision(revision_, revision_ + 1);
@@ -2049,8 +2054,8 @@ void System::build_normal_complementary_plans() {
         return std::uint64_t{1}
             << static_cast<std::uint64_t>(family);
     };
-    const auto channel_count = [n](std::int64_t cut) noexcept {
-        return 2 + 2 * n + 6 * cut * cut;
+    const auto channel_count = [n, this](std::int64_t cut) noexcept {
+        return 2 + 2 * n + (onsite_only_ ? 0 : 6 * cut * cut);
     };
     const auto c_channel = [](std::int64_t index) noexcept {
         return 2 + index;
@@ -2118,6 +2123,7 @@ void System::build_normal_complementary_plans() {
                 orb_sym_[static_cast<std::size_t>(i)]
             );
         }
+        if (onsite_only_) return channels;
         for (std::int64_t component = 0; component < 6; ++component) {
             const std::int64_t charge = (
                 component < 2 ? 2 : (component < 4 ? -2 : 0)
@@ -2137,16 +2143,13 @@ void System::build_normal_complementary_plans() {
         }
         return channels;
     };
-    const auto eri = [this, n](
+    const auto eri = [this](
         std::int64_t p,
         std::int64_t q,
         std::int64_t r,
         std::int64_t s
     ) noexcept {
-        const auto index = static_cast<std::size_t>(
-            ((p * n + q) * n + r) * n + s
-        );
-        return eri_[index];
+        return integral(p, q, r, s);
     };
     const auto q0 = [&eri](
         std::int64_t i,
@@ -2319,7 +2322,7 @@ void System::build_normal_complementary_plans() {
 
         // Close the accumulated normal pair and particle-hole families with
         // their local complementary P/PD/Q operators.
-        for (std::int64_t i = 0; i < m; ++i) {
+        for (std::int64_t i = 0; i < m && !onsite_only_; ++i) {
             for (std::int64_t j = 0; j < m; ++j) {
                 const double p = eri(i, m, j, m);
                 const double pd = eri(m, i, m, j);
@@ -2430,6 +2433,7 @@ void System::build_normal_complementary_plans() {
                 i
             );
 
+            if (onsite_only_) continue;
             for (std::int64_t k = 0; k < m; ++k) {
                 const double pd = eri(m, k, m, i);
                 const double p = eri(k, m, i, m);
@@ -2594,7 +2598,7 @@ void System::build_normal_complementary_plans() {
 
         // Pair and particle-hole normal operators.  Their six rank channels
         // are propagated and enlarged entirely in the C++ route arena.
-        for (std::int64_t component = 0; component < 6; ++component) {
+        for (std::int64_t component = 0; component < 6 && !onsite_only_; ++component) {
             for (std::int64_t i = 0; i < m; ++i) {
                 for (std::int64_t j = 0; j < m; ++j) {
                     emit(
@@ -2606,7 +2610,7 @@ void System::build_normal_complementary_plans() {
                 }
             }
         }
-        for (std::int64_t component = 0; component < 2; ++component) {
+        for (std::int64_t component = 0; component < 2 && !onsite_only_; ++component) {
             const bool rank_one = component == 1;
             for (std::int64_t i = 0; i < m; ++i) {
                 emit(
@@ -2632,7 +2636,7 @@ void System::build_normal_complementary_plans() {
                 bit(Family::A)
             );
         }
-        for (std::int64_t component = 0; component < 2; ++component) {
+        for (std::int64_t component = 0; component < 2 && !onsite_only_; ++component) {
             const bool rank_one = component == 1;
             const std::int64_t target_component = 2 + component;
             for (std::int64_t i = 0; i < m; ++i) {
@@ -2659,7 +2663,7 @@ void System::build_normal_complementary_plans() {
                 bit(Family::A)
             );
         }
-        for (std::int64_t component = 0; component < 2; ++component) {
+        for (std::int64_t component = 0; component < 2 && !onsite_only_; ++component) {
             const bool rank_one = component == 1;
             const std::int64_t target_component = 4 + component;
             for (std::int64_t i = 0; i < m; ++i) {
@@ -2934,10 +2938,7 @@ void System::build_normal_complementary_primitives() {
         std::int64_t r,
         std::int64_t s
     ) noexcept {
-        const std::int64_t n = static_cast<std::int64_t>(n_sites_);
-        return eri_[static_cast<std::size_t>(
-            ((p * n + q) * n + r) * n + s
-        )];
+        return integral(p, q, r, s);
     };
     for (
         std::int64_t site = 0;
@@ -32791,114 +32792,115 @@ MovingEnvironment::prepare_and_solve_active_bond_state_average(
     return result;
 }
 
+std::vector<double> MovingEnvironment::active_pair_expectation() {
+    if (factor_route_key_.empty() || metric_key_.empty()) {
+        throw std::logic_error("A prepared reduced bond action is required.");
+    }
+    const std::size_t dimension = active_bond_complementary_dimension_;
+    std::vector<double> input(dimension, 0.0), h_output(dimension), n_output(dimension);
+    merge_active_bond();
+    const std::size_t nblocks = merged_channel_site_.offsets.empty()
+        ? 0
+        : merged_channel_site_.offsets.size() - 1;
+    for (
+        std::size_t basis = 0;
+        basis < active_bond_basis_order_.size();
+        ++basis
+    ) {
+        const std::int64_t* expected_label =
+            active_bond_basis_quantum_numbers_.data() + 10 * basis;
+        const std::int64_t* expected_shape =
+            active_bond_basis_shapes_.data() + 4 * basis;
+        std::size_t matched = nblocks;
+        for (std::size_t block = 0; block < nblocks; ++block) {
+            const std::int64_t* label =
+                merged_channel_site_.labels.data() + 10 * block;
+            if (!std::equal(label, label + 10, expected_label)) {
+                continue;
+            }
+            const std::size_t shape_start = static_cast<std::size_t>(
+                merged_channel_site_.shape_offsets[block]
+            );
+            const std::int64_t* shape =
+                merged_channel_site_.shapes.data() + shape_start;
+            if (std::equal(shape, shape + 4, expected_shape)) {
+                matched = block;
+                break;
+            }
+        }
+        if (matched == nblocks) {
+            continue;
+        }
+        const std::size_t source_start = static_cast<std::size_t>(
+            merged_channel_site_.offsets[matched]
+        );
+        const std::size_t source_stop = static_cast<std::size_t>(
+            merged_channel_site_.offsets[matched + 1]
+        );
+        const std::size_t target_start = static_cast<std::size_t>(
+            active_bond_basis_offsets_[basis]
+        );
+        std::size_t target_size = 1;
+        for (std::size_t axis = 0; axis < 4; ++axis) {
+            target_size *= static_cast<std::size_t>(
+                expected_shape[axis]
+            );
+        }
+        const std::size_t target_stop = target_start + target_size;
+        if (source_stop - source_start != target_stop - target_start) {
+            throw std::logic_error(
+                "A truncated channel changed its parent shape."
+            );
+        }
+        std::copy(
+            merged_channel_site_.values.begin() + source_start,
+            merged_channel_site_.values.begin() + source_stop,
+            input.begin() + target_start
+        );
+    }
+    factor_route_real_matvec(
+        factor_route_key_,
+        input.data(),
+        h_output.data(),
+        dimension
+    );
+    factorized_metric_real_matvec(
+        metric_key_,
+        input.data(),
+        n_output.data(),
+        dimension
+    );
+    long double numerator = 0.0L;
+    long double denominator = 0.0L;
+    for (std::size_t index = 0; index < dimension; ++index) {
+        numerator += static_cast<long double>(input[index])
+            * static_cast<long double>(h_output[index]);
+        denominator += static_cast<long double>(input[index])
+            * static_cast<long double>(n_output[index]);
+    }
+    if (std::abs(denominator) <= 1.0e-30L) {
+        throw std::runtime_error(
+            "A truncated state has zero metric norm."
+        );
+    }
+    return {static_cast<double>(numerator / denominator), static_cast<double>(denominator)};
+}
+
 std::vector<double>
 MovingEnvironment::evaluate_truncated_state_average_active_bond() {
     if (!state_average_installed() || factor_route_key_.empty()) {
-        throw std::logic_error(
-            "A prepared state-average bond action is required for expectations."
-        );
+        throw std::logic_error("A prepared state-average bond action is required for expectations.");
     }
     PackedArena& center = split_sites_.at(state_average_center_site_);
     const double* common_values = center.values;
     const std::size_t common_n_values = center.n_values;
-    const std::size_t dimension = active_bond_complementary_dimension_;
-    std::vector<double> input(dimension, 0.0);
-    std::vector<double> h_output(dimension, 0.0);
-    std::vector<double> n_output(dimension, 0.0);
     std::vector<double> energies;
     energies.reserve(state_average_center_values_.size());
-
     try {
         for (const auto& root_values : state_average_center_values_) {
             center.values = root_values.data();
             center.n_values = root_values.size();
-            merge_active_bond();
-            std::fill(input.begin(), input.end(), 0.0);
-            const std::size_t nblocks = merged_channel_site_.offsets.empty()
-                ? 0
-                : merged_channel_site_.offsets.size() - 1;
-            for (
-                std::size_t basis = 0;
-                basis < active_bond_basis_order_.size();
-                ++basis
-            ) {
-                const std::int64_t* expected_label =
-                    active_bond_basis_quantum_numbers_.data() + 10 * basis;
-                const std::int64_t* expected_shape =
-                    active_bond_basis_shapes_.data() + 4 * basis;
-                std::size_t matched = nblocks;
-                for (std::size_t block = 0; block < nblocks; ++block) {
-                    const std::int64_t* label =
-                        merged_channel_site_.labels.data() + 10 * block;
-                    if (!std::equal(label, label + 10, expected_label)) {
-                        continue;
-                    }
-                    const std::size_t shape_start = static_cast<std::size_t>(
-                        merged_channel_site_.shape_offsets[block]
-                    );
-                    const std::int64_t* shape =
-                        merged_channel_site_.shapes.data() + shape_start;
-                    if (std::equal(shape, shape + 4, expected_shape)) {
-                        matched = block;
-                        break;
-                    }
-                }
-                if (matched == nblocks) {
-                    continue;
-                }
-                const std::size_t source_start = static_cast<std::size_t>(
-                    merged_channel_site_.offsets[matched]
-                );
-                const std::size_t source_stop = static_cast<std::size_t>(
-                    merged_channel_site_.offsets[matched + 1]
-                );
-                const std::size_t target_start = static_cast<std::size_t>(
-                    active_bond_basis_offsets_[basis]
-                );
-                std::size_t target_size = 1;
-                for (std::size_t axis = 0; axis < 4; ++axis) {
-                    target_size *= static_cast<std::size_t>(
-                        expected_shape[axis]
-                    );
-                }
-                const std::size_t target_stop = target_start + target_size;
-                if (source_stop - source_start != target_stop - target_start) {
-                    throw std::logic_error(
-                        "A truncated state-average channel changed its parent shape."
-                    );
-                }
-                std::copy(
-                    merged_channel_site_.values.begin() + source_start,
-                    merged_channel_site_.values.begin() + source_stop,
-                    input.begin() + target_start
-                );
-            }
-            factor_route_real_matvec(
-                factor_route_key_,
-                input.data(),
-                h_output.data(),
-                dimension
-            );
-            factorized_metric_real_matvec(
-                metric_key_,
-                input.data(),
-                n_output.data(),
-                dimension
-            );
-            long double numerator = 0.0L;
-            long double denominator = 0.0L;
-            for (std::size_t index = 0; index < dimension; ++index) {
-                numerator += static_cast<long double>(input[index])
-                    * static_cast<long double>(h_output[index]);
-                denominator += static_cast<long double>(input[index])
-                    * static_cast<long double>(n_output[index]);
-            }
-            if (std::abs(denominator) <= 1.0e-30L) {
-                throw std::runtime_error(
-                    "A truncated state-average root has zero metric norm."
-                );
-            }
-            energies.push_back(static_cast<double>(numerator / denominator));
+            energies.push_back(active_pair_expectation()[0]);
         }
     } catch (...) {
         center.values = common_values;
@@ -38422,7 +38424,7 @@ void MovingEnvironment::begin_half_sweep(
         std::numeric_limits<double>::quiet_NaN();
 }
 
-void MovingEnvironment::prepare_owned_half_sweep() {
+void MovingEnvironment::prepare_owned_half_sweep(std::int64_t target_bond) {
     if (
         direction_.empty()
         || lifecycle_phase_ != "ready"
@@ -38432,6 +38434,9 @@ void MovingEnvironment::prepare_owned_half_sweep() {
         throw std::logic_error(
             "Owned environment preparation requires a ready half sweep."
         );
+    }
+    if (target_bond < -1 || target_bond >= n_sites_ - 1) {
+        throw std::invalid_argument("Growth bond is outside the chain.");
     }
     const auto install_scalar = [this](
         std::unordered_map<std::string, PackedArena>& store,
@@ -38524,10 +38529,10 @@ void MovingEnvironment::prepare_owned_half_sweep() {
         true
     );
 
-    if (direction_ == "lr") {
+    if (direction_ == "lr" || target_bond >= 0) {
         for (
             std::int64_t site = n_sites_ - 1;
-            site >= 2;
+            site >= (target_bond < 0 ? 2 : target_bond + 2);
             --site
         ) {
             const std::string key = boundary_key("right", site - 1);
@@ -38553,8 +38558,10 @@ void MovingEnvironment::prepare_owned_half_sweep() {
                 );
             }
         }
-    } else {
-        for (std::int64_t site = 0; site <= n_sites_ - 3; ++site) {
+    }
+    if (direction_ == "rl" || target_bond >= 0) {
+        for (std::int64_t site = 0;
+             site <= (target_bond < 0 ? n_sites_ - 3 : target_bond - 1); ++site) {
             const std::string key = boundary_key("left", site + 1);
             if (boundaries_.find(key) == boundaries_.end()) {
                 rebuild_normal_complementary_boundary_from_split_site(
@@ -38578,6 +38585,9 @@ void MovingEnvironment::prepare_owned_half_sweep() {
                 );
             }
         }
+    }
+    if (target_bond >= 0) {
+        next_bond_ = target_bond;
     }
 }
 
@@ -40729,7 +40739,9 @@ void MovingEnvironment::release_workspaces() {
         pyqed::linalg::GeneralizedDavidsonWorkspace{};
     real_generalized_davidson_workspace_ =
         pyqed::linalg::RealGeneralizedDavidsonWorkspace{};
+    const auto svd = block_svd_workspace_.lapack;
     block_svd_workspace_ = pyqed::linalg::ComplexThinSVDWorkspace{};
+    block_svd_workspace_.lapack = svd;
     std::vector<double>().swap(boundary_update_temporary_);
     std::vector<double>().swap(boundary_update_product_);
     std::vector<std::vector<double>>().swap(boundary_update_thread_temporary_);

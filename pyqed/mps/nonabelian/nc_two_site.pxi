@@ -120,7 +120,34 @@ def optimize_spatial_nc_pair(solver,int bond,direction,left,right,norm_left,norm
     return dict(info,site=bond,parameters=len(guess),energy=energy+solver.ecore,discarded_weight=discarded)
 
 
-def run_spatial_nc_two_site(solver,int nsweeps,double tol,double local_tol,int verbose):
+def spatial_nc_pair_pass(solver,direction,fixed,records,double local_tol,optimize_pair):
+    """Advance one NC boundary stack, returning its device or host blocks."""
+    cdef int direction_id=0 if direction=='lr' else 1
+    cdef int i,step
+    fixed_h,fixed_n=solver._boundaries(direction) if fixed is None else fixed
+    next_h,next_n=[None]*(solver.nsites+1),[None]*(solver.nsites+1)
+    moving_h,moving_n=solver._edge(direction_id==1)
+    next_h[0 if direction_id==0 else solver.nsites]=moving_h
+    next_n[0 if direction_id==0 else solver.nsites]=moving_n
+    for step in range(solver.nsites-1):
+        i=step if direction_id==0 else solver.nsites-2-step
+        if direction_id==0:
+            record=optimize_pair(solver,i,direction,moving_h,fixed_h[i+2],moving_n,fixed_n[i+2],local_tol)
+            moving_h,moving_n=solver._advance(i,moving_h,moving_n,direction)
+            next_h[i+1],next_n[i+1]=moving_h,moving_n
+        else:
+            record=optimize_pair(solver,i,direction,fixed_h[i],moving_h,fixed_n[i],moving_n,local_tol)
+            moving_h,moving_n=solver._advance(i+1,moving_h,moving_n,direction)
+            next_h[i+1],next_n[i+1]=moving_h,moving_n
+        records.append(record)
+    i=solver.nsites-1 if direction_id==0 else 0
+    moving_h,moving_n=solver._advance(i,moving_h,moving_n,direction)
+    next_h[solver.nsites if direction_id==0 else 0]=moving_h
+    next_n[solver.nsites if direction_id==0 else 0]=moving_n
+    return (next_h,next_n), moving_h, moving_n
+
+
+def run_spatial_nc_two_site(solver,int nsweeps,double tol,double local_tol,int verbose, optimize_pair=optimize_spatial_nc_pair):
     """Two-site finite-system sweeps; SVD keeps whole product-group irreps."""
     cdef int cycle,i,step,direction_id
     fixed=None
@@ -128,27 +155,7 @@ def run_spatial_nc_two_site(solver,int nsweeps,double tol,double local_tol,int v
         before=solver.energy;records=[]
         for direction_id in range(2):
             direction='lr' if direction_id==0 else 'rl'
-            fixed_h,fixed_n=solver._boundaries(direction) if fixed is None else fixed
-            next_h,next_n=[None]*(solver.nsites+1),[None]*(solver.nsites+1)
-            moving_h,moving_n=solver._edge(direction_id==1)
-            next_h[0 if direction_id==0 else solver.nsites]=moving_h
-            next_n[0 if direction_id==0 else solver.nsites]=moving_n
-            for step in range(solver.nsites-1):
-                i=step if direction_id==0 else solver.nsites-2-step
-                if direction_id==0:
-                    record=optimize_spatial_nc_pair(solver,i,direction,moving_h,fixed_h[i+2],moving_n,fixed_n[i+2],local_tol)
-                    moving_h,moving_n=solver._advance(i,moving_h,moving_n,direction)
-                    next_h[i+1],next_n[i+1]=moving_h,moving_n
-                else:
-                    record=optimize_spatial_nc_pair(solver,i,direction,fixed_h[i],moving_h,fixed_n[i],moving_n,local_tol)
-                    moving_h,moving_n=solver._advance(i+1,moving_h,moving_n,direction)
-                    next_h[i+1],next_n[i+1]=moving_h,moving_n
-                records.append(record)
-            i=solver.nsites-1 if direction_id==0 else 0
-            moving_h,moving_n=solver._advance(i,moving_h,moving_n,direction)
-            next_h[solver.nsites if direction_id==0 else 0]=moving_h
-            next_n[solver.nsites if direction_id==0 else 0]=moving_n
-            fixed=next_h,next_n
+            fixed,moving_h,moving_n=spatial_nc_pair_pass(solver,direction,fixed,records,local_tol,optimize_pair)
         solver._finish_cycle(moving_h,moving_n)
         done=solver._complete_cycle(cycle,before,records)
         if verbose: print(f'Multiplet NC {cycle+1}: {solver.energy:.12f}',flush=True)

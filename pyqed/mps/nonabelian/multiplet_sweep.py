@@ -7,6 +7,7 @@ numerical environments, local actions, or excited-state overlap constraints.
 """
 from functools import lru_cache
 import numpy as np
+from pyqed import tensor_execution as tx
 from scipy.linalg import eigh,null_space
 from scipy.sparse.linalg import LinearOperator,eigsh
 from .multiplet_dmrg import MultipletDMRG,_contract
@@ -196,7 +197,7 @@ class ReducedMultipletDMRG(MultipletDMRG):
                            tuple(core),tuple(left),tuple(right))
         core,left,right = (tuple(blocks.values()) for blocks in (core,left,right))
         module=_su2_kernel_module()
-        kernel=getattr(module,'MultipletLocalAction',None)
+        kernel=None if tx.cuda_active() else getattr(module,'MultipletLocalAction',None)
         if kernel is not None:
             try:
                 action=kernel(count,[(a,b,left[l],core[w],right[r],weight)
@@ -218,9 +219,9 @@ class ReducedMultipletDMRG(MultipletDMRG):
                 l,w,r = left[li],core[wi],right[ri]
                 A,X,B=l.shape; _,Y,P,Q=w.shape; C,_,D=r.shape
                 na,nb=A*P*C,B*Q*D
-                tmp=vector[b:b+nb].reshape(B*Q,D) @ r.transpose(2,0,1).reshape(D,C*Y)
-                tmp=w.transpose(0,2,3,1).reshape(X*P,Q*Y) @ tmp.reshape(B,Q,C,Y).transpose(1,3,0,2).reshape(Q*Y,B*C)
-                value=l.reshape(A,X*B) @ tmp.reshape(X,P,B,C).transpose(0,2,1,3).reshape(X*B,P*C)
+                tmp=tx.matmul(vector[b:b+nb].reshape(B*Q,D), r.transpose(2,0,1).reshape(D,C*Y))
+                tmp=tx.matmul(w.transpose(0,2,3,1).reshape(X*P,Q*Y), tmp.reshape(B,Q,C,Y).transpose(1,3,0,2).reshape(Q*Y,B*C))
+                value=tx.matmul(l.reshape(A,X*B), tmp.reshape(X,P,B,C).transpose(0,2,1,3).reshape(X*B,P*C))
                 out[a:a+na]+=weight*value.ravel()
             return out
         def diagonal():
@@ -229,7 +230,7 @@ class ReducedMultipletDMRG(MultipletDMRG):
                 if a!=b:
                     continue
                 l,w,r=left[li],core[wi],right[ri]
-                value=np.einsum('ax,xyp,cy->apc',l.diagonal(axis1=0,axis2=2).T,
+                value=tx.einsum('ax,xyp,cy->apc',l.diagonal(axis1=0,axis2=2).T,
                     w.diagonal(axis1=2,axis2=3),r.diagonal(axis1=0,axis2=2).T,optimize=True)
                 out[a:a+value.size]+=weight*value.ravel()
             return out

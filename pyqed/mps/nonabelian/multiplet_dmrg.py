@@ -18,9 +18,10 @@ from functools import lru_cache
 from .sweep_control import SweepControl
 from numbers import Integral
 import numpy as np
+from pyqed import tensor_execution as tx
 from scipy.linalg import eigh, null_space
 from scipy.sparse.linalg import LinearOperator, eigsh
-from opt_einsum import contract_expression
+from pyqed.tensor_execution import contract_expression
 from threadpoolctl import threadpool_limits
 from pyqed import num_workers
 from pyqed.symmetry import Irrep, Leg
@@ -141,7 +142,7 @@ def _group_mpo(h1e, eri, sites, blocks, cutoff):
         core = cores[block[0]]
         for orbital in block[1:]:
             other = cores[orbital]
-            core = np.einsum('axpq,xbuv->abpuqv',core,other,optimize=True).reshape(
+            core = tx.einsum('axpq,xbuv->abpuqv',core,other,optimize=True).reshape(
                 core.shape[0],other.shape[1],core.shape[2]*other.shape[2],core.shape[3]*other.shape[3])
         grouped.append(np.real_if_close(_contract('pi,abpq,qj->abij',site.basis.conj(),core,site.basis)))
     return tuple(grouped)
@@ -167,7 +168,7 @@ class MultipletDMRG:
     @classmethod
     def from_integrals(cls, h1e, eri, *, nelec, spin=0, D=32, ecore=0.,
                        orbital_representations, wfnsym, point_group='D3h',
-                       seed=11, n_threads=None, cutoff=1e-12, contractions=None):
+                       seed=11, n_threads=None, cutoff=1e-12, contractions=None, device=None):
         """Build reduced charge × spin × orbital multiplet DMRG.
 
         ``orbital_representations`` contains unitary operation matrices for
@@ -180,6 +181,8 @@ class MultipletDMRG:
         of charge, spin and spatial symmetry. No spin-orbit coupling is included.
         All supported finite and continuous groups default to direct NC; request ``contractions="reduced"``
         explicitly for the independent MPO reference.
+        Set ``device`` to select the execution device for subsequent sweeps.
+        The default inherits the active tensor execution context at run time.
         Local shell Fock construction has a 512 MiB estimated workspace limit;
         it does not expand the molecular determinant space.
         """
@@ -198,6 +201,7 @@ class MultipletDMRG:
         if not isinstance(D,Integral) or isinstance(D,bool) or D<1:
             raise ValueError('D must be a positive integer.')
         obj = cls()
+        obj.device = device
         obj.contractions = contractions
         obj.D, obj.ecore = int(D), float(ecore)
         if any(not isinstance(value,Integral) or isinstance(value,bool) or value<0
@@ -227,7 +231,7 @@ class MultipletDMRG:
         obj._initial_fusion_maps = obj.fusion_maps
         obj._previous = []
         h = transform.conj().T @ np.asarray(h1e) @ transform
-        v = np.einsum('pa,qb,rc,sd,pqrs->abcd',transform.conj(),transform,
+        v = tx.einsum('pa,qb,rc,sd,pqrs->abcd',transform.conj(),transform,
                       transform.conj(),transform,np.asarray(eri),optimize=True)
         obj._build_hamiltonian(h,v,obj.sites,blocks,cutoff)
         obj._seed = int(seed)
@@ -471,6 +475,7 @@ class MultipletDMRG:
         self.nstates,self.spatial_multiplet_count = self.partner_dimension,1
         return self
 
+    @tx.solver_device
     def run(self, *, nstates=1, **kwargs):
         if kwargs.get("algorithm") == "one_site_cbe" and nstates != 1:
             raise ValueError("CBE currently targets one complete spatial multiplet")
@@ -522,12 +527,12 @@ class MultipletDMRG:
         state = self.states[state_id]
         factors = []
         for site,tensor in zip(self.sites,state.component_tensors()):
-            tensor = np.einsum('pq,aqb->apb',site.basis,tensor)
+            tensor = tx.einsum('pq,aqb->apb',site.basis,tensor)
             if site.norb==1:
                 factors.append(tensor)
             else:
                 left,_,right = tensor.shape
-                u,s,v = np.linalg.svd(tensor.reshape(left*4,4*right),full_matrices=False)
+                u,s,v = tx.svd(tensor.reshape(left*4,4*right),full_matrices=False)
                 factors.extend((u.reshape(left,4,-1),(s[:,None]*v).reshape(len(s),4,right)))
         npdm = _SpatialNPDMContractions(MPS.from_tensors(factors))
         norb = len(self.orbital_transform)
@@ -539,7 +544,7 @@ class MultipletDMRG:
                 ('ann',tau,s),('ann',sigma,q)]) for sigma in range(2) for tau in range(2))
         u = self.orbital_transform
         dm1 = u @ dm1 @ u.conj().T
-        dm2 = np.einsum('pa,qb,rc,sd,abcd->pqrs',u.conj(),u,u.conj(),u,dm2,optimize=True)
+        dm2 = tx.einsum('pa,qb,rc,sd,abcd->pqrs',u.conj(),u,u.conj(),u,dm2,optimize=True)
         self._rdm_cache[state_id] = np.real_if_close(dm1),np.real_if_close(dm2)
         return self._rdm_cache[state_id]
 
@@ -558,10 +563,10 @@ class MultipletDMRG:
             if continuous and op.startswith('L'):
                 actual = np.zeros((len(chains),len(chains)),complex)
                 for site,u in enumerate(local):
-                    transformed = [chain[:site]+[np.einsum('pq,aqb->apb',u,chain[site])]+chain[site+1:] for chain in chains]
+                    transformed = [chain[:site]+[tx.einsum('pq,aqb->apb',u,chain[site])]+chain[site+1:] for chain in chains]
                     actual += np.array([[_overlap(a,b) for b in transformed] for a in chains])
             else:
-                transformed = [[np.einsum('pq,aqb->apb',u,a) for u,a in zip(local,chain)] for chain in chains]
+                transformed = [[tx.einsum('pq,aqb->apb',u,a) for u,a in zip(local,chain)] for chain in chains]
                 actual = np.array([[_overlap(a,b) for b in transformed] for a in chains])
             expected = np.kron(np.eye(self.spatial_multiplet_count),matrix)
             error = max(error,float(np.max(abs(actual-expected))))

@@ -8,6 +8,7 @@ operator-train fit, or Hamiltonian MPO conversion is performed.
 """
 from collections import defaultdict
 import numpy as np
+from pyqed import tensor_execution as tx
 from pyqed.symmetry import Irrep, Leg, SU2Symmetry
 from .fusion import irrep_coupling
 
@@ -76,7 +77,7 @@ def channel_basis(symmetry, descriptors, sites, offsets):
                     value[:,orbital] = matrices[0][ms]
                 else:
                     (a,sa),(b,sb) = components
-                    value = np.einsum('u,v,uvj,r->jr',matrices[0][sa],matrices[1][sb],
+                    value = tx.einsum('u,v,uvj,r->jr',matrices[0][sa],matrices[1][sb],
                                       cg_spin,cg_space[a,b])
                 coefficient[row] = (metric.T@value).ravel()
                 for partner in np.flatnonzero(abs(coefficient[row])>1e-14):

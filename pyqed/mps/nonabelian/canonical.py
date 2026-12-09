@@ -7,6 +7,7 @@ Canonicalization helpers for fixed-layout non-Abelian MPS tensors.
 from __future__ import annotations
 
 import numpy as np
+from pyqed import tensor_execution as tx
 
 from .contraction import merge_mps_sites
 from .decompose import svd_two_site
@@ -32,7 +33,7 @@ def left_qr_sites(sites):
                 continue
             width = ld[keys[0]].shape[2]
             matrix = np.concatenate([ld[key].reshape(-1,width) for key in keys])
-            q, r = np.linalg.qr(matrix,mode='reduced')
+            q, r = tx.qr(matrix,mode='reduced')
             rank = q.shape[1]
             qns.extend([sector]*rank)
             offset = 0
@@ -43,7 +44,7 @@ def left_qr_sites(sites):
                 offset += rows
             for key in rd:
                 if key[0] == sector:
-                    rd[key] = np.einsum('ab,bpr->apr',r,rd[key],optimize=True)
+                    rd[key] = tx.einsum('ab,bpr->apr',r,rd[key],optimize=True)
         current[i] = IrrepTensor(data=ld,qns=[left.qns[0],left.qns[1],qns],
                                  dirs=left.dirs,metadata=dict(left.metadata))
         current[i+1] = IrrepTensor(data=rd,qns=[qns,right.qns[1],right.qns[2]],
@@ -72,7 +73,7 @@ def right_qr_sites(sites):
             weights = [np.sqrt(_irrep_dim(key[2]) / _irrep_dim(sector)) for key in keys]
             matrix = np.concatenate([weight*rd[key].reshape(rd[key].shape[0], -1)
                                      for key, weight in zip(keys, weights)], axis=1)
-            q, r = np.linalg.qr(matrix.conj().T, mode='reduced')
+            q, r = tx.qr(matrix.conj().T, mode='reduced')
             rank = q.shape[1]
             qns.extend([sector]*rank)
             offset = 0
@@ -83,7 +84,7 @@ def right_qr_sites(sites):
                 offset += cols
             for key in ld:
                 if key[2] == sector:
-                    ld[key] = np.einsum('lpa,ab->lpb',ld[key],r.conj().T,optimize=True)
+                    ld[key] = tx.einsum('lpa,ab->lpb',ld[key],r.conj().T,optimize=True)
         current[i-1] = IrrepTensor(data=ld,qns=[left.qns[0],left.qns[1],qns],
                                     dirs=left.dirs,metadata=dict(left.metadata))
         current[i] = IrrepTensor(data=rd,qns=[qns,right.qns[1],right.qns[2]],

@@ -27,19 +27,31 @@ class SpatialNCEnvironment:
         from ._su2_kernel import SU2MovingEnvironment
         if np.iscomplexobj(np.real_if_close(h)) or np.iscomplexobj(np.real_if_close(v)):
             raise ValueError('The direct spatial NC integral owner requires real integrals.')
-        self.symmetry = sites[0].symmetry
         self.owner = SU2MovingEnvironment(np.ascontiguousarray(np.real(h)),
             np.ascontiguousarray(np.real(v)),nelec,two_s=spin,cutoff=cutoff)
         self.owner.set_num_threads(n_threads)
-        offsets = [0]+[block[-1]+1 for block in blocks]
+        self._configure(sites,[0]+[block[-1]+1 for block in blocks],state_legs)
+
+    @classmethod
+    def from_owner(cls,owner,sites,state_legs):
+        """Use the existing spin-only integral owner with one shell per orbital."""
+        self = cls.__new__(cls)
+        self.owner = owner
+        self._configure(sites,list(range(len(sites)+1)),state_legs)
+        return self
+
+    def _configure(self,sites,offsets,state_legs):
+        self.symmetry = sites[0].symmetry
         self.owner.configure_spatial_shells(offsets)
         self.ranks,self.legs = prepare_rank_schedule(self.owner,sites,offsets,state_legs=state_legs)
         self.ids = {q:i for i,q in enumerate(self.ranks)}
         self.zero = Irrep((0,0,self.symmetry.factors[-1].identity))
         self.records = []
+        self.coefficients = []
         self.physical_routes = []
         for site in range(len(sites)):
-            labels,_,_ = self.owner.spatial_nc_rank_plan(site)
+            labels,values,_ = self.owner.spatial_nc_rank_plan(site)
+            self.coefficients.append(values)
             self.records.append(labels)
             groups = defaultdict(list)
             for index,row in enumerate(labels):

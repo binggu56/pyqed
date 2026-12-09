@@ -7,6 +7,7 @@ Free tensor entries are multiplicities, never independent irrep partners.
 """
 from functools import lru_cache, cached_property
 import numpy as np
+from pyqed import tensor_execution as tx
 from scipy.sparse import coo_matrix
 from pyqed.symmetry import Irrep, Leg, ProductSymmetry, SU2Symmetry, U1Symmetry
 from pyqed.symmetry.point_group import PointGroupSymmetry
@@ -34,7 +35,7 @@ def irrep_coupling(symmetry, left, right, fused):
         for factor, a, b, c in zip(symmetry.factors, left, right, fused):
             term = irrep_coupling(factor, a, b, c)
             shape = tuple(x*y for x,y in zip(out.shape, term.shape))
-            out = np.einsum('abc,def->adbecf', out, term).reshape(shape)
+            out = tx.einsum('abc,def->adbecf', out, term).reshape(shape)
     else:
         raise TypeError(f'No coupling maps for {symmetry}.')
     out.setflags(write=False)
@@ -100,7 +101,9 @@ class TensorFusionMap:
 
     def unpack(self, vector):
         """Block views of a reduced vector, without component expansion."""
-        return {key: np.asarray(vector[span]).reshape(shape)
+        if not hasattr(vector, "reshape"):
+            vector = np.asarray(vector)
+        return {key: vector[span].reshape(shape)
                 for key,(span,shape) in self.blocks.items()}
 
     def expand(self, vector):
@@ -121,9 +124,9 @@ def fusion_recoupling(symmetry, a, b, c, total):
     """Unitary change of reduced channels from ((a b) c) to (a (b c))."""
     left = tuple(q for q in symmetry.fuse(a,b) if total in symmetry.fuse(q,c))
     right = tuple(q for q in symmetry.fuse(b,c) if total in symmetry.fuse(a,q))
-    lmaps = [np.einsum('abx,xct->abct',irrep_coupling(symmetry,a,b,q),
+    lmaps = [tx.einsum('abx,xct->abct',irrep_coupling(symmetry,a,b,q),
                       irrep_coupling(symmetry,q,c,total)) for q in left]
-    rmaps = [np.einsum('bcx,axt->abct',irrep_coupling(symmetry,b,c,q),
+    rmaps = [tx.einsum('bcx,axt->abct',irrep_coupling(symmetry,b,c,q),
                       irrep_coupling(symmetry,a,q,total)) for q in right]
     matrix = np.array([[np.vdot(r,l)/l.shape[-1] for l in lmaps] for r in rmaps])
     matrix.setflags(write=False)
@@ -154,7 +157,7 @@ def move_multiplet_center(tensors, site, direction):
                                  Leg._irrep_dimension(old_leg.symmetry,key[0].charge))
                 pieces.append(weight*block.reshape(block.shape[0],-1)); weights.append(weight)
         matrix = np.concatenate(pieces,axis=0 if direction=='lr' else 1)
-        q,r = np.linalg.qr(matrix if direction=='lr' else matrix.T,mode='reduced')
+        q,r = tx.qr(matrix if direction=='lr' else matrix.T,mode='reduced')
         if direction=='rl':
             q,r = q.T,r.T
         dims[sector] = q.shape[1] if direction=='lr' else q.shape[0]
@@ -170,8 +173,8 @@ def move_multiplet_center(tensors, site, direction):
     new_leg = Leg(dims,symmetry=old_leg.symmetry,direction=old_leg.direction)
     legs = list(source.legs); legs[axis] = new_leg
     adjacent_legs = list(adjacent.legs); adjacent_legs[0 if direction=='lr' else 2] = new_leg.dual()
-    adjacent_data = {key: (np.einsum('ab,bpc->apc',transfer[key[0]],block) if direction=='lr'
-                          else np.einsum('apb,bc->apc',block,transfer[key[2]]))
+    adjacent_data = {key: (tx.einsum('ab,bpc->apc',transfer[key[0]],block) if direction=='lr'
+                          else tx.einsum('apb,bc->apc',block,transfer[key[2]]))
                      for key,block in adjacent.data.items()}
     for index,data,new_legs in ((site,updated,legs),(neighbor,adjacent_data,adjacent_legs)):
         metadata = tensors[index].metadata.copy()

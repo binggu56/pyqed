@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 import time
 
 import numpy as np
+from pyqed import tensor_execution as tx
 try:
     from scipy import linalg as scipy_linalg
 except Exception:  # pragma: no cover - SciPy is optional for lightweight installs.
@@ -389,7 +390,7 @@ class PackedBlockPreconditioner:
                 system = 0.5 * (system + system.conj().T)
                 reg = 1e-10 * np.eye(entry.size, dtype=complex)
                 try:
-                    corrected = np.linalg.solve(system + reg, piece)
+                    corrected = tx.solve(system + reg, piece)
                 except np.linalg.LinAlgError:
                     corrected, *_ = np.linalg.lstsq(system + reg, piece, rcond=None)
                 self.layout.write_packed_block(out, entry, corrected)
@@ -410,7 +411,7 @@ class PackedBlockPreconditioner:
             system = 0.5 * (system + system.conj().T)
             reg = 1e-10 * np.eye(entry.size, dtype=complex)
             try:
-                corrected = np.linalg.solve(system + reg, piece)
+                corrected = tx.solve(system + reg, piece)
             except np.linalg.LinAlgError:
                 corrected, *_ = np.linalg.lstsq(system + reg, piece, rcond=None)
             out[entry.offset:entry.offset + entry.size] = corrected
@@ -955,7 +956,7 @@ def _uncouple_two_site_tensor(coupled_two_site):
             sl = slice(entry.offset, entry.offset + entry.local_dim)
             local_block = arr[:, sl, :]
             transform = _local_transform(entry)
-            expanded = np.tensordot(local_block, transform, axes=(1, 1))
+            expanded = tx.tensordot(local_block, transform, axes=(1, 1))
             piece = np.transpose(expanded, (0, 2, 1)).reshape(
                 arr.shape[0],
                 *entry.selected_shape,
@@ -1009,7 +1010,7 @@ class _KroneckerBasisTransformBlock:
             self.local_dim,
             self.right_dim,
         )
-        return np.einsum(
+        return tx.einsum(
             "sf,lfr->lsr",
             self.local_transform,
             source,
@@ -1022,7 +1023,7 @@ class _KroneckerBasisTransformBlock:
             self.selected_dim,
             self.right_dim,
         )
-        return np.einsum(
+        return tx.einsum(
             "sf,lsr->lfr",
             self.local_transform.conj(),
             source,
@@ -1035,7 +1036,7 @@ class _KroneckerBasisTransformBlock:
             self.selected_dim,
             self.right_dim,
         )
-        return np.einsum(
+        return tx.einsum(
             "sf,lsr->lfr",
             np.abs(self.local_transform) ** 2,
             source,
@@ -1464,7 +1465,7 @@ def _metric_orthogonalize_packed_vector(vector, metric_vector, basis, metric_bas
     return vector / norm, metric_vector / norm
 
 
-def _metric_orthonormalize_packed_columns(columns, metric_operator, *, tol=1e-12, metric_floor=0.0):
+def _metric_orthonormalize_packed_columns(columns, metric_operator, *, tol=1e-12, metric_floor=0.0, first_metric=None):
     """
     Build an ``N``-orthonormal packed basis from candidate columns.
 
@@ -1483,7 +1484,7 @@ def _metric_orthonormalize_packed_columns(columns, metric_operator, *, tol=1e-12
     size = columns.shape[0]
     for col in range(columns.shape[1]):
         vector = columns[:, col]
-        metric_vector = np.asarray(metric_operator(vector), dtype=complex).reshape(-1)
+        metric_vector = np.asarray(first_metric if col == 0 and first_metric is not None else metric_operator(vector), dtype=complex).reshape(-1)
         if metric_vector.size != size:
             raise ValueError("Metric operator output must match the packed vector size.")
         basis = (
@@ -1781,6 +1782,7 @@ def _solve_packed_generalized_davidson(
     use_block_preconditioner=True,
     profile=False,
     initial_vectors=None,
+    initial_actions=None,
     return_recycle_space=False,
     minimum_explored_dimension=None,
     convergence_confirmations=1,
@@ -1795,6 +1797,8 @@ def _solve_packed_generalized_davidson(
     This small overlap matrix follows the same bounded subspace as Hs.
     Convergence requires fresh Ritz actions; disagreement with cached actions
     restarts from the Ritz vector within the original iteration budget.
+    ``initial_actions=(Hguess, Nguess)`` may supply measured actions of this
+    exact guess and frozen operators; reuse is confined to initialization.
     """
     timing = {
         "davidson": 0.0,
@@ -1915,6 +1919,14 @@ def _solve_packed_generalized_davidson(
     if not np.isfinite(metric_floor) or metric_floor < 0:
         raise ValueError("metric_rtol must be finite and nonnegative.")
     Vp = _build_iterative_guess(h_diag, 1, guess=guess_packed, diag_n=n_diag)
+    cached_h = cached_n = None
+    guess_norm2 = float(np.vdot(guess_packed,guess_packed).real)
+    if initial_actions is not None:
+        cached_h, cached_n = (np.asarray(v,dtype=complex).reshape(-1) for v in initial_actions)
+        if any(v.shape != guess_packed.shape or not np.all(np.isfinite(v)) for v in (cached_h,cached_n)):
+            raise ValueError('Initial actions must match the finite packed guess')
+        initial_scale = np.vdot(guess_packed,Vp[:,0])/guess_norm2
+        cached_n = cached_n*initial_scale
     if initial_vectors is not None:
         recycled = np.asarray(initial_vectors, dtype=complex)
         if recycled.ndim == 1:
@@ -1926,7 +1938,7 @@ def _solve_packed_generalized_davidson(
         Vp = np.column_stack((Vp, recycled))
     if metric_orthonormal_krylov:
         t0 = time.perf_counter() if profile else None
-        Vp, BVp = _metric_orthonormalize_packed_columns(Vp, N, tol=lindep, metric_floor=metric_floor)
+        Vp, BVp = _metric_orthonormalize_packed_columns(Vp, N, tol=lindep, metric_floor=metric_floor, first_metric=cached_n)
         if profile:
             timing["orthogonalize"] += time.perf_counter() - t0
         if Vp.shape[1] == 0:
@@ -1934,7 +1946,16 @@ def _solve_packed_generalized_davidson(
     else:
         Vp = _orthonormalize_columns_dense(Vp, tol=lindep)
         BVp = np.column_stack([np.asarray(N(Vp[:, i]), dtype=complex).reshape(-1) for i in range(Vp.shape[1])])
-    AVp = H_columns(Vp)
+    if cached_h is not None:
+        initial_scale = np.vdot(guess_packed,Vp[:,0])/guess_norm2
+        if np.linalg.norm(Vp[:,0]-initial_scale*guess_packed) <= 8*np.finfo(float).eps*max(1.,np.linalg.norm(Vp[:,0])):
+            first_h = (initial_scale*cached_h)[:,None]
+            AVp = np.column_stack((first_h,H_columns(Vp[:,1:]))) if Vp.shape[1]>1 else first_h
+        else:
+            cached_h = None
+            AVp = H_columns(Vp)
+    else:
+        AVp = H_columns(Vp)
     preconditioner_mode = None
     seed_scores = h_diag / np.where(np.abs(n_diag) > 1.0e-12, n_diag, 1.0)
     seed_order = np.argsort(seed_scores)
@@ -2018,13 +2039,13 @@ def _solve_packed_generalized_davidson(
     def _generalized_restart_vectors(Hs_local, Ns_local, keep, *, tol_local):
         Hs_local = 0.5 * (np.asarray(Hs_local) + np.asarray(Hs_local).conj().T)
         Ns_local = 0.5 * (np.asarray(Ns_local) + np.asarray(Ns_local).conj().T)
-        s, U = np.linalg.eigh(Ns_local)
+        s, U = tx.eigh(Ns_local)
         mask = s > max(float(tol_local), 1e-12)
         if not np.any(mask):
             return None
         X = U[:, mask] @ np.diag(1.0 / np.sqrt(s[mask]))
         H_ortho = 0.5 * (X.conj().T @ Hs_local @ X + (X.conj().T @ Hs_local @ X).conj().T)
-        evals, evecs = np.linalg.eigh(H_ortho)
+        evals, evecs = tx.eigh(H_ortho)
         keep = min(int(keep), evecs.shape[1])
         coeffs = X @ evecs[:, :keep]
         for col in range(coeffs.shape[1]):
@@ -2279,6 +2300,7 @@ def _solve_packed_generalized_davidson(
         "root_overlap": float(last_root_overlap),
         "root_overlap_tolerance": float(root_overlap_tolerance),
     }
+    info["initial_action_reuses"] = int(cached_h is not None)+int(cached_n is not None and metric_orthonormal_krylov)
     if profile:
         info["solver_timing"] = {
             key: float(value)
@@ -3271,7 +3293,7 @@ def _solve_tensor_davidson(
                 "restarts": 0,
             }
         else:
-            eigvals, eigvecs = np.linalg.eigh(0.5 * (matrix + matrix.conj().T))
+            eigvals, eigvecs = tx.eigh(0.5 * (matrix + matrix.conj().T))
             vec_packed = _canonicalize_eigenvector(eigvecs[:, 0], reference=guess_packed)
             residual = float(np.linalg.norm(matrix @ vec_packed - eigvals[0] * vec_packed))
             objective = {
@@ -3724,13 +3746,13 @@ def _solve_generalized_dense(H, N, *, tol):
     """
     H = 0.5 * (np.asarray(H) + np.asarray(H).conj().T)
     N = 0.5 * (np.asarray(N) + np.asarray(N).conj().T)
-    s, U = np.linalg.eigh(N)
+    s, U = tx.eigh(N)
     keep = s > max(float(tol), 1e-12)
     if not np.any(keep):
         raise ValueError("Generalized norm operator is numerically singular.")
     X = U[:, keep] @ np.diag(1.0 / np.sqrt(s[keep]))
     H_ortho = X.conj().T @ H @ X
-    evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+    evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
     coeff = X @ evecs[:, 0]
     norm = np.sqrt(np.real(np.vdot(coeff, N @ coeff)))
     if norm > 1e-15:
@@ -3751,13 +3773,13 @@ def _generalized_eigh_all(H, N, *, tol=1e-12):
             evals = evecs = None
         else:
             return np.real(evals).astype(float), np.asarray(evecs, dtype=complex)
-    s, U = np.linalg.eigh(N)
+    s, U = tx.eigh(N)
     keep = s > max(float(tol), 1.0e-12)
     if not np.any(keep):
         raise ValueError("Generalized norm operator is numerically singular.")
     X = U[:, keep] @ np.diag(1.0 / np.sqrt(s[keep]))
     H_ortho = X.conj().T @ H @ X
-    evals, evecs_ortho = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+    evals, evecs_ortho = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
     return np.real(evals).astype(float), X @ evecs_ortho
 
 
@@ -3782,7 +3804,7 @@ def _lowest_hermitian_projected_root(H, *, reference=None, tol=1e-12, subset=4):
             check_finite=False,
         )
     else:
-        evals, evecs = np.linalg.eigh(H)
+        evals, evecs = tx.eigh(H)
         order = np.argsort(np.real(evals))
         evals = evals[order]
         evecs = evecs[:, order]
@@ -3810,7 +3832,7 @@ def _solve_generalized_dense_roots(H, N=None, *, nroots=1, tol=1e-12):
     if nroots < 1:
         raise ValueError("nroots must be positive.")
     if N is None:
-        evals, evecs = np.linalg.eigh(H)
+        evals, evecs = tx.eigh(H)
         idx = np.argsort(np.real(evals))[:nroots]
         roots = []
         residuals = []
@@ -3821,13 +3843,13 @@ def _solve_generalized_dense_roots(H, N=None, *, nroots=1, tol=1e-12):
         return np.real(evals[idx]).astype(float), roots, residuals
 
     N = 0.5 * (np.asarray(N, dtype=complex) + np.asarray(N, dtype=complex).conj().T)
-    s, U = np.linalg.eigh(N)
+    s, U = tx.eigh(N)
     keep = s > max(float(tol), 1e-12)
     if not np.any(keep):
         raise ValueError("Generalized norm operator is numerically singular.")
     X = U[:, keep] @ np.diag(1.0 / np.sqrt(s[keep]))
     H_ortho = X.conj().T @ H @ X
-    evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+    evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
     idx = np.argsort(np.real(evals))[:nroots]
     roots = []
     residuals = []
@@ -3972,7 +3994,7 @@ def _solve_standard_davidson_roots(
         if projected_dense is None and np.asarray(vecs).shape[1] < int(nroots):
             projected_dense = _materialize_local_matrix(projected_matvec, proj_dim)
         if projected_dense is not None:
-            evals, evecs = np.linalg.eigh(0.5 * (projected_dense + projected_dense.conj().T))
+            evals, evecs = tx.eigh(0.5 * (projected_dense + projected_dense.conj().T))
             order = np.argsort(np.real(evals))[: int(nroots)]
             energies = np.real(evals[order]).astype(float)
             vecs = evecs[:, order]
@@ -4138,7 +4160,7 @@ def _target_projector_basis(
     )
     matrix = 0.5 * (matrix + matrix.conj().T)
     if norm_resolved is None:
-        evals, evecs = np.linalg.eigh(matrix)
+        evals, evecs = tx.eigh(matrix)
     else:
         norm_matrix = (
             np.asarray(norm_resolved, dtype=complex)
@@ -4241,7 +4263,7 @@ def _target_projector_basis_by_blocks(
             return None, None
         block = 0.5 * (block + block.conj().T)
         if norm_block is None:
-            evals, evecs = np.linalg.eigh(block)
+            evals, evecs = tx.eigh(block)
         else:
             norm_block = 0.5 * (norm_block + norm_block.conj().T)
             evals, evecs = _generalized_eigh_all(
@@ -4435,14 +4457,14 @@ def _solve_orthonormalized_dense(H, N, *, tol, basis=None):
         orthonormalization = basis.metric_orthonormalization(N, tol=tol)
         H_ortho = orthonormalization.operator_to_orthonormal(H)
     else:
-        s, U = np.linalg.eigh(N)
+        s, U = tx.eigh(N)
         keep = s > max(float(tol), 1e-12)
         if not np.any(keep):
             raise ValueError("Canonical local metric is numerically singular.")
         X = U[:, keep] @ np.diag(1.0 / np.sqrt(s[keep]))
         orthonormalization = None
         H_ortho = X.conj().T @ H @ X
-    evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+    evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
     if orthonormalization is not None:
         coeff = orthonormalization.from_orthonormal_vector(evecs[:, 0])
     else:
@@ -4521,7 +4543,7 @@ def _solve_orthonormalized_operator_davidson(
             return orthonormalization.from_orthonormal_vector(vector)
     else:
         N_matrix = 0.5 * (N_matrix + N_matrix.conj().T)
-        eigvals, eigvecs = np.linalg.eigh(N_matrix)
+        eigvals, eigvecs = tx.eigh(N_matrix)
         keep = eigvals > max(float(tol), 1.0e-12)
         if not np.any(keep):
             raise ValueError("Canonical local metric is numerically singular.")
@@ -4587,7 +4609,7 @@ def _solve_orthonormalized_operator_davidson(
     except (RuntimeError, ValueError, IndexError):
         t0 = time.perf_counter() if profile else None
         H_ortho = _materialize_local_matrix(H_orthonormal, ortho_dim)
-        evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+        evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
         if profile:
             timing["davidson"] += time.perf_counter() - t0
         energies = np.asarray([np.real(evals[0])], dtype=float)
@@ -4686,7 +4708,7 @@ def _solve_orthonormalized_operator_davidson_roots(
             return orthonormalization.from_orthonormal_vector(vector)
     else:
         N_matrix = 0.5 * (N_matrix + N_matrix.conj().T)
-        eigvals, eigvecs = np.linalg.eigh(N_matrix)
+        eigvals, eigvecs = tx.eigh(N_matrix)
         keep = eigvals > max(float(tol), 1.0e-12)
         if not np.any(keep):
             raise ValueError("Canonical local metric is numerically singular.")
@@ -4789,7 +4811,7 @@ def _solve_orthonormalized_operator_davidson_roots(
             ),
             ortho_dim if projector_y is None else int(projector_y.shape[1]),
         )
-        evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+        evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
         if profile:
             timing["davidson"] += time.perf_counter() - t0
         energies = np.asarray(evals[:nroots], dtype=float)
@@ -5221,7 +5243,7 @@ def _positive_metric_eigh(hermitian, *, cutoff):
             return eigvals, eigvecs
         except Exception:
             pass
-    eigvals, eigvecs = np.linalg.eigh(hermitian)
+    eigvals, eigvecs = tx.eigh(hermitian)
     keep = eigvals > float(cutoff)
     return eigvals[keep], eigvecs[:, keep]
 
@@ -5336,7 +5358,7 @@ def _metric_block_transform(metric_block, *, tol):
                     overwrite_a=False,
                 )
             else:
-                chol = np.linalg.cholesky(hermitian)
+                chol = tx.cholesky(hermitian)
         except np.linalg.LinAlgError:
             chol = None
         if chol is not None:
@@ -5352,7 +5374,7 @@ def _metric_block_transform(metric_block, *, tol):
                         check_finite=False,
                     )
                 else:
-                    transform = np.linalg.solve(chol.conj().T, eye)
+                    transform = tx.solve(chol.conj().T, eye)
                 _METRIC_BLOCK_TRANSFORM_CACHE_STATS["cholesky_fast"] += 1
                 return _put_metric_block_transform_cache(cache_key, transform)
     eigvals, eigvecs = _positive_metric_eigh(hermitian, cutoff=cutoff)
@@ -6619,19 +6641,19 @@ def _transform_factorized_block_direct(term, X_out_tensor, X_in_tensor):
 
     left = np.asarray(term.left_stack)
     right = np.asarray(term.right_stack)
-    tmp = np.einsum(
+    tmp = tx.einsum(
         "ladqo,tlkwab->otkwbdq",
         np.asarray(X_out_tensor).conj(),
         left,
         optimize=True,
     )
-    tmp = np.einsum(
+    tmp = tx.einsum(
         "otkwbdq,twqrdc->okbrc",
         tmp,
         right,
         optimize=True,
     )
-    return np.einsum(
+    return tx.einsum(
         "okbrc,kbcri->oi",
         tmp,
         np.asarray(X_in_tensor),
@@ -7840,7 +7862,7 @@ def _solve_preorthonormalized_local_problem(
                     dense_matrix_direct = True
         if H_ortho is None:
             H_ortho = _materialize_local_matrix(matvec, int(dim))
-        evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+        evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
         order = np.argsort(np.real(evals))[:nroots]
         return (
             np.real(evals[order]).astype(float),
@@ -8022,7 +8044,7 @@ def _solve_preorthonormalized_local_problem(
             H_ortho = _materialize_local_matrix(timed_matvec, problem.orthonormal_dim)
             if profile:
                 timing["davidson"] += time.perf_counter() - t0
-            evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+            evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
             order = np.argsort(np.real(evals))[:nroots]
             energies = np.real(evals[order]).astype(float)
             vecs = np.asarray(evecs[:, order], dtype=complex)
@@ -8045,7 +8067,7 @@ def _solve_preorthonormalized_local_problem(
             H_ortho = _materialize_local_matrix(projected_matvec, projected_dim)
             if profile:
                 timing["davidson"] += time.perf_counter() - t0
-            evals, evecs = np.linalg.eigh(0.5 * (H_ortho + H_ortho.conj().T))
+            evals, evecs = tx.eigh(0.5 * (H_ortho + H_ortho.conj().T))
             order = np.argsort(np.real(evals))[:nroots]
             energies = np.real(evals[order]).astype(float)
             vecs = np.asarray(evecs[:, order], dtype=complex)
@@ -8409,7 +8431,7 @@ def solve_local_two_site(
         return optimized, {
             "energy": float(energies[0]),
             "state_energies": [float(x) for x in energies],
-            "state_average_energy": float(np.dot(local_weights, energies)),
+            "state_average_energy": float(tx.dot(local_weights, energies)),
             "state_average_weights": [float(x) for x in local_weights],
             "optimized_roots": optimized_roots if nstates > 1 else None,
             "metric": float(residual),
@@ -8796,7 +8818,7 @@ def solve_local_two_site(
             return optimized_roots[0], {
                 "energy": float(energies[0]),
                 "state_energies": [float(x) for x in energies],
-                "state_average_energy": float(np.dot(local_weights, energies)),
+                "state_average_energy": float(tx.dot(local_weights, energies)),
                 "state_average_weights": [float(x) for x in local_weights],
                 "optimized_roots": optimized_roots,
                 "metric": float(residual),
@@ -9030,7 +9052,7 @@ def solve_local_two_site(
         return optimized_roots[0], {
             "energy": float(energies[0]),
             "state_energies": [float(x) for x in energies],
-            "state_average_energy": float(np.dot(local_weights, energies)),
+            "state_average_energy": float(tx.dot(local_weights, energies)),
             "state_average_weights": [float(x) for x in local_weights],
             "optimized_roots": optimized_roots,
             "metric": float(residual),
@@ -9298,7 +9320,7 @@ def solve_local_two_site(
                 objective = {
                     "energy": float(energies[0]),
                     "state_energies": [float(x) for x in energies],
-                    "state_average_energy": float(np.dot(local_weights, energies)),
+                    "state_average_energy": float(tx.dot(local_weights, energies)),
                     "state_average_weights": [float(x) for x in local_weights],
                     "optimized_roots": optimized_roots,
                     "metric": float(residual),
@@ -9568,7 +9590,7 @@ def solve_local_two_site(
                 "generalized_norm": True,
             }
         else:
-            eigvals, eigvecs = np.linalg.eigh(matrix)
+            eigvals, eigvecs = tx.eigh(matrix)
             vec = _canonicalize_eigenvector(eigvecs[:, 0], reference=guess_vec)
             optimized = unpack_two_site_state(vec, two_site, layout=layout)
             objective = {

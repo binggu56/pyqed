@@ -24,14 +24,16 @@ cdef tuple _multiplet_svd(object matrix):
     if info: raise ArithmeticError('CBE SVD failed.')
     return np.asarray(u),np.asarray(s),np.asarray(vh)
 
-cdef tuple _cbe_qr(object matrix):
+cdef tuple _cbe_qr(object matrix, xp=np):
     if not min(matrix.shape):
-        return np.empty((matrix.shape[0],0),complex),np.empty((0,matrix.shape[1]),complex)
-    return _multiplet_qr(matrix)
+        return xp.empty((matrix.shape[0],0),complex),xp.empty((0,matrix.shape[1]),complex)
+    return _multiplet_qr(matrix) if xp is np else xp.linalg.qr(matrix)
 
-cdef tuple _cbe_svd(matrix, cutoff):
-    u, s, vh = _multiplet_svd(matrix)
-    rank = int(np.count_nonzero(s > cutoff * max(s.max(initial=0), 1e-30)))
+cdef tuple _cbe_svd(matrix, cutoff, xp=np):
+    if not min(matrix.shape):
+        return xp.empty((matrix.shape[0],0),complex),xp.empty(0),xp.empty((0,matrix.shape[1]),complex)
+    u, s, vh = _multiplet_svd(matrix) if xp is np else xp.linalg.svd(matrix,full_matrices=False)
+    rank = int(xp.count_nonzero(s > cutoff * max(s.max(), 1e-30)))
     return u[:, :rank], s[:rank], vh[:rank]
 
 
@@ -46,7 +48,7 @@ cdef dict _cbe_largest(spectra, count):
 
 
 def multiplet_cbe_selection(matrices, halves, *, direction, expansion_size,
-                    preselection_size=None, cutoff=1e-12, state_factors=None):
+                    preselection_size=None, cutoff=1e-12, state_factors=None, xp=np):
     """Select whole multiplets using Gleis et al., PRL 130, 246402 (2023).
 
     doi:10.1103/PhysRevLett.130.246402, supplement Fig. S-2.
@@ -70,8 +72,8 @@ def multiplet_cbe_selection(matrices, halves, *, direction, expansion_size,
         halves = {key: (r.conj(), l.conj()) for key, (l, r) in halves.items()}
         if state_factors is not None:
             state_factors = {q: (r.conj().T, l.conj().T) for q, (l,r) in state_factors.items()}
-    states = ({q: _cbe_svd(m, cutoff) for q, m in matrices.items()} if state_factors is None
-              else {q: _cbe_canonical_factors(l, r, cutoff) for q, (l,r) in state_factors.items()})
+    states = ({q: _cbe_svd(m, cutoff, xp) for q, m in matrices.items()} if state_factors is None
+              else {q: _cbe_canonical_factors(l, r, cutoff, xp) for q, (l,r) in state_factors.items()})
     left, right, groups = {}, {}, {}
     for key, (l, r) in halves.items():
         out, inp, _ = key
@@ -84,8 +86,8 @@ def multiplet_cbe_selection(matrices, halves, *, direction, expansion_size,
         y = (s[:, None] * vh) @ r.T
         y -= (y @ vo.conj().T) @ vo
         # Relative tests reject numerical remnants of exact kept-space terms.
-        if (np.linalg.norm(x) <= cutoff * max(np.linalg.norm(l), 1e-30) or
-                np.linalg.norm(y) <= cutoff * max(np.linalg.norm(r)*np.linalg.norm(s), 1e-30)):
+        if (xp.linalg.norm(x) <= cutoff * max(xp.linalg.norm(l), 1e-30) or
+                xp.linalg.norm(y) <= cutoff * max(xp.linalg.norm(r)*xp.linalg.norm(s), 1e-30)):
             continue
         left[key], right[key] = x, y
         groups.setdefault(inp, []).append(key)
@@ -96,11 +98,11 @@ def multiplet_cbe_selection(matrices, halves, *, direction, expansion_size,
     pieces, decompositions, spectra = {}, {}, {}
     for inp, keys in groups.items():
         # (a): transfer weights of the right discarded half to the MPS bond.
-        u, s, _ = _cbe_svd(np.concatenate([right[key] for key in keys], axis=1), cutoff)
+        u, s, _ = _cbe_svd(xp.concatenate([right[key] for key in keys], axis=1), cutoff, xp)
         us = u * s
         blocks = [left[key] @ us for key in keys]
         # (b): truncate the MPS bond with the MPO leg still open.
-        u, s, _ = _cbe_svd(np.concatenate(blocks, axis=0), cutoff)
+        u, s, _ = _cbe_svd(xp.concatenate(blocks, axis=0), cutoff, xp)
         decompositions[inp] = (u, s)
         spectra[inp] = s
         pieces[inp] = [(key, block.shape[0]) for key, block in zip(keys, blocks)]
@@ -118,41 +120,41 @@ def multiplet_cbe_selection(matrices, halves, *, direction, expansion_size,
     for out, matrix in matrices.items():
         old = states[out][0]
         if not pre[out]:
-            complements[out] = np.empty((matrix.shape[0], 0), dtype=matrix.dtype)
-            spectra[out] = np.empty(0)
+            complements[out] = xp.empty((matrix.shape[0], 0), dtype=matrix.dtype)
+            spectra[out] = xp.empty(0)
             continue
         # (c): redirect the MPO leg, remove null vectors, safely reorthogonalize.
-        candidate = np.concatenate(pre[out], axis=1)
+        candidate = xp.concatenate(pre[out], axis=1)
         candidate -= old @ (old.conj().T @ candidate)
-        basis, _, _ = _cbe_svd(candidate, cutoff)
+        basis, _, _ = _cbe_svd(candidate, cutoff, xp)
         pre_dimension += basis.shape[1]
         # (d): close the MPO bond only after projecting to the preselected space.
-        projected = np.zeros((basis.shape[1], matrix.shape[1]), dtype=complex)
+        projected = xp.zeros((basis.shape[1], matrix.shape[1]), dtype=complex)
         for key in left:
             if key[0] == out:
                 projected += (basis.conj().T @ left[key]) @ right[key]
-        u, s, _ = _cbe_svd(projected, cutoff)
+        u, s, _ = _cbe_svd(projected, cutoff, xp)
         complements[out], spectra[out] = basis @ u, s
     chosen = _cbe_largest(spectra, int(expansion_size))
     bases = {}
     for q in matrices:
-        columns = np.concatenate((states[q][0], complements[q][:, chosen.get(q, [])]), axis=1)
-        bases[q] = _cbe_qr(columns)[0]
+        columns = xp.concatenate((states[q][0], complements[q][:, chosen.get(q, [])]), axis=1)
+        bases[q] = _cbe_qr(columns,xp)[0]
     return bases, sum(map(len, chosen.values())), {
         'cbe_selection': 'shrewd', 'cbe_preselection_budget': budget,
         'cbe_preselected_multiplets': pre_dimension, 'cbe_operator_channels': w,
     }
 
 
-cdef tuple _cbe_canonical_factors(left, right, cutoff=1e-12):
+cdef tuple _cbe_canonical_factors(left, right, cutoff=1e-12, xp=np):
     """Bond-canonical factors from two thin QRs and a bond-size SVD."""
-    ql, rl = _cbe_qr(left)
-    qr, rr = _cbe_qr(right.conj().T)
-    u, s, vh = _cbe_svd(rl@rr.conj().T, cutoff)
+    ql, rl = _cbe_qr(left,xp)
+    qr, rr = _cbe_qr(right.conj().T,xp)
+    u, s, vh = _cbe_svd(rl@rr.conj().T, cutoff, xp)
     return ql@u, s, vh@qr.conj().T
 
 
-def multiplet_pair(driver, bond):
+def multiplet_pair(driver, bond, xp=np):
     """Reduced parent matrices for two complete orbital-multiplet sites."""
     from pyqed.symmetry import Irrep, Leg
     from .fusion import TensorFusionMap
@@ -180,9 +182,9 @@ def multiplet_pair(driver, bond):
                 offset+=size
         nr=sum(x[0].stop-x[0].start for x in rows.values())
         nc=sum(x[0].stop-x[0].start for x in cols.values())
-        if (sum(m.size for m in matrices.values()) + nr*nc)*128 > 256*1024**2:
+        if xp is np and (sum(m.size for m in matrices.values()) + nr*nc)*128 > 256*1024**2:
             raise MemoryError('CBE reduced pair workspace exceeds 256 MiB')
-        matrix=np.zeros((nr,nc),complex)
+        matrix=xp.zeros((nr,nc),complex)
         for ak,(rs,ashape) in rows.items():
             for bk,(cs,bshape) in cols.items():
                 if ak in ad and bk in bd:
@@ -191,7 +193,7 @@ def multiplet_pair(driver, bond):
     return matrices,layouts,left,right
 
 
-def install_multiplet_pair(driver,bond,layouts,left_values,right_values):
+def install_multiplet_pair(driver,bond,layouts,left_values,right_values,xp=np):
     from pyqed.symmetry import Leg
     from .fusion import TensorFusionMap
     a = driver.fusion_maps[bond]
@@ -200,7 +202,7 @@ def install_multiplet_pair(driver,bond,layouts,left_values,right_values):
     leg=Leg(dims,symmetry=a.legs[0].symmetry)
     lm=TensorFusionMap(a.legs[0],a.legs[1],leg)
     rm=TensorFusionMap(leg,b.legs[1],b.legs[2])
-    lv=np.zeros(lm.parameter_count,complex);rv=np.zeros(rm.parameter_count,complex)
+    lv=xp.zeros(lm.parameter_count,complex);rv=xp.zeros(rm.parameter_count,complex)
     for q in dims:
         rows,cols=layouts[q]
         for key,(rs,shape) in rows.items(): lv[lm.blocks[key][0]]=left_values[q][rs].ravel()
@@ -346,7 +348,7 @@ def spatial_nc_cbe_halves(solver,int bond,matrices,layouts,lm,rm,left_env,right_
     return {key:pair for key,pair in halves.items() if np.any(pair[0]) and np.any(pair[1])}
 
 
-def spatial_nc_pair_weights(solver,matrices,layouts,norm_left,norm_right):
+def spatial_nc_pair_weights(solver,matrices,layouts,norm_left,norm_right,xp=np):
     """Canonical two-site norm weights shared by expansion and optimization."""
     from .multiplet_operator import dimension
     diagonals=[]
@@ -356,29 +358,30 @@ def spatial_nc_pair_weights(solver,matrices,layouts,norm_left,norm_right):
             if a!=b or v.shape[1]!=1:
                 raise ValueError('NC pair requires canonical multiplet boundaries.')
             m=v[:,0,:];d=m.diagonal()
-            if not np.allclose(m,np.diag(d),atol=1e-11,rtol=1e-10) or np.max(abs(d.imag),initial=0)>1e-11:
+            if not xp.allclose(m,xp.diag(d),atol=1e-11,rtol=1e-10) or abs(d.imag).max()>1e-11:
                 raise ValueError('NC pair requires real diagonal canonical boundaries.')
             values[a]=d.real
         diagonals.append(values)
     ld,rd=diagonals;weights={}
     for q,(rows,cols) in layouts.items():
-        w=np.empty_like(matrices[q].real)
+        w=xp.empty_like(matrices[q].real)
         for ak,(rs,shape) in rows.items():
             for bk,(cs,bshape) in cols.items():
-                w[rs,cs]=np.broadcast_to(dimension(solver.sites[0].symmetry,bk[2])*
+                w[rs,cs]=xp.broadcast_to(dimension(solver.sites[0].symmetry,bk[2])*
                     ld[ak[0]][:,None,None,None]*rd[bk[2]][None,None,None,:],
                     (shape[0],shape[1],bshape[1],bshape[2])).reshape(rs.stop-rs.start,cs.stop-cs.start)
-        if np.any(w<=0): raise ValueError('NC pair metric must be positive.')
-        weights[q]=np.sqrt(w)
+        if xp.any(w<=0): raise ValueError('NC pair metric must be positive.')
+        weights[q]=xp.sqrt(w)
     return weights
 
 
-def expand_spatial_nc_bond(solver,int bond,direction,left_env,right_env,norm_left,norm_right):
+def expand_spatial_nc_bond(solver,int bond,direction,left_env,right_env,norm_left,norm_right,xp=np):
     """Shrewd CBE from direct NC halves; all selected columns are whole multiplets."""
     from .multiplet_operator import dimension
-    matrices,layouts,lm,rm=multiplet_pair(solver,bond)
-    weights=spatial_nc_pair_weights(solver,matrices,layouts,norm_left,norm_right)
-    halves=spatial_nc_cbe_halves(solver,bond,matrices,layouts,lm,rm,left_env,right_env)
+    matrices,layouts,lm,rm=multiplet_pair(solver,bond,xp)
+    weights=spatial_nc_pair_weights(solver,matrices,layouts,norm_left,norm_right,xp)
+    halves=(spatial_nc_cbe_halves(solver,bond,matrices,layouts,lm,rm,left_env,right_env)
+            if xp is np else solver.halves(bond,matrices,layouts,lm,rm,left_env,right_env))
     scales={q:(w[:,0],w[0]/w[0,0]) for q,w in weights.items()}
     halves={key:(l/scales[key[0]][0][:,None]/scales[key[1]][0][None,:],
                  r/scales[key[0]][1][:,None]/scales[key[1]][1][None,:]) for key,(l,r) in halves.items()}
@@ -388,7 +391,7 @@ def expand_spatial_nc_bond(solver,int bond,direction,left_env,right_env,norm_lef
     for q,(rows,cols) in layouts.items():
         rank=next((v.shape[2] for key,v in ad.items() if key[2]==q),0)
         nr,nc=matrices[q].shape
-        a,b=np.zeros((nr,rank),complex),np.zeros((rank,nc),complex)
+        a,b=xp.zeros((nr,rank),complex),xp.zeros((rank,nc),complex)
         for key,(span,_) in rows.items():
             if key in ad: a[span]=ad[key].reshape(span.stop-span.start,rank)
         for key,(span,_) in cols.items():
@@ -396,7 +399,7 @@ def expand_spatial_nc_bond(solver,int bond,direction,left_env,right_env,norm_lef
         factors[q]=(scales[q][0][:,None]*a,b*scales[q][1][None,:])
     y={q:m*weights[q] for q,m in matrices.items()}
     bases,added,info=multiplet_cbe_selection(y,halves,direction=direction,
-        expansion_size=solver._cbe_expansion,preselection_size=solver._cbe_preselection,state_factors=factors)
+        expansion_size=solver._cbe_expansion,preselection_size=solver._cbe_preselection,state_factors=factors,xp=xp)
     left,right={},{}
     for q,m in y.items():
         ls,rs=scales[q]
@@ -404,7 +407,7 @@ def expand_spatial_nc_bond(solver,int bond,direction,left_env,right_env,norm_lef
             left[q]=(m@bases[q])/ls[:,None];right[q]=bases[q].conj().T/rs[None,:]
         else:
             left[q]=bases[q]/ls[:,None];right[q]=(bases[q].conj().T@m)/rs[None,:]
-    install_multiplet_pair(solver,bond,layouts,left,right)
+    install_multiplet_pair(solver,bond,layouts,left,right,xp)
     solver.diagnostics.update(info)
     solver.diagnostics['cbe_added_multiplets']=solver.diagnostics.get('cbe_added_multiplets',0)+added
     solver.diagnostics['cbe_driver']='compiled_nc'

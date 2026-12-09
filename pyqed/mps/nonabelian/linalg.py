@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from pyqed import tensor_execution as tx
 
 from .tensor import FusionPipe, IdentityBasisTransform
 
@@ -74,7 +75,7 @@ class ReducedProjectedSector:
         return matrix
 
     def svd(self, *, full_matrices=False):
-        U, S, Vh = np.linalg.svd(self.as_matrix(), full_matrices=full_matrices)
+        U, S, Vh = tx.svd(self.as_matrix(), full_matrices=full_matrices)
         return ReducedProjectedSVD(
             projection=self,
             singular_values=S,
@@ -370,7 +371,7 @@ def truncate_reduced_svds(
             )
         sv_list.extend(svd.singular_items(cutoff=cutoff))
         values = np.asarray(svd.singular_values, dtype=float).reshape(-1)
-        full_sq_norm += svd.state_weight * float(np.dot(values, values))
+        full_sq_norm += svd.state_weight * float(tx.dot(values, values))
 
     if not sv_list and not retain_sector_topology:
         raise ValueError("All non-Abelian singular values were truncated.")

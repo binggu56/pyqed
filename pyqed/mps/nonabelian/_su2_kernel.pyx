@@ -7,7 +7,9 @@ import numpy as np
 import mmap as _mmap
 cimport numpy as cnp
 from scipy.linalg.cython_lapack cimport zgesvd, zgeqrf, zungqr, zheev
+from scipy.linalg.cython_blas cimport zgemm
 from cython.operator cimport dereference as deref
+from cython.parallel cimport prange
 from cpython.ref cimport PyObject
 from libc.stdint cimport int32_t, int64_t, uint64_t
 from libc.math cimport fabs
@@ -662,7 +664,7 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             int64_t two_s,
             const int64_t* orb_sym,
             double cutoff,
-            cpp_bool include_half,
+            cpp_bool include_half, cpp_bool onsite_only,
         ) except +
         void configure_spatial_shells(const vector[int64_t]&) except +
         void reduce_spatial_normal_complementary(OrbitalGroupCode,
@@ -1469,6 +1471,7 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             size_t workspace_basis_arrays,
             cpp_bool accept_unconverged,
         ) except +
+        vector[double] active_pair_expectation() except +
         cpp_bool active_bond_complementary_action_ready(
             const string& key,
             size_t dimension,
@@ -1673,7 +1676,7 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             int64_t n_sites,
         ) except +
         void begin_half_sweep(const string& direction, int64_t n_sites) except +
-        void prepare_owned_half_sweep() except +
+        void prepare_owned_half_sweep(int64_t target_bond) except +
         int owned_half_sweep_readiness_code() noexcept
         cpp_bool owned_half_sweep_ready() noexcept
         vector[CppOwnedHalfSweepBondResult] execute_owned_half_sweep(
@@ -2353,7 +2356,8 @@ cdef class SU2MovingEnvironment:
         bint include_half=True,
     ):
         cdef cnp.ndarray[cnp.double_t, ndim=2, mode="c"] h1_arr
-        cdef cnp.ndarray[cnp.double_t, ndim=4, mode="c"] eri_arr
+        cdef cnp.ndarray eri_arr
+        cdef bint onsite_only
         cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] orb_arr
         cdef Py_ssize_t n_sites
 
@@ -2382,7 +2386,10 @@ cdef class SU2MovingEnvironment:
         if h1_arr.shape[0] != h1_arr.shape[1]:
             raise ValueError("h1 must be a square spatial-orbital matrix.")
         n_sites = h1_arr.shape[0]
-        if (
+        onsite_only = eri_arr.ndim == 1
+        if onsite_only and eri_arr.shape[0] != n_sites:
+            raise ValueError("On-site interactions require one value per site.")
+        if not onsite_only and (eri_arr.ndim != 4 or
             eri_arr.shape[0] != n_sites
             or eri_arr.shape[1] != n_sites
             or eri_arr.shape[2] != n_sites
@@ -2404,11 +2411,12 @@ cdef class SU2MovingEnvironment:
             <int64_t>two_s,
             <const int64_t*>cnp.PyArray_DATA(orb_arr),
             cutoff,
-            <cpp_bool>include_half,
+            <cpp_bool>include_half, <cpp_bool>onsite_only,
         )
         self._h1_values = np.asarray(h1_arr).copy()
         self._eri_values = np.asarray(eri_arr).copy()
         self._engine = new CppMovingEnvironment(self._system)
+        self._engine.set_factorization_functions(&_factor_svd, &_factor_qr, &_factor_q)
 
     def __dealloc__(self):
         if self._engine != NULL:
@@ -6731,7 +6739,18 @@ cdef class SU2MovingEnvironment:
     def prepare_owned_half_sweep(self):
         """Build any missing fixed-side reduced boundaries in C++."""
 
-        self._engine.prepare_owned_half_sweep()
+        self._engine.prepare_owned_half_sweep(-1)
+
+    def prepare_infinite_system_bond(self, long long bond):
+        """Build only the two frozen block environments and activate their center."""
+        self._engine.begin_half_sweep(b"lr", <int64_t>self._system.n_sites())
+        self._engine.prepare_owned_half_sweep(<int64_t>bond)
+        self._engine.begin_bond(<int64_t>bond)
+
+    def active_pair_expectation(self):
+        """Evaluate the current truncated pair with its cached reduced H and N."""
+        cdef vector[double] result = self._engine.active_pair_expectation()
+        return float(result[0]), float(result[1])
 
     def owned_half_sweep_ready(self):
         """Return whether C++ owns current site and boundary topology."""
@@ -10483,12 +10502,30 @@ def accumulate_parameter_routes(
                     output[bra[u, 0], ket[v, 0]] = updated
 
 
+cdef struct _MultipletFactorRoute:
+    const cnp.complex128_t* factor
+    const cnp.complex128_t* matrix
+    Py_ssize_t offset, A, B, Y, P, Q, C
+    cnp.complex128_t weight
+
+
+cdef struct _MultipletInputBatch:
+    const cnp.complex128_t* right
+    const cnp.complex128_t* matrix
+    Py_ssize_t offset, BQ, C, Y, D, begin, end
+
+
 cdef class MultipletLocalAction:
     """Owned reduced factors for product-irrep local assembly and application.
 
     Routes contain (output offset, input offset, left, operator, right,
     structural weight). Factors have multiplicity axes only. Small routes
     share a call-local scratch buffer, so concurrent calls remain independent.
+    ``storage_bytes`` bounds owned factors independently of the 64 MiB
+    action scratch limit.
+    Routes sharing an input block and right factor reuse its contraction.
+    Small and BLAS batches use bounded private worker buffers. Factor tensors
+    and BLAS matrices are views of one owned allocation per unique factor. ``batched=False`` retains the route-wise reference.
     Reuses the
     rank-coupled SU(2) factorization with the product-group structural weights.
     """
@@ -10497,8 +10534,19 @@ cdef class MultipletLocalAction:
     cdef Py_ssize_t count
     cdef Py_ssize_t owned_bytes
     cdef Py_ssize_t scratch_elements
+    cdef vector[_MultipletFactorRoute] factor_routes
+    cdef vector[_MultipletInputBatch] input_batches
+    cdef vector[_MultipletInputBatch] left_batches
+    cdef vector[_MultipletInputBatch] large_batches
+    cdef Py_ssize_t large_min_scratch
+    cdef Py_ssize_t large_scratch_elements
+    cdef list matrix_indices
+    cdef bint batched
+    cdef int n_threads
+    cdef public bint schedule_reused
 
-    def __init__(self, Py_ssize_t count, routes):
+    def __init__(self, Py_ssize_t count, routes, *, batched=True,
+                 Py_ssize_t storage_bytes=64*1024**2, int n_threads=1, contraction_order='auto', schedule_cache=None):
         cdef object ao, bo, left, op, right, weight, factor, key
         cdef dict factors = {}
         cdef dict packed = {}
@@ -10507,13 +10555,34 @@ cdef class MultipletLocalAction:
         cdef object right_matrix
         cdef Py_ssize_t A,B,Y,P,Q,C,D,work,packed_elements=0
         cdef Py_ssize_t elements = 0, size
+        cdef Py_ssize_t index
+        cdef dict batches = {}
+        cdef double right_cost, left_cost
+        cdef bint use_left
+        cdef object signature = None, batch_groups, choices, labels
+        cdef Py_ssize_t batch_index
+        cdef object indices
+        cdef _MultipletFactorRoute route
+        cdef _MultipletInputBatch batch
+        if contraction_order not in ('auto','left','right'):
+            raise ValueError('Expected auto, left, or right contraction_order')
         if count < 1:
             raise ValueError('Local dimension must be positive')
+        if storage_bytes < 1:
+            raise ValueError('storage_bytes must be positive')
+        if n_threads < 1:
+            raise ValueError('n_threads must be positive')
+        self.schedule_reused = False
+        self.n_threads = n_threads
         self.count = count
         self.owned_bytes = 0
         self.scratch_elements = 0
         self.entries = []
         self.matrix_entries = []
+        self.matrix_indices = []
+        self.large_scratch_elements = 0
+        self.large_min_scratch = 0
+        self.batched = bool(batched)
         for ao,bo,left,op,right,weight in routes:
             left = np.asarray(left)
             op = np.asarray(op)
@@ -10531,15 +10600,18 @@ cdef class MultipletLocalAction:
             if key not in factors:
                 size = left.shape[0]*left.shape[2]*op.shape[1]*op.shape[2]*op.shape[3]
                 elements += size
-                if (elements+packed_elements)*16 > 64*1024**2:
-                    raise MemoryError('Reduced factor workspace exceeds 64 MiB')
+                if (elements+packed_elements)*16 > storage_bytes:
+                    raise MemoryError('Reduced factor storage exceeds storage_bytes')
                 factor = _factorize_rank_coupled_left_complex(left.transpose(1,0,2),op)
+                A,B,Y,P,Q = factor.shape
+                # One APBQY allocation; the logical ABYPQ tensor is a view.
+                factor = np.ascontiguousarray(factor.transpose(0,3,1,4,2)).transpose(0,2,4,1,3)
                 factors[key] = (left,op,factor)
             if id(right) not in right_factors:
                 size = right.size
                 packed_elements += size
-                if (elements+packed_elements)*16 > 64*1024**2:
-                    raise MemoryError('Reduced factor workspace exceeds 64 MiB')
+                if (elements+packed_elements)*16 > storage_bytes:
+                    raise MemoryError('Reduced factor storage exceeds storage_bytes')
                 right_factors[id(right)] = (right,np.array(right,dtype=np.complex128,order='C',copy=True))
             self.entries.append((int(ao),int(bo),factors[key][2],
                 right_factors[id(right)][1],complex(weight)))
@@ -10549,29 +10621,215 @@ cdef class MultipletLocalAction:
             work = B*Q*C*Y*D + A*P*C*B*Q*Y
             if work > 32768:
                 if key not in packed:
-                    packed_elements += factor.size
-                    if (elements+packed_elements)*16 > 64*1024**2:
-                        raise MemoryError('Reduced packed factor workspace exceeds 64 MiB')
-                    packed[key] = np.ascontiguousarray(factor.transpose(0,3,1,4,2)).reshape(A*P,B*Q*Y)
+                    packed[key] = factor.transpose(0,3,1,4,2).reshape(A*P,B*Q*Y)
                 if id(right) not in right_matrices:
-                    packed_elements += right.size
-                    if (elements+packed_elements)*16 > 64*1024**2:
-                        raise MemoryError('Reduced packed factor workspace exceeds 64 MiB')
-                    right_matrices[id(right)] = np.array(right.transpose(2,0,1),dtype=np.complex128,order='C',copy=True).reshape(D,C*Y)
+                    right_matrices[id(right)] = right_factors[id(right)][1].reshape(C*Y,D).T
                 right_matrix = right_matrices[id(right)]
                 self.matrix_entries.append((packed[key],right_matrix))
             else:
                 self.matrix_entries.append(None)
                 self.scratch_elements = max(self.scratch_elements, B*Q*C*Y)
         self.owned_bytes = (elements+packed_elements)*16
+        if self.batched:
+            if schedule_cache is not None and len(self.entries)*160 <= 16*1024**2:
+                labels = {}
+                signature = np.empty((len(self.entries),10),dtype=np.int64)
+                for index,(ao,bo,factor,right,weight) in enumerate(self.entries):
+                    label = labels.setdefault(id(right),len(labels))
+                    signature[index] = (ao,bo,*factor.shape,right.shape[0],right.shape[2],label)
+                self.schedule_reused = (schedule_cache.get('order') == contraction_order
+                    and np.array_equal(schedule_cache.get('signature'),signature))
+            if self.schedule_reused:
+                batch_groups = schedule_cache['groups']
+                choices = schedule_cache['choices']
+                self.matrix_indices = list(schedule_cache['fallback'])
+            else:
+                for index, (ao,bo,factor,right,weight) in enumerate(self.entries):
+                    if (self.matrix_entries[index] is not None and
+                            factor.shape[1]*factor.shape[4]*right.shape[1]*16 > 32*1024**2):
+                        self.matrix_indices.append(index)
+                        continue
+                    key = (self.matrix_entries[index] is not None,bo,id(right),
+                           factor.shape[1]*factor.shape[4])
+                    batches.setdefault(key,[]).append(index)
+                batch_groups = tuple(tuple(v) for v in batches.values())
+                choices = []
+            for batch_index,indices in enumerate(batch_groups):
+                index = indices[0]
+                ao,bo,factor,right,weight = self.entries[index]
+                batch.right = <const cnp.complex128_t*>cnp.PyArray_DATA(right)
+                batch.matrix = NULL
+                if self.matrix_entries[index] is not None:
+                    right_matrix = self.matrix_entries[index][1]
+                    batch.matrix = <const cnp.complex128_t*>cnp.PyArray_DATA(right_matrix)
+                batch.offset, batch.BQ = bo, factor.shape[1]*factor.shape[4]
+                batch.C, batch.Y, batch.D = right.shape[0],right.shape[1],right.shape[2]
+                batch.begin = self.factor_routes.size()
+                for index in indices:
+                    ao,bo,factor,right,weight = self.entries[index]
+                    route.factor = <const cnp.complex128_t*>cnp.PyArray_DATA(factor)
+                    route.matrix = NULL
+                    if self.matrix_entries[index] is not None:
+                        right_matrix = self.matrix_entries[index][0]
+                        route.matrix = <const cnp.complex128_t*>cnp.PyArray_DATA(right_matrix)
+                    route.offset, route.weight = ao,weight
+                    route.A,route.B,route.Y,route.P,route.Q = factor.shape
+                    route.C = right.shape[0]
+                    self.factor_routes.push_back(route)
+                batch.end = self.factor_routes.size()
+                if self.schedule_reused:
+                    use_left = choices[batch_index]
+                else:
+                    right_cost = batch.BQ*batch.C*batch.Y*batch.D
+                    left_cost = 0
+                    for index in indices:
+                        ao,bo,factor,right,weight = self.entries[index]
+                        A,P = factor.shape[0],factor.shape[3]
+                        right_cost += A*P*batch.C*batch.BQ*batch.Y
+                        left_cost += A*P*batch.Y*batch.D*(batch.BQ+batch.C)
+                    use_left = (contraction_order == 'left' or
+                        (contraction_order == 'auto' and left_cost < .8*right_cost))
+                    choices.append(bool(use_left))
+                if use_left and batch.Y*batch.D*16 <= 32*1024**2:
+                    self.left_batches.push_back(batch)
+                    size = batch.Y*batch.D
+                    self.large_min_scratch = max(self.large_min_scratch,size)
+                    for index in indices:
+                        factor = self.entries[index][2]
+                        self.large_scratch_elements = max(self.large_scratch_elements,
+                            min(factor.shape[0]*factor.shape[3],(32*1024**2//16)//size)*size)
+                elif batch.matrix == NULL:
+                    self.input_batches.push_back(batch)
+                else:
+                    self.large_batches.push_back(batch)
+                    size = batch.BQ*batch.Y
+                    self.large_min_scratch = max(self.large_min_scratch,size)
+                    self.large_scratch_elements = max(self.large_scratch_elements,
+                        min(batch.C,(32*1024**2//16)//size)*size)
+
+            if schedule_cache is not None and not self.schedule_reused:
+                schedule_cache.clear()
+                if signature is not None:
+                    schedule_cache.update(signature=signature,order=contraction_order,
+                        groups=batch_groups,choices=tuple(choices),fallback=tuple(self.matrix_indices))
 
     @property
     def resident_bytes(self):
         return self.owned_bytes
 
+    @property
+    def contraction_batches(self):
+        return self.input_batches.size()+self.large_batches.size()+self.left_batches.size()+len(self.matrix_indices)
+
+    cdef void _apply_batches(self, const cnp.complex128_t[::1] v,
+                            cnp.complex128_t[::1] out,
+                            cnp.complex128_t[::1] tmp, Py_ssize_t worker=0,
+                            Py_ssize_t workers=1) noexcept nogil:
+        cdef Py_ssize_t i,j,bq,a,p,c,y,d,b,q
+        cdef _MultipletInputBatch batch
+        cdef _MultipletFactorRoute route
+        cdef cnp.complex128_t value
+        for i in range(self.input_batches.size()):
+            if i % workers != worker:
+                continue
+            batch = self.input_batches[i]
+            for bq in range(batch.BQ):
+                for c in range(batch.C):
+                    for y in range(batch.Y):
+                        value = 0
+                        for d in range(batch.D):
+                            value += v[batch.offset+bq*batch.D+d]*batch.right[(c*batch.Y+y)*batch.D+d]
+                        tmp[(bq*batch.C+c)*batch.Y+y] = value
+            for j in range(batch.begin,batch.end):
+                route = self.factor_routes[j]
+                for a in range(route.A):
+                    for p in range(route.P):
+                        for c in range(route.C):
+                            value = 0
+                            for b in range(route.B):
+                                for q in range(route.Q):
+                                    for y in range(route.Y):
+                                        value += route.factor[((((a*route.P+p)*route.B+b)*route.Q+q)*route.Y+y)]*tmp[((b*route.Q+q)*route.C+c)*route.Y+y]
+                            out[route.offset+(a*route.P+p)*route.C+c] += route.weight*value
+
+    cdef void _apply_large_batches(self, const cnp.complex128_t[::1] v,
+                                  cnp.complex128_t[::1] out,
+                                  cnp.complex128_t[::1] tmp,
+                                  cnp.complex128_t[::1] ordered, Py_ssize_t worker=0,
+                                  Py_ssize_t workers=1) noexcept nogil:
+        cdef Py_ssize_t i,j,start,bq,c,y,columns
+        cdef _MultipletInputBatch batch
+        cdef _MultipletFactorRoute route
+        cdef int m,n,k,lda,ldb,ldc
+        cdef double complex one=1,zero=0,weight
+        cdef char no_transpose = 'N', transpose = 'T'
+        for i in range(self.large_batches.size()):
+            if i % workers != worker:
+                continue
+            batch = self.large_batches[i]
+            columns = min(batch.C,tmp.shape[0]//(batch.BQ*batch.Y))
+            start = 0
+            while start < batch.C:
+                m,n,k = min(columns,batch.C-start)*batch.Y,batch.BQ,batch.D
+                lda,ldb,ldc = batch.D,batch.D,m
+                zgemm(&transpose,&no_transpose,&m,&n,&k,&one,
+                    <double complex*>(batch.right+start*batch.Y*batch.D),&lda,
+                    <double complex*>(&v[batch.offset]),&ldb,&zero,
+                    <double complex*>(&tmp[0]),&ldc)
+                m = min(columns,batch.C-start)
+                for bq in range(batch.BQ):
+                    for c in range(m):
+                        for y in range(batch.Y):
+                            ordered[(bq*batch.Y+y)*m+c] = tmp[(bq*m+c)*batch.Y+y]
+                for j in range(batch.begin,batch.end):
+                    route = self.factor_routes[j]
+                    n,k = route.A*route.P,batch.BQ*batch.Y
+                    lda,ldb,ldc = m,k,route.C
+                    weight = route.weight
+                    zgemm(&no_transpose,&no_transpose,&m,&n,&k,&weight,
+                        <double complex*>(&ordered[0]),&lda,
+                        <double complex*>route.matrix,&ldb,&one,
+                        <double complex*>(&out[route.offset+start]),&ldc)
+                start += m
+
+    cdef void _apply_left_batches(self, const cnp.complex128_t[::1] v,
+                                 cnp.complex128_t[::1] out,
+                                 cnp.complex128_t[::1] tmp,
+                                 Py_ssize_t worker, Py_ssize_t workers) noexcept nogil:
+        cdef Py_ssize_t i,j,start,ap,y,d,bq,rows
+        cdef _MultipletInputBatch batch
+        cdef _MultipletFactorRoute route
+        cdef cnp.complex128_t value
+        cdef int m,n,k,lda,ldb,ldc
+        cdef double complex one=1,weight
+        cdef char transpose='T', no_transpose='N'
+        for i in range(self.left_batches.size()):
+            if i % workers != worker:
+                continue
+            batch = self.left_batches[i]
+            for j in range(batch.begin,batch.end):
+                route = self.factor_routes[j]
+                start = 0
+                while start < route.A*route.P:
+                    rows = min(route.A*route.P-start,tmp.shape[0]//(batch.Y*batch.D))
+                    for ap in range(rows):
+                        for y in range(batch.Y):
+                            for d in range(batch.D):
+                                value = 0
+                                for bq in range(batch.BQ):
+                                    value += route.factor[((start+ap)*batch.BQ+bq)*batch.Y+y]*v[batch.offset+bq*batch.D+d]
+                                tmp[(ap*batch.Y+y)*batch.D+d] = value
+                    m,n,k = batch.C,rows,batch.Y*batch.D
+                    lda,ldb,ldc = k,k,batch.C
+                    weight = route.weight
+                    zgemm(&transpose,&no_transpose,&m,&n,&k,&weight,
+                        <double complex*>batch.right,&lda,<double complex*>&tmp[0],&ldb,
+                        &one,<double complex*>&out[route.offset+start*batch.C],&ldc)
+                    start += rows
+
     def assemble(self):
         cdef cnp.complex128_t[:,::1] out = np.zeros((self.count,self.count),complex)
-        cdef const cnp.complex128_t[:,:,:,:,::1] f
+        cdef const cnp.complex128_t[:,:,:,:,:] f
         cdef const cnp.complex128_t[:,:,::1] r
         cdef Py_ssize_t ao,bo,a,b,y,p,q,c,d,A,B,Y,P,Q,C,D
         cdef cnp.complex128_t weight,value
@@ -10594,15 +10852,57 @@ cdef class MultipletLocalAction:
     def __call__(self, vector):
         cdef const cnp.complex128_t[::1] v = np.ascontiguousarray(vector,dtype=np.complex128)
         cdef cnp.complex128_t[::1] out = np.zeros(self.count,complex)
-        cdef const cnp.complex128_t[:,:,:,:,::1] f
+        cdef const cnp.complex128_t[:,:,:,:,:] f
         cdef const cnp.complex128_t[:,:,::1] r
         cdef cnp.complex128_t[::1] tmp = np.empty(self.scratch_elements,complex)
+        cdef cnp.complex128_t[::1] ordered
         cdef Py_ssize_t ao,bo,a,b,y,p,q,c,d,A,B,Y,P,Q,C,D,index
+        cdef int workers
+        cdef Py_ssize_t worker, capacity
+        cdef cnp.complex128_t[:,::1] partial, scratch, ordered_scratch
         cdef object matrices, product
         cdef cnp.complex128_t weight,value
         if v.shape[0] != self.count:
             raise ValueError('Vector size differs from the reduced layout')
-        for index,(ao,bo,f,r,weight) in enumerate(self.entries):
+        if self.batched:
+            # Private outputs avoid races between routes with overlapping ranges.
+            # Bound aggregate private outputs and scratch to 64 MiB.
+            workers = min(self.n_threads, max(1, (64*1024**2//16)//max(1,self.count+self.scratch_elements)))
+            if workers > 1 and self.input_batches.size() >= 256:
+                partial = np.zeros((workers,self.count),complex)
+                scratch = np.empty((workers,self.scratch_elements),complex)
+                for worker in prange(workers, nogil=True, num_threads=workers, schedule='static'):
+                    self._apply_batches(v,partial[worker],scratch[worker],worker,workers)
+                for worker in range(workers):
+                    np.asarray(out)[:] += np.asarray(partial[worker])
+            else:
+                with nogil:
+                    self._apply_batches(v,out,tmp)
+            if self.large_batches.size() or self.left_batches.size():
+                # Release small-batch buffers before assigning the large budget.
+                tmp = np.empty(0,complex)
+                partial = scratch = np.empty((0,0),complex)
+                workers = min(self.n_threads, <int>(self.large_batches.size()+self.left_batches.size()),
+                    max(1,(64*1024**2//16)//max(1,self.count+2*self.large_min_scratch)))
+                if workers > 1:
+                    capacity = min(self.large_scratch_elements,
+                        ((64*1024**2//16)//workers-self.count)//2)
+                    partial = np.zeros((workers,self.count),complex)
+                    scratch = np.empty((workers,capacity),complex)
+                    ordered_scratch = np.empty((workers,capacity),complex)
+                    for worker in prange(workers,nogil=True,num_threads=workers,schedule='static'):
+                        self._apply_large_batches(v,partial[worker],scratch[worker],ordered_scratch[worker],worker,workers)
+                        self._apply_left_batches(v,partial[worker],scratch[worker],worker,workers)
+                    for worker in range(workers):
+                        np.asarray(out)[:] += np.asarray(partial[worker])
+                else:
+                    tmp = np.empty(self.large_scratch_elements,complex)
+                    ordered = np.empty(self.large_scratch_elements,complex)
+                    with nogil:
+                        self._apply_large_batches(v,out,tmp,ordered)
+                        self._apply_left_batches(v,out,tmp,0,1)
+        for index in (self.matrix_indices if self.batched else range(len(self.entries))):
+            ao,bo,f,r,weight = self.entries[index]
             A,B,Y,P,Q = f.shape[0],f.shape[1],f.shape[2],f.shape[3],f.shape[4]
             C,D = r.shape[0],r.shape[2]
             matrices = self.matrix_entries[index]
@@ -10637,7 +10937,7 @@ cdef class MultipletLocalAction:
     def diagonal(self):
         """Exact action diagonal without assembling the local Hamiltonian."""
         cdef cnp.complex128_t[::1] out = np.zeros(self.count,complex)
-        cdef const cnp.complex128_t[:,:,:,:,::1] f
+        cdef const cnp.complex128_t[:,:,:,:,:] f
         cdef const cnp.complex128_t[:,:,::1] r
         cdef Py_ssize_t ao,bo,a,b,y,p,q,c,d,A,B,Y,P,Q,C,D,index,relative
         cdef cnp.complex128_t weight,value

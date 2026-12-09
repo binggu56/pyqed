@@ -85,33 +85,35 @@ def multiplet_norm_advance(sym,env,core,bra,ket,direction):
     return dict(zip(targets,out))
 
 
-def move_spatial_nc_center(solver,int site,direction):
+def move_spatial_nc_center(solver,int site,direction,xp=np):
     """Sector QR and neighboring multiplicity transfer, without component expansion."""
-    from pyqed.symmetry import Leg,IrrepTensor
+    from pyqed.symmetry import Leg
     from .fusion import TensorFusionMap
     neighbor=site+1 if direction=='lr' else site-1
-    source,adjacent=solver._tensor(site),solver._tensor(neighbor)
+    source,adjacent=solver.fusion_maps[site],solver.fusion_maps[neighbor]
+    source_data=source.unpack(solver.vectors[site])
     axis=2 if direction=='lr' else 0
     old_leg=source.legs[axis]
     updated,transfer,dims={},{},{}
     for sector in old_leg.sectors:
-        keys=[key for key in source.data if key[axis]==sector]
+        keys=[key for key in source_data if key[axis]==sector]
         pieces,weights=[],[]
         for key in keys:
-            block=source.data[key]
+            block=source_data[key]
             if direction=='lr':
                 pieces.append(block.reshape(-1,block.shape[2]));weights.append(1.)
             else:
                 weight=np.sqrt(Leg._irrep_dimension(old_leg.symmetry,key[2].charge)/Leg._irrep_dimension(old_leg.symmetry,key[0].charge))
                 pieces.append(weight*block.reshape(block.shape[0],-1));weights.append(weight)
-        matrix=np.concatenate(pieces,axis=0 if direction=='lr' else 1)
-        q,r=_multiplet_qr(matrix if direction=='lr' else matrix.T)
+        matrix=xp.concatenate(pieces,axis=0 if direction=='lr' else 1)
+        qr_input=matrix if direction=='lr' else matrix.T
+        q,r=_multiplet_qr(qr_input) if xp is np else xp.linalg.qr(qr_input)
         if direction=='rl': q,r=q.T,r.T
         dims[sector]=q.shape[1] if direction=='lr' else q.shape[0]
         transfer[sector]=r
         offset=0
         for key,piece,weight in zip(keys,pieces,weights):
-            shape=list(source.data[key].shape);shape[axis]=dims[sector]
+            shape=list(source_data[key].shape);shape[axis]=dims[sector]
             length=piece.shape[0] if direction=='lr' else piece.shape[1]
             values=q[offset:offset+length] if direction=='lr' else q[:,offset:offset+length]/weight
             updated[key]=values.reshape(shape);offset+=length
@@ -119,7 +121,7 @@ def move_spatial_nc_center(solver,int site,direction):
     legs=list(source.legs);legs[axis]=new_leg
     adjacent_legs=list(adjacent.legs);adjacent_legs[0 if direction=='lr' else 2]=new_leg.dual()
     adjacent_data={}
-    for key,block in adjacent.data.items():
+    for key,block in adjacent.unpack(solver.vectors[neighbor]).items():
         if direction=='lr':
             value=transfer[key[0]]@block.reshape(block.shape[0],-1)
             adjacent_data[key]=value.reshape(value.shape[0],block.shape[1],block.shape[2])
@@ -129,7 +131,7 @@ def move_spatial_nc_center(solver,int site,direction):
     maps=list(solver.fusion_maps)
     for index,data,new_legs in ((site,updated,legs),(neighbor,adjacent_data,adjacent_legs)):
         maps[index]=TensorFusionMap(*new_legs)
-        solver.vectors[index]=maps[index].pack(IrrepTensor(data,new_legs,[-1,1,1]))
+        solver.vectors[index]=xp.concatenate([data[key].ravel() for key in maps[index].blocks])
     solver.fusion_maps=tuple(maps)
 
 
@@ -238,44 +240,56 @@ def optimize_spatial_nc_site(solver,int site,left,right,norm_left,norm_right,dou
     return dict(info,site=site,parameters=count,metric_rank=rank,diagonal_metric=diagonal is not None,energy=energy+solver.ecore)
 
 
-def run_spatial_nc_sweeps(solver,int nsweeps,double tol,double metric_rtol,double local_tol,int verbose):
+def spatial_nc_site_pass(solver,direction,fixed,records,double metric_rtol,double local_tol,
+                         optimize_site,move_center,expand_bond,truncate_bond):
+    cdef int direction_id=0 if direction=='lr' else 1
+    cdef int i,step
+    fixed_h,fixed_n=solver._boundaries(direction) if fixed is None else fixed
+    next_h,next_n=[None]*(solver.nsites+1),[None]*(solver.nsites+1)
+    moving_h,moving_n=solver._edge(direction_id==1)
+    next_h[0 if direction_id==0 else solver.nsites]=moving_h
+    next_n[0 if direction_id==0 else solver.nsites]=moving_n
+    for step in range(solver.nsites):
+        i=step if direction_id==0 else solver.nsites-1-step
+        added=0
+        if solver._cbe_expansion and (i+1<solver.nsites if direction_id==0 else i>0):
+            if direction_id==0:
+                added=expand_bond(solver,i,direction,moving_h,fixed_h[i+2],moving_n,fixed_n[i+2])
+                fixed_h[i+1],fixed_n[i+1]=solver._advance(i+1,fixed_h[i+2],fixed_n[i+2],'rl')
+            else:
+                added=expand_bond(solver,i-1,direction,fixed_h[i-1],moving_h,fixed_n[i-1],moving_n)
+                fixed_h[i],fixed_n[i]=solver._advance(i-1,fixed_h[i-1],fixed_n[i-1],'lr')
+        if direction_id==0:
+            records.append(optimize_site(solver,i,moving_h,fixed_h[i+1],moving_n,fixed_n[i+1],metric_rtol,local_tol))
+        else:
+            records.append(optimize_site(solver,i,fixed_h[i],moving_h,fixed_n[i],moving_n,metric_rtol,local_tol))
+        records[len(records)-1]['cbe_added_multiplets']=added
+        if (i+1<solver.nsites if direction_id==0 else i>0):
+            if solver._cbe_expansion:
+                truncate_bond(solver,i if direction_id==0 else i-1,direction)
+            else:
+                move_center(solver,i,direction)
+        moving_h,moving_n=solver._advance(i,moving_h,moving_n,direction)
+        next_h[i+1 if direction_id==0 else i]=moving_h
+        next_n[i+1 if direction_id==0 else i]=moving_n
+    return (next_h,next_n), moving_h, moving_n
+
+
+def run_spatial_nc_sweeps(solver,int nsweeps,double tol,double metric_rtol,double local_tol,int verbose, optimize_site=optimize_spatial_nc_site,
+                          move_center=move_spatial_nc_center, expand_bond=None,
+                          truncate_bond=None):
     """Compiled one-site sweep control; numerical updates have no Python fallback."""
     cdef int cycle,i,step,direction_id
     cdef double before
+    if expand_bond is None: expand_bond=expand_spatial_nc_bond
+    if truncate_bond is None: truncate_bond=truncate_multiplet_bond
     fixed=None
     for cycle in solver._sweep_control.steps:
         before=solver.energy;records=[]
         for direction_id in range(2):
             direction='lr' if direction_id==0 else 'rl'
-            fixed_h,fixed_n=solver._boundaries(direction) if fixed is None else fixed
-            next_h,next_n=[None]*(solver.nsites+1),[None]*(solver.nsites+1)
-            moving_h,moving_n=solver._edge(direction_id==1)
-            next_h[0 if direction_id==0 else solver.nsites]=moving_h
-            next_n[0 if direction_id==0 else solver.nsites]=moving_n
-            for step in range(solver.nsites):
-                i=step if direction_id==0 else solver.nsites-1-step
-                added=0
-                if solver._cbe_expansion and (i+1<solver.nsites if direction_id==0 else i>0):
-                    if direction_id==0:
-                        added=expand_spatial_nc_bond(solver,i,direction,moving_h,fixed_h[i+2],moving_n,fixed_n[i+2])
-                        fixed_h[i+1],fixed_n[i+1]=solver._advance(i+1,fixed_h[i+2],fixed_n[i+2],'rl')
-                    else:
-                        added=expand_spatial_nc_bond(solver,i-1,direction,fixed_h[i-1],moving_h,fixed_n[i-1],moving_n)
-                        fixed_h[i],fixed_n[i]=solver._advance(i-1,fixed_h[i-1],fixed_n[i-1],'lr')
-                if direction_id==0:
-                    records.append(optimize_spatial_nc_site(solver,i,moving_h,fixed_h[i+1],moving_n,fixed_n[i+1],metric_rtol,local_tol))
-                else:
-                    records.append(optimize_spatial_nc_site(solver,i,fixed_h[i],moving_h,fixed_n[i],moving_n,metric_rtol,local_tol))
-                records[len(records)-1]['cbe_added_multiplets']=added
-                if (i+1<solver.nsites if direction_id==0 else i>0):
-                    if solver._cbe_expansion:
-                        truncate_multiplet_bond(solver,i if direction_id==0 else i-1,direction)
-                    else:
-                        move_spatial_nc_center(solver,i,direction)
-                moving_h,moving_n=solver._advance(i,moving_h,moving_n,direction)
-                next_h[i+1 if direction_id==0 else i]=moving_h
-                next_n[i+1 if direction_id==0 else i]=moving_n
-            fixed=next_h,next_n
+            fixed,moving_h,moving_n=spatial_nc_site_pass(solver,direction,fixed,records,metric_rtol,local_tol,
+                optimize_site,move_center,expand_bond,truncate_bond)
         solver._finish_cycle(moving_h,moving_n)
         done=solver._complete_cycle(cycle,before,records)
         if verbose: print(f'Multiplet NC {cycle+1}: {solver.energy:.12f}',flush=True)

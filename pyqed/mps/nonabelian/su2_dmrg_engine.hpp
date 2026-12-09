@@ -143,7 +143,7 @@ public:
         std::int64_t two_s,
         const std::int64_t* orb_sym,
         double cutoff,
-        bool include_half
+        bool include_half, bool onsite_only = false
     );
 
     std::size_t n_sites() const noexcept;
@@ -222,6 +222,7 @@ public:
     const FamilyData& family(std::int32_t family_id) const;
 
 private:
+    double integral(std::size_t p, std::size_t q, std::size_t r, std::size_t s) const noexcept;
     void build_families();
     void build_normal_complementary_plans();
     void build_normal_complementary_primitives();
@@ -232,6 +233,7 @@ private:
     double ecore_ = 0.0;
     double cutoff_ = 0.0;
     bool include_half_ = true;
+    bool onsite_only_ = false;
     std::uint64_t revision_ = 1;
     std::vector<double> h1_;
     std::vector<double> eri_;
@@ -2436,6 +2438,7 @@ public:
     );
     std::vector<double>
     evaluate_truncated_state_average_active_bond();
+    std::vector<double> active_pair_expectation();
     ActiveBondCanonicalSolveResult
     prepare_and_solve_active_bond_orthonormal(
         std::int64_t left_boundary_bond,
@@ -2652,7 +2655,7 @@ public:
         std::int64_t n_sites
     ) const;
     void begin_half_sweep(const std::string& direction, std::int64_t n_sites);
-    void prepare_owned_half_sweep();
+    void prepare_owned_half_sweep(std::int64_t target_bond = -1);
     int owned_half_sweep_readiness_code() const noexcept;
     bool owned_half_sweep_ready() const noexcept;
     std::vector<OwnedHalfSweepBondResult> execute_owned_half_sweep(

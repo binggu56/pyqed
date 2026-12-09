@@ -11,6 +11,7 @@ import resource
 import sys
 import time
 import numpy as np
+from pyqed import tensor_execution as tx
 
 from pyqed.mps.su2 import SpinChargeSector, fuse_charge_spin_sectors
 
@@ -1144,7 +1145,7 @@ def sweep_once(
         and root_sites is None
         and root_target_mpo_factors is None
         and not force_canonical_local_norm
-        and str(max_bond_mode).lower() in {"reduced", "per_sector"}
+        and str(max_bond_mode).lower() in {"reduced", "per_sector", "states"}
         and (
             int(nlocal_states) == 1
             or int(
@@ -1299,7 +1300,7 @@ def sweep_once(
                             float(value) for value in state_weights
                         ],
                         "state_average_energy": float(
-                            np.dot(state_weights, state_energies)
+                            tx.dot(state_weights, state_energies)
                         ),
                         "state_averaged_svd": True,
                         "block_davidson": True,
@@ -2317,7 +2318,7 @@ def _dense_deflated_local_root(
     if Q.shape[1] <= 0:
         raise ValueError("Deflated local root subspace is empty.")
     Hproj = Q.conj().T @ H @ Q
-    evals, evecs = np.linalg.eigh(0.5 * (Hproj + Hproj.conj().T))
+    evals, evecs = tx.eigh(0.5 * (Hproj + Hproj.conj().T))
     idx = int(np.argmin(np.real(evals)))
     vec = Q @ evecs[:, idx]
     norm = float(np.linalg.norm(vec))
@@ -2469,7 +2470,7 @@ def _state_average_root_environment_update(
         "state_averaged_svd": True,
         "state_average_weights": [float(x) for x in weights],
         "state_energies": state_energies,
-        "state_average_energy": float(np.dot(weights[: len(state_energies)], state_energies))
+        "state_average_energy": float(tx.dot(weights[: len(state_energies)], state_energies))
         if len(state_energies) == len(weights)
         else None,
         "root_objectives": root_objectives,
@@ -2514,7 +2515,7 @@ def _state_average_energy(history_entry):
     if energies is not None:
         energies = np.asarray(energies, dtype=float).reshape(-1)
         if weights.size == energies.size and weights.size:
-            return float(np.dot(weights, energies))
+            return float(tx.dot(weights, energies))
         return float(np.mean(energies))
     if "state_average_energy" in history_entry:
         return float(history_entry["state_average_energy"])
@@ -2607,7 +2608,7 @@ def _summarize_objectives(updates):
         summary["state_energies"] = state_energies
         summary["state_average_weights"] = [float(value) for value in state_weights]
         summary["state_average_energy"] = float(
-            np.dot(state_weights, state_energies)
+            tx.dot(state_weights, state_energies)
         )
         summary["energy"] = float(state_energies[0])
     return summary
@@ -2739,7 +2740,10 @@ def run_sweeps(
     retain_sector_topology=False,
     conv_tol=None,
     converge_on_full_sweeps=False,
+    converge_on_energy_only=False,
     measure=None,
+    on_pass=None,
+    on_pass_every=1,
     prefer_reduced_local_operator=False,
     canonical_local_norm=False,
     warm_start_bonds=False,
@@ -2749,6 +2753,7 @@ def run_sweeps(
     mixer_nsweeps=1,
     record_post_update_energy=False,
     compute_final_expectation=True,
+    reuse_untruncated_terminal_energy=False,
     evaluate_root_energies_each_sweep=True,
     state_average_root_environments=False,
     state_average_local_norm=False,
@@ -2796,6 +2801,12 @@ def run_sweeps(
     measure
         Optional callable returning a scalar diagnostic for one sweep result.
         Defaults to the maximum per-bond truncation error of that sweep.
+    reuse_untruncated_terminal_energy
+        For a compiled single-root sweep, use the terminal Rayleigh quotient
+        when its split discards only roundoff weight. Otherwise contract the MPS.
+    on_pass
+        Optional observer called with the current sites and history entry every on_pass_every
+        directional passes. Treat the supplied state and record as read-only.
     mixer_zero_block_noise_scale
         Optional tiny Gaussian noise used to seed the active two-site initial
         guess on symmetry-allowed zero-valued local blocks during the first few
@@ -2840,9 +2851,27 @@ def run_sweeps(
         trace. Without ``mpo_factors``, ``energy`` falls back to the objective
         trace if available.
     """
+    if on_pass_every < 1:
+        raise ValueError("on_pass_every must be positive.")
     control = SweepControl(nsweeps, algorithm=algorithm, tolerance=conv_tol,
-                           max_bond_mode=max_bond_mode)
+                           max_bond_mode=max_bond_mode, energy_only=converge_on_energy_only)
     max_bond_mode = control.max_bond_mode
+    if (tx.cuda_active() and su2_moving_environment is not None and mpo_factors
+            and solver is None and local_operator is None and root_target_mpo_factors is None
+            and not record_post_update_energy and bond_coupling == "left"
+            and (algorithm != "one_site_cbe" or cbe_selection == "shrewd")
+            and all(getattr(f, "normal_complementary_owner", None) is su2_moving_environment
+                    and getattr(f, "normal_complementary_fully_reduced", False) for f in mpo_factors)):
+        from .spin_sweep import run_cuda_spin_sweeps
+        return run_cuda_spin_sweeps(su2_moving_environment,sites,control,
+            start_direction=_normalize_direction(start_direction),alternate=alternate,
+            max_bond=max_bond,cutoff=cutoff,retain_sector_topology=retain_sector_topology,
+            local_solver_kwargs=local_solver_kwargs,local_solver_schedule=local_solver_schedule,
+            measure=measure,on_pass=on_pass,on_pass_every=on_pass_every,converge_on_full_sweeps=converge_on_full_sweeps,
+            cbe_expansion=cbe_expansion,cbe_preselection=cbe_preselection,verbose=verbose,
+            initial_root_sites=initial_root_sites,
+            mixer_zero_block_noise_scale=mixer_zero_block_noise_scale,mixer_nsweeps=mixer_nsweeps,
+            mixer_zero_block_noise_seed=mixer_zero_block_noise_seed)
     if algorithm == "one_site_cbe":
         if getattr(sites, "bc", "finite") != "finite":
             raise ValueError("CBE currently requires open MPS boundaries")
@@ -3044,8 +3073,15 @@ def run_sweeps(
             current_sites = [site.copy() for site in last_root_sites[0]]
         else:
             current_sites = sweep_result["sites"]
+        notify_pass = on_pass is not None and (sweep_idx + 1) % on_pass_every == 0
+        use_terminal_energy = (
+            reuse_untruncated_terminal_energy and sweep_nlocal_states == 1
+            and sweep_result.get("cpp_owned_half_sweep")
+            and sweep_result.get("terminal_local_energy") is not None
+            and abs(sweep_result["updates"][-1]["trunc_err"]) <= np.finfo(float).eps
+        )
         if (
-            compute_final_expectation
+            ((compute_final_expectation and not use_terminal_energy) or notify_pass)
             and moving_environment is not None
             and moving_environment.cpp_state_owned
             and sweep_result.get("cpp_owned_half_sweep", False)
@@ -3085,7 +3121,7 @@ def run_sweeps(
                     float(x) for x in state_average_weights
                 ]
                 objective_summary["state_average_energy"] = float(
-                    np.dot(
+                    tx.dot(
                         state_average_weights,
                         np.asarray(last_state_energies, dtype=float),
                     )
@@ -3105,6 +3141,9 @@ def run_sweeps(
                     raise ValueError("State norm is numerically zero while computing sweep energy.")
                 objective_summary["energy"] = float(np.real(numerator / denominator))
                 objective_summary["energy_source"] = "final_mpo_expectation"
+            elif use_terminal_energy:
+                objective_summary["energy"] = float(sweep_result["terminal_local_energy"])
+                objective_summary["energy_source"] = "untruncated_terminal_bond"
             elif compute_final_expectation:
                 objective_summary["energy"] = _compute_state_energy_from_mpo(
                     current_sites,
@@ -3153,7 +3192,7 @@ def run_sweeps(
                     float(x) for x in state_average_weights
                 ]
                 objective_summary["state_average_energy"] = float(
-                    np.dot(
+                    tx.dot(
                         state_average_weights,
                         np.asarray(last_state_energies, dtype=float),
                     )
@@ -3213,6 +3252,8 @@ def run_sweeps(
             else _state_average_energy_delta(previous_entry, history[-1])
         )
         history[-1]["energy_delta"] = energy_delta
+        if notify_pass:
+            on_pass(current_sites, history[-1])
         if int(verbose) >= 1:
             _emit_verbose(_format_sweep_line(sweep_idx, direction, history[-1]), verbose=verbose)
         if (

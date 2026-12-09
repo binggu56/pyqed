@@ -51,8 +51,16 @@ class NCMultipletDMRG(ReducedMultipletDMRG):
     Python supplies symmetry topology and state export. Fixed-D one-site
     convergence is variational within the retained multiplicity spaces, with
     no global-convergence guarantee.
+
+    With ``device="cuda"``, the compiled sweep controller dispatches reduced
+    NC transfers to CUDA and uses on-device Davidson, QR and SVD. Packed site
+    vectors and moving and fixed boundaries persist between directions and
+    cycles. Fusion topology, stopping tests and state export use the host.
+    The CUDA adaptation follows the same reduced NC and CBE formulations.
+
     """
     def run(self, *, nstates=1, **kwargs):
+        """Optimize complete multiplets on the selected CPU or CUDA device."""
         kwargs.setdefault('algorithm', 'two_site')
         if kwargs['algorithm']=='two_site' and nstates!=1:
             raise ValueError('NC two-site currently targets one complete spatial multiplet.')
@@ -96,13 +104,16 @@ class NCMultipletDMRG(ReducedMultipletDMRG):
     def _initialize(self,seed):
         rng = np.random.default_rng(seed)
         self.vectors = [rng.normal(size=f.parameter_count) for f in self.fusion_maps]
+        self._initialize_identity()
+        for i in range(self.nsites-1,0,-1):
+            self._move_center(i,'rl')
+        self._refresh()
+
+    def _initialize_identity(self):
         sym = self.sites[0].symmetry
         self._identity_leg = Leg({self.nc.zero:1},symmetry=sym)
         self.identity = tuple({(self.nc.zero,self.nc.zero,p,p,self.nc.zero):
             np.eye(site.leg.dims[p])[None,None,:,:] for p in site.leg.sectors} for site in self.sites)
-        for i in range(self.nsites-1,0,-1):
-            self._move_center(i,'rl')
-        self._refresh()
 
     def _edge(self,right=False):
         leg = self.fusion_maps[-1].legs[-1] if right else self.fusion_maps[0].legs[0]
@@ -149,11 +160,17 @@ class NCMultipletDMRG(ReducedMultipletDMRG):
         self._min_sweeps=int(min_sweeps)
         if any(not np.isfinite(x) or x<=0 for x in (tol,metric_rtol,local_tol)) or metric_rtol>=1:
             raise ValueError('Invalid NC convergence tolerances.')
+        from pyqed.tensor_execution import cuda_active, current_execution
         with threadpool_limits(limits=1):
-            if algorithm=='two_site' and self.nsites>1:
-                kernels.run_spatial_nc_two_site(self,nsweeps,tol,local_tol,verbose)
+            if cuda_active():
+                from .resident_sweep import run_on_device
+                run_on_device(self,current_execution(),algorithm,nsweeps,tol,metric_rtol,local_tol,verbose)
             else:
-                kernels.run_spatial_nc_sweeps(self,nsweeps,tol,metric_rtol,local_tol,verbose)
+                self.diagnostics.update(sweep_device='cpu',device_resident_sweeps=False)
+                if algorithm=='two_site' and self.nsites>1:
+                    kernels.run_spatial_nc_two_site(self,nsweeps,tol,local_tol,verbose)
+                else:
+                    kernels.run_spatial_nc_sweeps(self,nsweeps,tol,metric_rtol,local_tol,verbose)
         self.message='converged' if self.success else 'sweep limit reached'
         return self._store_multiplet_states()
 

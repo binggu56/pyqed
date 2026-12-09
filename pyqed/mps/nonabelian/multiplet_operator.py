@@ -8,7 +8,8 @@ MPO conversion uses local tensor-train gauges, never a molecular Hilbert basis.
 """
 from functools import lru_cache, cached_property
 import numpy as np
-from scipy.linalg import svd
+from pyqed import tensor_execution as tx
+from pyqed.tensor_execution import scipy_svd as svd
 from scipy.sparse import csr_matrix, coo_matrix
 from pyqed.symmetry import Irrep, Leg, ProductSymmetry
 from .fusion import irrep_coupling, full_slices
@@ -126,9 +127,9 @@ class MultipletMPO:
         # Right-canonical local gauges make each left-prefix support invariant.
         for i in range(len(arrays)-1,0,-1):
             shape = arrays[i].shape
-            q,r = np.linalg.qr(arrays[i].reshape(shape[0],-1).T,mode='reduced')
+            q,r = tx.qr(arrays[i].reshape(shape[0],-1).T,mode='reduced')
             arrays[i] = q.T.reshape(-1,*shape[1:])
-            arrays[i-1] = np.einsum('apb,bc->apc',arrays[i-1],r.T,optimize=True)
+            arrays[i-1] = tx.einsum('apb,bc->apc',arrays[i-1],r.T,optimize=True)
         zero = Irrep((0,0,(sym.factors[-1].identity if hasattr(sym.factors[-1], 'identity') else sym.factors[-1].group.irrep_names[0])))
         left = Leg({zero:1},symmetry=sym)
         legs, reduced = [left],[]
@@ -142,7 +143,7 @@ class MultipletMPO:
                 for k in channels:
                     _check_workspace((ls[a].stop-ls[a].start,ps[k].stop-ps[k].start,array.shape[-1]))
                     channel = (array[ls[a],ps[k],:] if spans is None else
-                               np.einsum('aqb,qp->apb',array[ls[a]],spans[index][:,ps[k]],optimize=True))
+                               tx.einsum('aqb,qp->apb',array[ls[a]],spans[index][:,ps[k]],optimize=True))
                     if np.linalg.norm(channel) <= threshold:
                         continue
                     block = channel.reshape(left.dims[a],dimension(sym,a),
@@ -153,7 +154,7 @@ class MultipletMPO:
                             continue
                         cg = irrep_coupling(sym,a.charge,k.charge,c.charge)
                         z = (reduce_channel(block,cg) if reduce_channel is not None else
-                             np.einsum('ixjky,xkr->ijry',block,cg.conj(),optimize=True))
+                             tx.einsum('ixjky,xkr->ijry',block,cg.conj(),optimize=True))
                         sectors.setdefault(c,[]).append((a,k,z.reshape(-1,dimension(sym,c),array.shape[-1])))
             dims,transfers,blocks = {},{},{}
             threshold = tolerance*np.linalg.norm(array)
@@ -165,7 +166,7 @@ class MultipletMPO:
                     continue
                 u = u[:,keep]
                 dims[c] = u.shape[1]
-                transfers[c] = np.einsum('ia,iry->ary',u.conj(),z,optimize=True)
+                transfers[c] = tx.einsum('ia,iry->ary',u.conj(),z,optimize=True)
                 offset = 0
                 for a,k,piece in entries:
                     n = piece.shape[0]
@@ -179,7 +180,7 @@ class MultipletMPO:
             right = Leg(dims,symmetry=sym)
             transfer = np.concatenate([transfers[c].reshape(right.sector_full_dim(c),-1) for c in right.sectors])
             if index+1 < len(arrays):
-                arrays[index+1] = np.einsum('ab,bpc->apc',transfer,arrays[index+1],optimize=True)
+                arrays[index+1] = tx.einsum('ab,bpc->apc',transfer,arrays[index+1],optimize=True)
             else:
                 if right.full_dim != 1:
                     raise ArithmeticError('Scalar MPO boundary has nontrivial multiplicity.')
@@ -206,7 +207,7 @@ class MultipletMPO:
             for (a,c,p,q,k),value in core.items():
                 cg = irrep_coupling(self.symmetry,a.charge,k.charge,c.charge)
                 op = irrep_coupling(self.symmetry,q.charge,k.charge,p.charge)
-                full = np.einsum('acpq,xky,vku->axcypuqv',value,cg,op,optimize=True)
+                full = tx.einsum('acpq,xky,vku->axcypuqv',value,cg,op,optimize=True)
                 out[ls[a],rs[c],ps[p],ps[q]] += full.reshape(left.sector_full_dim(a),right.sector_full_dim(c),physical.sector_full_dim(p),physical.sector_full_dim(q))
             arrays.append(out)
         return arrays
@@ -243,7 +244,7 @@ def structural_weight(sym,a,p,c,b,q,d,l,k,r):
     bra,ket = irrep_coupling(sym,a,p,c),irrep_coupling(sym,b,q,d)
     left,right = irrep_coupling(sym,b,l,a),irrep_coupling(sym,d,r,c)
     mpo,op = irrep_coupling(sym,l,k,r),irrep_coupling(sym,q,k,p)
-    return np.einsum('apc,bqd,bxa,xky,qkp,dyc->',bra.conj(),ket,left,mpo,op,right.conj(),optimize=True).item()
+    return tx.einsum('apc,bqd,bxa,xky,qkp,dyc->',bra.conj(),ket,left,mpo,op,right.conj(),optimize=True).item()
 
 
 @lru_cache(maxsize=256)
