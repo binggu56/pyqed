@@ -3,7 +3,6 @@
 import numpy as np
 cimport numpy as cnp
 from libc.math cimport acos, cos, erf, exp, fabs, sqrt, pow
-from libc.stdlib cimport malloc, free
 
 
 ctypedef cnp.float64_t f64_t
@@ -3884,7 +3883,6 @@ cpdef compute_dense_eri_blocked_rys(
     cdef i64_t skipped = 0
     cdef i64_t npair_pq, npair_rs
     cdef double bound_pq, bound_rs
-    cdef double* shell_pair_bounds
     cdef double value
     cdef i64_t[::1] shell_starts_v = shell_starts
     cdef i64_t[::1] shell_stops_v = shell_stops
@@ -3896,10 +3894,7 @@ cpdef compute_dense_eri_blocked_rys(
     cdef i64_t[::1] nprim_v = nprim
     cdef double[:, :, :, :] eri_v = eri
 
-    shell_pair_bounds = <double*>malloc(nshell * nshell * sizeof(double))
-    if shell_pair_bounds == NULL:
-        return eri, 0, 0
-
+    cdef double[::1] shell_pair_bounds = np.empty(<Py_ssize_t>nshell * nshell)
     for ish in range(nshell):
         p0 = <int>shell_starts_v[ish]
         p1 = <int>shell_stops_v[ish]
@@ -3982,7 +3977,6 @@ cpdef compute_dense_eri_blocked_rys(
                     else:
                         computed += npair_pq * npair_rs
 
-    free(shell_pair_bounds)
     return eri, int(computed), int(skipped)
 
 

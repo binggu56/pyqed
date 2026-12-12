@@ -5,6 +5,7 @@ cimport numpy as cnp
 
 from libc.math cimport exp, sqrt, fabs, floor, log, tgamma, NAN
 from libc.stdlib cimport malloc, free
+from libc.limits cimport INT_MAX
 from libc.stdint cimport int64_t, uint64_t, uint8_t
 from libc.string cimport memset
 from scipy.special.cython_special cimport hyp1f1
@@ -125,6 +126,8 @@ cdef inline double primitive_overlap(
     double a, int l1, int m1, int n1, double Ax, double Ay, double Az,
     double b, int l2, int m2, int n2, double Bx, double By, double Bz
 ) noexcept nogil:
+    if l1 < 0 or m1 < 0 or n1 < 0 or l2 < 0 or m2 < 0 or n2 < 0:
+        return 0.0
     cdef double Sx, Sy, Sz
     cdef int tdim_x = l1 + l2 + 2
     cdef int tdim_y = m1 + m2 + 2
@@ -136,8 +139,6 @@ cdef inline double primitive_overlap(
     cdef double* memo_y = <double*>malloc(size_y * sizeof(double))
     cdef double* memo_z = <double*>malloc(size_z * sizeof(double))
     cdef size_t i
-    if l1 < 0 or m1 < 0 or n1 < 0 or l2 < 0 or m2 < 0 or n2 < 0:
-        return 0.0
     if memo_x == NULL or memo_y == NULL or memo_z == NULL:
         free(memo_x); free(memo_y); free(memo_z)
         return 0.0
@@ -263,6 +264,8 @@ cdef inline double primitive_nuclear_attraction_kernel(
     double Cx, double Cy, double Cz,
     double radial_p
 ) noexcept nogil:
+    if l1 < 0 or m1 < 0 or n1 < 0 or l2 < 0 or m2 < 0 or n2 < 0:
+        return 0.0
     cdef double p = a + b
     cdef double px = (a * Ax + b * Bx) / p
     cdef double py = (a * Ay + b * By) / p
@@ -292,8 +295,6 @@ cdef inline double primitive_nuclear_attraction_kernel(
     cdef double* memo_z = <double*>malloc(size_z * sizeof(double))
     cdef double* memo_r = <double*>malloc(size_r * sizeof(double))
     cdef size_t i
-    if l1 < 0 or m1 < 0 or n1 < 0 or l2 < 0 or m2 < 0 or n2 < 0:
-        return 0.0
     if memo_x == NULL or memo_y == NULL or memo_z == NULL or memo_r == NULL:
         free(memo_x); free(memo_y); free(memo_z); free(memo_r)
         return 0.0
@@ -2561,42 +2562,67 @@ cdef double os_eri_rec_generic(
 
 
 
+cdef inline int _pair_capacity(Py_ssize_t count) except -1:
+    # The primitive and shell-pair loops use C int indices.
+    if count and count > INT_MAX // count:
+        raise OverflowError("Pair count exceeds the integral kernel index range.")
+    return <int>(count * count)
+
+
+cdef class _PrimitivePairs:
+    """Own contiguous scratch rows for primitive pairs across nogil calls."""
+
+    cdef double[:, ::1] data
+    cdef double* a
+    cdef double* b
+    cdef double* p
+    cdef double* px
+    cdef double* py
+    cdef double* pz
+    cdef double* w
+
+    def __cinit__(self, Py_ssize_t capacity, bint weighted=False):
+        self.data = np.empty((7 if weighted else 6, max(1, capacity)))
+        self.a = &self.data[0, 0]
+        self.b = &self.data[1, 0]
+        self.p = &self.data[2, 0]
+        self.px = &self.data[3, 0]
+        self.py = &self.data[4, 0]
+        self.pz = &self.data[5, 0]
+        if weighted:
+            self.w = &self.data[6, 0]
+
+
 cdef inline int precompute_primitive_pair_data(
     int p, int q,
-    int64_t[:, ::1] shells_v,
-    double[:, ::1] origins_v,
+    double[:, ::1] left_origins_v,
+    double[:, ::1] right_origins_v,
     double[:, ::1] exps_v,
     double[:, ::1] weights_v,
     int64_t[::1] nprim_v,
-    double* a_out,
-    double* b_out,
-    double* p_out,
-    double* px_out,
-    double* py_out,
-    double* pz_out,
-    double* w_out,
+    _PrimitivePairs pairs,
 ) noexcept nogil:
     cdef int ip, iq, idx = 0
     cdef double a, b, pexp
-    cdef double Ax = origins_v[p, 0]
-    cdef double Ay = origins_v[p, 1]
-    cdef double Az = origins_v[p, 2]
-    cdef double Bx = origins_v[q, 0]
-    cdef double By = origins_v[q, 1]
-    cdef double Bz = origins_v[q, 2]
+    cdef double Ax = left_origins_v[p, 0]
+    cdef double Ay = left_origins_v[p, 1]
+    cdef double Az = left_origins_v[p, 2]
+    cdef double Bx = right_origins_v[q, 0]
+    cdef double By = right_origins_v[q, 1]
+    cdef double Bz = right_origins_v[q, 2]
 
     for ip in range(nprim_v[p]):
         a = exps_v[p, ip]
         for iq in range(nprim_v[q]):
             b = exps_v[q, iq]
             pexp = a + b
-            a_out[idx] = a
-            b_out[idx] = b
-            p_out[idx] = pexp
-            px_out[idx] = (a * Ax + b * Bx) / pexp
-            py_out[idx] = (a * Ay + b * By) / pexp
-            pz_out[idx] = (a * Az + b * Bz) / pexp
-            w_out[idx] = weights_v[p, ip] * weights_v[q, iq]
+            pairs.a[idx] = a
+            pairs.b[idx] = b
+            pairs.p[idx] = pexp
+            pairs.px[idx] = (a * Ax + b * Bx) / pexp
+            pairs.py[idx] = (a * Ay + b * By) / pexp
+            pairs.pz[idx] = (a * Az + b * Bz) / pexp
+            pairs.w[idx] = weights_v[p, ip] * weights_v[q, iq]
             idx += 1
     return idx
 
@@ -3398,19 +3424,8 @@ cpdef compute_short_range_three_center_tensor_pair_outer_masked(
 ):
     cdef int nao = shells.shape[0]
     cdef int naux = aux_shells.shape[0]
-    cdef int max_pair_prims = 0
-    cdef int p, q, ip, iq, ia, iaux, ipair, npair
-    cdef double ao_a, ao_b, ao_p, value
-    cdef double* pair_a = NULL
-    cdef double* pair_b = NULL
-    cdef double* pair_p = NULL
-    cdef double* pair_px = NULL
-    cdef double* pair_py = NULL
-    cdef double* pair_pz = NULL
-    cdef double* pair_abx = NULL
-    cdef double* pair_aby = NULL
-    cdef double* pair_abz = NULL
-    cdef double* pair_weight = NULL
+    cdef int p, q, ia, iaux, ipair, npair
+    cdef double abx, aby, abz, value
     cdef cnp.ndarray[double, ndim=3] tensor
     cdef int64_t[:, ::1] shells_v = shells
     cdef double[:, ::1] left_origins_v = left_origins
@@ -3436,97 +3451,48 @@ cpdef compute_short_range_three_center_tensor_pair_outer_masked(
     if aux_pair_mask.shape[0] != naux or aux_pair_mask.shape[1] != nao or aux_pair_mask.shape[2] != nao:
         raise ValueError("aux_pair_mask must have shape (naux, nao, nao).")
 
-    for p in range(nao):
-        for q in range(nao):
-            max_pair_prims = max(max_pair_prims, <int>(nprim[p] * nprim[q]))
-    max_pair_prims = max(max_pair_prims, 1)
-
-    pair_a = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_b = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_p = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_px = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_py = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_pz = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_abx = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_aby = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_abz = <double*>malloc(max_pair_prims * sizeof(double))
-    pair_weight = <double*>malloc(max_pair_prims * sizeof(double))
-    if (
-        pair_a == NULL or pair_b == NULL or pair_p == NULL
-        or pair_px == NULL or pair_py == NULL or pair_pz == NULL
-        or pair_abx == NULL or pair_aby == NULL or pair_abz == NULL
-        or pair_weight == NULL
-    ):
-        free(pair_a); free(pair_b); free(pair_p); free(pair_px); free(pair_py)
-        free(pair_pz); free(pair_abx); free(pair_aby); free(pair_abz); free(pair_weight)
-        raise MemoryError("could not allocate AO-pair primitive buffers")
-
     tensor = np.zeros((naux, nao, nao), dtype=np.float64)
     tensor_v = tensor
-    try:
-        with nogil:
-            for p in range(nao):
-                for q in range(nao):
-                    if pair_mask_v[p, q] == 0:
+    cdef _PrimitivePairs pairs = _PrimitivePairs(_pair_capacity(exps.shape[1]), weighted=True)
+    with nogil:
+        for p in range(nao):
+            for q in range(nao):
+                if pair_mask_v[p, q] == 0:
+                    continue
+                npair = precompute_primitive_pair_data(
+                    p, q, left_origins_v, right_origins_v, exps_v, weights_v, nprim_v, pairs,
+                )
+                abx = left_origins_v[p, 0] - right_origins_v[q, 0]
+                aby = left_origins_v[p, 1] - right_origins_v[q, 1]
+                abz = left_origins_v[p, 2] - right_origins_v[q, 2]
+                for iaux in range(naux):
+                    if aux_pair_mask_v[iaux, p, q] == 0:
                         continue
-                    npair = 0
-                    for ip in range(nprim_v[p]):
-                        for iq in range(nprim_v[q]):
-                            ao_a = exps_v[p, ip]
-                            ao_b = exps_v[q, iq]
-                            ao_p = ao_a + ao_b
-                            pair_a[npair] = ao_a
-                            pair_b[npair] = ao_b
-                            pair_p[npair] = ao_p
-                            pair_px[npair] = (
-                                ao_a * left_origins_v[p, 0]
-                                + ao_b * right_origins_v[q, 0]
-                            ) / ao_p
-                            pair_py[npair] = (
-                                ao_a * left_origins_v[p, 1]
-                                + ao_b * right_origins_v[q, 1]
-                            ) / ao_p
-                            pair_pz[npair] = (
-                                ao_a * left_origins_v[p, 2]
-                                + ao_b * right_origins_v[q, 2]
-                            ) / ao_p
-                            pair_abx[npair] = left_origins_v[p, 0] - right_origins_v[q, 0]
-                            pair_aby[npair] = left_origins_v[p, 1] - right_origins_v[q, 1]
-                            pair_abz[npair] = left_origins_v[p, 2] - right_origins_v[q, 2]
-                            pair_weight[npair] = weights_v[p, ip] * weights_v[q, iq]
-                            npair += 1
-
-                    for iaux in range(naux):
-                        if aux_pair_mask_v[iaux, p, q] == 0:
-                            continue
-                        value = 0.0
-                        for ipair in range(npair):
-                            for ia in range(aux_nprim_v[iaux]):
-                                value += (
-                                    pair_weight[ipair]
-                                    * aux_weights_v[iaux, ia]
-                                    * primitive_short_range_three_center_precomputed(
-                                        pair_a[ipair],
-                                        pair_b[ipair],
-                                        pair_p[ipair],
-                                        pair_px[ipair],
-                                        pair_py[ipair],
-                                        pair_pz[ipair],
-                                        pair_abx[ipair],
-                                        pair_aby[ipair],
-                                        pair_abz[ipair],
-                                        <int>shells_v[p, 0], <int>shells_v[p, 1], <int>shells_v[p, 2],
-                                        <int>shells_v[q, 0], <int>shells_v[q, 1], <int>shells_v[q, 2],
-                                        aux_exps_v[iaux, ia],
-                                        <int>aux_shells_v[iaux, 0], <int>aux_shells_v[iaux, 1], <int>aux_shells_v[iaux, 2],
-                                        aux_origins_v[iaux, 0], aux_origins_v[iaux, 1], aux_origins_v[iaux, 2],
-                                        eta,
-                                    )
+                    value = 0.0
+                    for ipair in range(npair):
+                        for ia in range(aux_nprim_v[iaux]):
+                            value += (
+                                pairs.w[ipair]
+                                * aux_weights_v[iaux, ia]
+                                * primitive_short_range_three_center_precomputed(
+                                    pairs.a[ipair],
+                                    pairs.b[ipair],
+                                    pairs.p[ipair],
+                                    pairs.px[ipair],
+                                    pairs.py[ipair],
+                                    pairs.pz[ipair],
+                                    abx,
+                                    aby,
+                                    abz,
+                                    <int>shells_v[p, 0], <int>shells_v[p, 1], <int>shells_v[p, 2],
+                                    <int>shells_v[q, 0], <int>shells_v[q, 1], <int>shells_v[q, 2],
+                                    aux_exps_v[iaux, ia],
+                                    <int>aux_shells_v[iaux, 0], <int>aux_shells_v[iaux, 1], <int>aux_shells_v[iaux, 2],
+                                    aux_origins_v[iaux, 0], aux_origins_v[iaux, 1], aux_origins_v[iaux, 2],
+                                    eta,
                                 )
-                        tensor_v[iaux, p, q] = value
-    finally:
-        free(pair_a); free(pair_b); free(pair_p); free(pair_px); free(pair_py)
-        free(pair_pz); free(pair_abx); free(pair_aby); free(pair_abz); free(pair_weight)
+                            )
+                    tensor_v[iaux, p, q] = value
     return tensor
 
 
@@ -3778,21 +3744,10 @@ cpdef compute_short_range_three_center_tensor_shell_blocked_masked(
     cdef int naux = aux_shells.shape[0]
     cdef int nshell = shell_starts.shape[0]
     cdef int naux_shell = aux_shell_starts.shape[0]
-    cdef int max_prim = exps.shape[1]
-    cdef int pair_cap = max_prim * max_prim
+    cdef int pair_cap = _pair_capacity(exps.shape[1])
     cdef cnp.ndarray[double, ndim=3] tensor
     cdef int ish, jsh, ash, p0, p1, q0, q1, a0, a1
     cdef int p, q, a, direct_done
-    cdef int* shell_pair_n
-    cdef double* shell_pair_a
-    cdef double* shell_pair_b
-    cdef double* shell_pair_p
-    cdef double* shell_pair_px
-    cdef double* shell_pair_py
-    cdef double* shell_pair_pz
-    cdef double* direct_vrr_table
-    cdef double* direct_lr_vrr_table
-    cdef size_t pair_storage_size
     cdef size_t pq_offset
     cdef int pq_pair_idx
     cdef int npq
@@ -3831,30 +3786,15 @@ cpdef compute_short_range_three_center_tensor_shell_blocked_masked(
     if aux_pair_mask.shape[0] != naux or aux_pair_mask.shape[1] != nao or aux_pair_mask.shape[2] != nao:
         raise ValueError("aux_pair_mask must have shape (naux, nao, nao).")
 
-    pair_storage_size = <size_t>nshell * <size_t>nshell * <size_t>pair_cap
-    shell_pair_n = <int*>malloc(nshell * nshell * sizeof(int))
-    shell_pair_a = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_b = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_p = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_px = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_py = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_pz = <double*>malloc(pair_storage_size * sizeof(double))
-    direct_vrr_table = <double*>malloc(direct_vrr_table_cap * sizeof(double))
-    direct_lr_vrr_table = <double*>malloc(direct_vrr_table_cap * sizeof(double))
-    if (
-        shell_pair_n == NULL or shell_pair_a == NULL or shell_pair_b == NULL
-        or shell_pair_p == NULL or shell_pair_px == NULL or shell_pair_py == NULL
-        or shell_pair_pz == NULL or direct_vrr_table == NULL
-        or direct_lr_vrr_table == NULL
-    ):
-        free(shell_pair_n)
-        free(shell_pair_a); free(shell_pair_b); free(shell_pair_p)
-        free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-        free(direct_vrr_table); free(direct_lr_vrr_table)
-        raise MemoryError("Could not allocate short-range shell-block scratch arrays.")
-
     tensor = np.zeros((naux, nao, nao), dtype=np.float64)
     tensor_v = tensor
+
+    cdef Py_ssize_t npairs = _pair_capacity(nshell)
+    cdef int[::1] shell_pair_n = np.empty(npairs, dtype=np.intc)
+    cdef _PrimitivePairs pairs = _PrimitivePairs(npairs * pair_cap)
+    cdef double[::1] direct_vrr_table = np.empty(direct_vrr_table_cap)
+    cdef double[::1] direct_lr_vrr_table = np.empty(direct_vrr_table_cap)
+
     with nogil:
         for ish in range(nshell):
             p0 = <int>shell_starts_v[ish]
@@ -3872,12 +3812,12 @@ cpdef compute_short_range_three_center_tensor_shell_blocked_masked(
                         right_origins_v,
                         exps_v,
                         nprim_v,
-                        shell_pair_a + pq_offset,
-                        shell_pair_b + pq_offset,
-                        shell_pair_p + pq_offset,
-                        shell_pair_px + pq_offset,
-                        shell_pair_py + pq_offset,
-                        shell_pair_pz + pq_offset,
+                        pairs.a + pq_offset,
+                        pairs.b + pq_offset,
+                        pairs.p + pq_offset,
+                        pairs.px + pq_offset,
+                        pairs.py + pq_offset,
+                        pairs.pz + pq_offset,
                     )
                 else:
                     shell_pair_n[pq_pair_idx] = 0
@@ -3928,16 +3868,16 @@ cpdef compute_short_range_three_center_tensor_shell_blocked_masked(
                         q1,
                         a0,
                         a1,
-                        shell_pair_a + pq_offset,
-                        shell_pair_b + pq_offset,
-                        shell_pair_p + pq_offset,
-                        shell_pair_px + pq_offset,
-                        shell_pair_py + pq_offset,
-                        shell_pair_pz + pq_offset,
+                        pairs.a + pq_offset,
+                        pairs.b + pq_offset,
+                        pairs.p + pq_offset,
+                        pairs.px + pq_offset,
+                        pairs.py + pq_offset,
+                        pairs.pz + pq_offset,
                         npq,
                         eta,
-                        direct_vrr_table,
-                        direct_lr_vrr_table,
+                        &direct_vrr_table[0],
+                        &direct_lr_vrr_table[0],
                         direct_vrr_table_cap,
                     )
                     if direct_done == 0:
@@ -3963,10 +3903,6 @@ cpdef compute_short_range_three_center_tensor_shell_blocked_masked(
                                     )
                                     tensor_v[a, p, q] = value
 
-    free(shell_pair_n)
-    free(shell_pair_a); free(shell_pair_b); free(shell_pair_p)
-    free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-    free(direct_vrr_table); free(direct_lr_vrr_table)
     return tensor
 
 
@@ -4354,21 +4290,9 @@ cpdef compute_short_range_three_center_bloch_shell_blocked_group_masked(
     cdef int nbloch = phase_real.shape[1]
     cdef int nshell = shell_starts.shape[0]
     cdef int naux_shell = aux_shell_starts.shape[0]
-    cdef int max_prim = exps.shape[1]
-    cdef int pair_cap = max_prim * max_prim
+    cdef int pair_cap = _pair_capacity(exps.shape[1])
     cdef int ish, jsh, ash, p0, p1, q0, q1, a0, a1
     cdef int p, q, a, b, task, direct_done
-    cdef int* shell_pair_n
-    cdef double* shell_pair_a
-    cdef double* shell_pair_b
-    cdef double* shell_pair_p
-    cdef double* shell_pair_px
-    cdef double* shell_pair_py
-    cdef double* shell_pair_pz
-    cdef double* direct_vrr_table
-    cdef double* direct_lr_vrr_table
-    cdef int* active_tasks
-    cdef size_t pair_storage_size
     cdef size_t pq_offset
     cdef int pq_pair_idx
     cdef int npq
@@ -4455,30 +4379,6 @@ cpdef compute_short_range_three_center_bloch_shell_blocked_group_masked(
     direct_bins_v = direct_bins_array
     mirror_bins_v = mirror_bins_array
 
-    pair_storage_size = <size_t>nshell * <size_t>nshell * <size_t>pair_cap
-    shell_pair_n = <int*>malloc(nshell * nshell * sizeof(int))
-    shell_pair_a = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_b = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_p = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_px = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_py = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_pz = <double*>malloc(pair_storage_size * sizeof(double))
-    direct_vrr_table = <double*>malloc(direct_vrr_table_cap * sizeof(double))
-    direct_lr_vrr_table = <double*>malloc(direct_vrr_table_cap * sizeof(double))
-    active_tasks = <int*>malloc(ntask * sizeof(int))
-    if (
-        shell_pair_n == NULL or shell_pair_a == NULL or shell_pair_b == NULL
-        or shell_pair_p == NULL or shell_pair_px == NULL or shell_pair_py == NULL
-        or shell_pair_pz == NULL or direct_vrr_table == NULL
-        or direct_lr_vrr_table == NULL or active_tasks == NULL
-    ):
-        free(shell_pair_n)
-        free(shell_pair_a); free(shell_pair_b); free(shell_pair_p)
-        free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-        free(direct_vrr_table); free(direct_lr_vrr_table)
-        free(active_tasks)
-        raise MemoryError("Could not allocate grouped short-range scratch arrays.")
-
     if folded_mode:
         if output_real is None:
             raise ValueError("output_real is required for folded accumulation.")
@@ -4542,6 +4442,13 @@ cpdef compute_short_range_three_center_bloch_shell_blocked_group_masked(
     out_real_v = out_real
     out_imag_v = out_imag
 
+    cdef Py_ssize_t npairs = _pair_capacity(nshell)
+    cdef int[::1] shell_pair_n = np.empty(npairs, dtype=np.intc)
+    cdef _PrimitivePairs pairs = _PrimitivePairs(npairs * pair_cap)
+    cdef double[::1] direct_vrr_table = np.empty(direct_vrr_table_cap)
+    cdef double[::1] direct_lr_vrr_table = np.empty(direct_vrr_table_cap)
+    cdef int[::1] active_tasks = np.empty(max(1, ntask), dtype=np.intc)
+
     with nogil:
         for ish in range(nshell):
             p0 = <int>shell_starts_v[ish]
@@ -4559,12 +4466,12 @@ cpdef compute_short_range_three_center_bloch_shell_blocked_group_masked(
                         right_origins_v,
                         exps_v,
                         nprim_v,
-                        shell_pair_a + pq_offset,
-                        shell_pair_b + pq_offset,
-                        shell_pair_p + pq_offset,
-                        shell_pair_px + pq_offset,
-                        shell_pair_py + pq_offset,
-                        shell_pair_pz + pq_offset,
+                        pairs.a + pq_offset,
+                        pairs.b + pq_offset,
+                        pairs.p + pq_offset,
+                        pairs.px + pq_offset,
+                        pairs.py + pq_offset,
+                        pairs.pz + pq_offset,
                     )
                 else:
                     shell_pair_n[pq_pair_idx] = 0
@@ -4625,21 +4532,21 @@ cpdef compute_short_range_three_center_bloch_shell_blocked_group_masked(
                         q1,
                         a0,
                         a1,
-                        shell_pair_a + pq_offset,
-                        shell_pair_b + pq_offset,
-                        shell_pair_p + pq_offset,
-                        shell_pair_px + pq_offset,
-                        shell_pair_py + pq_offset,
-                        shell_pair_pz + pq_offset,
+                        pairs.a + pq_offset,
+                        pairs.b + pq_offset,
+                        pairs.p + pq_offset,
+                        pairs.px + pq_offset,
+                        pairs.py + pq_offset,
+                        pairs.pz + pq_offset,
                         npq,
                         eta,
                         primitive_exp_cutoff,
                         &primitive_candidates,
                         &primitive_skips,
-                        direct_vrr_table,
-                        direct_lr_vrr_table,
+                        &direct_vrr_table[0],
+                        &direct_lr_vrr_table[0],
                         direct_vrr_table_cap,
-                        active_tasks,
+                        &active_tasks[0],
                         &shell_task_skips,
                     )
                     if direct_done == 0:
@@ -4709,11 +4616,6 @@ cpdef compute_short_range_three_center_bloch_shell_blocked_group_masked(
                                                 &out_imag_v[a, p, q, 0],
                                             )
 
-    free(shell_pair_n)
-    free(shell_pair_a); free(shell_pair_b); free(shell_pair_p)
-    free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-    free(direct_vrr_table); free(direct_lr_vrr_table)
-    free(active_tasks)
     return (
         out_real,
         out_imag,
@@ -5165,8 +5067,7 @@ cpdef compute_ri_j3_packed_range_shell_blocked(
     cdef int naux = aux_shells.shape[0]
     cdef int nshell = shell_starts.shape[0]
     cdef int naux_shell = aux_shell_starts.shape[0]
-    cdef int max_prim = exps.shape[1]
-    cdef int pair_cap = max_prim * max_prim
+    cdef int pair_cap = _pair_capacity(exps.shape[1])
     cdef int npair = nao * (nao + 1) // 2
     cdef int nblock
     cdef cnp.ndarray[double, ndim=2] j3
@@ -5175,15 +5076,6 @@ cpdef compute_ri_j3_packed_range_shell_blocked(
     cdef int64_t computed = 0
     cdef int64_t skipped = 0
     cdef double pair_bound, value
-    cdef int* shell_pair_n
-    cdef double* shell_pair_a
-    cdef double* shell_pair_b
-    cdef double* shell_pair_p
-    cdef double* shell_pair_px
-    cdef double* shell_pair_py
-    cdef double* shell_pair_pz
-    cdef double* direct_vrr_table
-    cdef size_t pair_storage_size
     cdef size_t pq_offset
     cdef int pq_pair_idx
     cdef size_t direct_vrr_table_cap = (
@@ -5213,27 +5105,14 @@ cpdef compute_ri_j3_packed_range_shell_blocked(
 
     if aux_start < 0 or aux_stop < aux_start or aux_stop > naux:
         raise ValueError("Invalid auxiliary range for RI tensor build.")
-    pair_storage_size = <size_t>nshell * <size_t>nshell * <size_t>pair_cap
-    shell_pair_n = <int*>malloc(nshell * nshell * sizeof(int))
-    shell_pair_a = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_b = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_p = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_px = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_py = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_pz = <double*>malloc(pair_storage_size * sizeof(double))
-    if shell_pair_n == NULL or shell_pair_a == NULL or shell_pair_b == NULL or shell_pair_p == NULL or shell_pair_px == NULL or shell_pair_py == NULL or shell_pair_pz == NULL:
-        free(shell_pair_n)
-        free(shell_pair_a); free(shell_pair_b); free(shell_pair_p); free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-        raise MemoryError("Could not allocate shell-pair scratch arrays.")
-    direct_vrr_table = <double*>malloc(direct_vrr_table_cap * sizeof(double))
-    if direct_vrr_table == NULL:
-        free(shell_pair_n)
-        free(shell_pair_a); free(shell_pair_b); free(shell_pair_p); free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-        raise MemoryError("Could not allocate VRR scratch table.")
-
     nblock = aux_stop - aux_start
     j3 = np.zeros((nblock, npair), dtype=np.float64)
     j3_v = j3
+
+    cdef Py_ssize_t npairs = _pair_capacity(nshell)
+    cdef int[::1] shell_pair_n = np.empty(npairs, dtype=np.intc)
+    cdef _PrimitivePairs pairs = _PrimitivePairs(npairs * pair_cap)
+    cdef double[::1] direct_vrr_table = np.empty(direct_vrr_table_cap)
 
     with nogil:
         for ish in range(nshell):
@@ -5250,12 +5129,12 @@ cpdef compute_ri_j3_packed_range_shell_blocked(
                     origins_v,
                     exps_v,
                     nprim_v,
-                    shell_pair_a + pq_offset,
-                    shell_pair_b + pq_offset,
-                    shell_pair_p + pq_offset,
-                    shell_pair_px + pq_offset,
-                    shell_pair_py + pq_offset,
-                    shell_pair_pz + pq_offset,
+                    pairs.a + pq_offset,
+                    pairs.b + pq_offset,
+                    pairs.p + pq_offset,
+                    pairs.px + pq_offset,
+                    pairs.py + pq_offset,
+                    pairs.pz + pq_offset,
                 )
 
         for ash in range(naux_shell):
@@ -5294,14 +5173,14 @@ cpdef compute_ri_j3_packed_range_shell_blocked(
                         q1,
                         a0,
                         a1,
-                        shell_pair_a + pq_offset,
-                        shell_pair_b + pq_offset,
-                        shell_pair_p + pq_offset,
-                        shell_pair_px + pq_offset,
-                        shell_pair_py + pq_offset,
-                        shell_pair_pz + pq_offset,
+                        pairs.a + pq_offset,
+                        pairs.b + pq_offset,
+                        pairs.p + pq_offset,
+                        pairs.px + pq_offset,
+                        pairs.py + pq_offset,
+                        pairs.pz + pq_offset,
                         npq,
-                        direct_vrr_table,
+                        &direct_vrr_table[0],
                         direct_vrr_table_cap,
                     )
                     if direct_done == 0:
@@ -5332,9 +5211,6 @@ cpdef compute_ri_j3_packed_range_shell_blocked(
                     else:
                         computed += 1
 
-    free(shell_pair_n)
-    free(shell_pair_a); free(shell_pair_b); free(shell_pair_p); free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-    free(direct_vrr_table)
     return j3, int(computed), int(skipped)
 
 
@@ -5378,7 +5254,6 @@ cpdef compute_ri_j3_packed_range_shell_blocked_cached(
     cdef int64_t computed = 0
     cdef int64_t skipped = 0
     cdef double pair_bound, value
-    cdef double* direct_vrr_table
     cdef int pq_pair_idx
     cdef int npq
     cdef size_t direct_vrr_table_cap = (
@@ -5417,14 +5292,11 @@ cpdef compute_ri_j3_packed_range_shell_blocked_cached(
     if shell_pair_n.shape[0] < nshell * nshell:
         raise ValueError("Invalid shell-pair cache size.")
 
-    direct_vrr_table = <double*>malloc(direct_vrr_table_cap * sizeof(double))
-    if direct_vrr_table == NULL:
-        raise MemoryError("Could not allocate VRR scratch table.")
-
     nblock = aux_stop - aux_start
     j3 = np.zeros((nblock, npair), dtype=np.float64)
     j3_v = j3
 
+    cdef double[::1] direct_vrr_table = np.empty(direct_vrr_table_cap)
     with nogil:
         for ash in range(naux_shell):
             a0 = <int>aux_shell_starts_v[ash]
@@ -5468,7 +5340,7 @@ cpdef compute_ri_j3_packed_range_shell_blocked_cached(
                         &shell_pair_py_v[pq_pair_idx, 0],
                         &shell_pair_pz_v[pq_pair_idx, 0],
                         npq,
-                        direct_vrr_table,
+                        &direct_vrr_table[0],
                         direct_vrr_table_cap,
                     )
                     if direct_done == 0:
@@ -5499,7 +5371,6 @@ cpdef compute_ri_j3_packed_range_shell_blocked_cached(
                     else:
                         computed += 1
 
-    free(direct_vrr_table)
     return j3, int(computed), int(skipped)
 
 
@@ -5522,8 +5393,7 @@ cpdef compute_ri_j3_packed_range_pair_outer(
 ):
     cdef int nao = shells.shape[0]
     cdef int naux = aux_shells.shape[0]
-    cdef int max_prim = exps.shape[1]
-    cdef int pair_cap = max_prim * max_prim
+    cdef int pair_cap = _pair_capacity(exps.shape[1])
     cdef int npair = nao * (nao + 1) // 2
     cdef int nblock
     cdef cnp.ndarray[double, ndim=2] j3
@@ -5534,13 +5404,6 @@ cpdef compute_ri_j3_packed_range_pair_outer(
     cdef double value, pair_bound
     cdef double Ax, Ay, Az, Bx, By, Bz, Cx, Cy, Cz
     cdef double abx, aby, abz
-    cdef double* pq_a = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_b = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_p = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_px = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_py = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_pz = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_w = <double*>malloc(pair_cap * sizeof(double))
     cdef int64_t[:, ::1] shells_v = shells
     cdef double[:, ::1] origins_v = origins
     cdef double[:, ::1] exps_v = exps
@@ -5557,13 +5420,11 @@ cpdef compute_ri_j3_packed_range_pair_outer(
 
     if aux_start < 0 or aux_stop < aux_start or aux_stop > naux:
         raise ValueError("Invalid auxiliary range for RI tensor build.")
-    if pq_a == NULL or pq_b == NULL or pq_p == NULL or pq_px == NULL or pq_py == NULL or pq_pz == NULL or pq_w == NULL:
-        free(pq_a); free(pq_b); free(pq_p); free(pq_px); free(pq_py); free(pq_pz); free(pq_w)
-        raise MemoryError("Could not allocate primitive-pair scratch arrays.")
-
     nblock = aux_stop - aux_start
     j3 = np.zeros((nblock, npair), dtype=np.float64)
     j3_v = j3
+
+    cdef _PrimitivePairs pq = _PrimitivePairs(pair_cap, weighted=True)
 
     with nogil:
         pair = 0
@@ -5576,8 +5437,7 @@ cpdef compute_ri_j3_packed_range_pair_outer(
                 l2 = <int>shells_v[q, 0]; m2 = <int>shells_v[q, 1]; n2 = <int>shells_v[q, 2]
                 abx = Ax - Bx; aby = Ay - By; abz = Az - Bz
                 npq = precompute_primitive_pair_data(
-                    p, q, shells_v, origins_v, exps_v, weights_v, nprim_v,
-                    pq_a, pq_b, pq_p, pq_px, pq_py, pq_pz, pq_w,
+                    p, q, origins_v, origins_v, exps_v, weights_v, nprim_v, pq,
                 )
                 for a in range(aux_start, aux_stop):
                     if screen_tol > 0.0 and pair_bound * aux_diag_v[a] < screen_tol:
@@ -5589,10 +5449,10 @@ cpdef compute_ri_j3_packed_range_pair_outer(
                     for ij in range(npq):
                         for ia in range(aux_nprim_v[a]):
                             value += (
-                                pq_w[ij]
+                                pq.w[ij]
                                 * aux_weights_v[a, ia]
                                 * primitive_three_center_precomputed(
-                                    pq_a[ij], pq_b[ij], pq_p[ij], pq_px[ij], pq_py[ij], pq_pz[ij], abx, aby, abz,
+                                    pq.a[ij], pq.b[ij], pq.p[ij], pq.px[ij], pq.py[ij], pq.pz[ij], abx, aby, abz,
                                     l1, m1, n1, l2, m2, n2,
                                     aux_exps_v[a, ia], l3, m3, n3, Cx, Cy, Cz,
                                 )
@@ -5602,7 +5462,6 @@ cpdef compute_ri_j3_packed_range_pair_outer(
                     computed += 1
                 pair += 1
 
-    free(pq_a); free(pq_b); free(pq_p); free(pq_px); free(pq_py); free(pq_pz); free(pq_w)
     return j3, int(computed), int(skipped)
 
 
@@ -5616,8 +5475,7 @@ cpdef compute_dense_eri(
     double screen_tol=0.0,
 ):
     cdef int nao = shells.shape[0]
-    cdef int max_prim = exps.shape[1]
-    cdef int pair_cap = max_prim * max_prim
+    cdef int pair_cap = _pair_capacity(exps.shape[1])
     cdef cnp.ndarray[double, ndim=4] eri = np.zeros((nao, nao, nao, nao), dtype=np.float64)
     cdef int64_t computed = 0
     cdef int64_t skipped = 0
@@ -5627,21 +5485,6 @@ cpdef compute_dense_eri(
     cdef double Ax, Ay, Az, Bx, By, Bz, Cx, Cy, Cz, Dx, Dy, Dz
     cdef int l1, m1, n1, l2, m2, n2, l3, m3, n3, l4, m4, n4
     cdef double abx, aby, abz, cdx, cdy, cdz
-    cdef double* pq_a = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_b = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_p = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_px = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_py = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_pz = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* pq_w = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* rs_a = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* rs_b = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* rs_p = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* rs_px = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* rs_py = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* rs_pz = <double*>malloc(pair_cap * sizeof(double))
-    cdef double* rs_w = <double*>malloc(pair_cap * sizeof(double))
-
     cdef int64_t[:, ::1] shells_v = shells
     cdef double[:, ::1] origins_v = origins
     cdef double[:, ::1] exps_v = exps
@@ -5650,17 +5493,14 @@ cpdef compute_dense_eri(
     cdef double[:, ::1] pair_bounds_v = pair_bounds
     cdef double[:, :, :, ::1] eri_v = eri
 
-    if pq_a == NULL or pq_b == NULL or pq_p == NULL or pq_px == NULL or pq_py == NULL or pq_pz == NULL or pq_w == NULL or rs_a == NULL or rs_b == NULL or rs_p == NULL or rs_px == NULL or rs_py == NULL or rs_pz == NULL or rs_w == NULL:
-        free(pq_a); free(pq_b); free(pq_p); free(pq_px); free(pq_py); free(pq_pz); free(pq_w)
-        free(rs_a); free(rs_b); free(rs_p); free(rs_px); free(rs_py); free(rs_pz); free(rs_w)
-        return eri, 0, 0
+    cdef _PrimitivePairs pq = _PrimitivePairs(pair_cap, weighted=True)
+    cdef _PrimitivePairs rs = _PrimitivePairs(pair_cap, weighted=True)
 
     for p in range(nao):
         for q in range(p + 1):
             bound_pq = pair_bounds_v[p, q]
             npq = precompute_primitive_pair_data(
-                p, q, shells_v, origins_v, exps_v, weights_v, nprim_v,
-                pq_a, pq_b, pq_p, pq_px, pq_py, pq_pz, pq_w,
+                p, q, origins_v, origins_v, exps_v, weights_v, nprim_v, pq,
             )
             Ax = origins_v[p, 0]; Ay = origins_v[p, 1]; Az = origins_v[p, 2]
             Bx = origins_v[q, 0]; By = origins_v[q, 1]; Bz = origins_v[q, 2]
@@ -5675,8 +5515,7 @@ cpdef compute_dense_eri(
                         continue
 
                     nrs = precompute_primitive_pair_data(
-                        r, s, shells_v, origins_v, exps_v, weights_v, nprim_v,
-                        rs_a, rs_b, rs_p, rs_px, rs_py, rs_pz, rs_w,
+                        r, s, origins_v, origins_v, exps_v, weights_v, nprim_v, rs,
                     )
                     Cx = origins_v[r, 0]; Cy = origins_v[r, 1]; Cz = origins_v[r, 2]
                     Dx = origins_v[s, 0]; Dy = origins_v[s, 1]; Dz = origins_v[s, 2]
@@ -5688,11 +5527,11 @@ cpdef compute_dense_eri(
                     for ij in range(npq):
                         for kl in range(nrs):
                             value += (
-                                pq_w[ij] * rs_w[kl]
+                                pq.w[ij] * rs.w[kl]
                                 * primitive_eri_precomputed(
-                                    pq_a[ij], pq_b[ij], pq_p[ij], pq_px[ij], pq_py[ij], pq_pz[ij], abx, aby, abz,
+                                    pq.a[ij], pq.b[ij], pq.p[ij], pq.px[ij], pq.py[ij], pq.pz[ij], abx, aby, abz,
                                     l1, m1, n1, l2, m2, n2,
-                                    rs_a[kl], rs_b[kl], rs_p[kl], rs_px[kl], rs_py[kl], rs_pz[kl], cdx, cdy, cdz,
+                                    rs.a[kl], rs.b[kl], rs.p[kl], rs.px[kl], rs.py[kl], rs.pz[kl], cdx, cdy, cdz,
                                     l3, m3, n3, l4, m4, n4,
                                 )
                             )
@@ -5711,8 +5550,6 @@ cpdef compute_dense_eri(
                     eri_v[s, r, q, p] = value
                     computed += 1
 
-    free(pq_a); free(pq_b); free(pq_p); free(pq_px); free(pq_py); free(pq_pz); free(pq_w)
-    free(rs_a); free(rs_b); free(rs_p); free(rs_px); free(rs_py); free(rs_pz); free(rs_w)
     return eri, int(computed), int(skipped)
 
 
@@ -6039,22 +5876,12 @@ cpdef compute_dense_eri_blocked(
     cdef int p0, p1, q0, q1, r0, r1, s0, s1
     cdef int ip, iq, ir, is_
     cdef int np_, nq_, nr_, ns_, lsh_max
-    cdef int max_prim = exps.shape[1]
-    cdef int pair_cap = max_prim * max_prim
+    cdef int pair_cap = _pair_capacity(exps.shape[1])
     cdef int pair_idx, pq_pair_idx, rs_pair_idx, direct_done
     cdef int64_t computed = 0
     cdef int64_t skipped = 0
     cdef double bound_pq, bound_rs, value
-    cdef double* shell_pair_bounds
-    cdef int* shell_pair_n
-    cdef double* shell_pair_a
-    cdef double* shell_pair_b
-    cdef double* shell_pair_p
-    cdef double* shell_pair_px
-    cdef double* shell_pair_py
-    cdef double* shell_pair_pz
-    cdef double* direct_vrr_table
-    cdef size_t pq_offset, rs_offset, pair_storage_size
+    cdef size_t pq_offset, rs_offset
     cdef size_t direct_vrr_table_cap = (
         <size_t>(OS_VRR_PAIR_MAX_L + 1) * <size_t>(OS_VRR_PAIR_MAX_L + 1)
         * <size_t>(OS_VRR_PAIR_MAX_L + 1) * <size_t>(OS_VRR_PAIR_MAX_L + 1)
@@ -6072,21 +5899,11 @@ cpdef compute_dense_eri_blocked(
     cdef double[:, :, :, ::1] eri_v = eri
     cdef double[:, :, :, ::1] block_v
 
-    shell_pair_bounds = <double*>malloc(nshell * nshell * sizeof(double))
-    shell_pair_n = <int*>malloc(nshell * nshell * sizeof(int))
-    pair_storage_size = <size_t>nshell * <size_t>nshell * <size_t>pair_cap
-    shell_pair_a = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_b = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_p = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_px = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_py = <double*>malloc(pair_storage_size * sizeof(double))
-    shell_pair_pz = <double*>malloc(pair_storage_size * sizeof(double))
-    direct_vrr_table = <double*>malloc(direct_vrr_table_cap * sizeof(double))
-    if shell_pair_bounds == NULL or shell_pair_n == NULL or shell_pair_a == NULL or shell_pair_b == NULL or shell_pair_p == NULL or shell_pair_px == NULL or shell_pair_py == NULL or shell_pair_pz == NULL or direct_vrr_table == NULL:
-        free(shell_pair_bounds); free(shell_pair_n)
-        free(shell_pair_a); free(shell_pair_b); free(shell_pair_p); free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-        free(direct_vrr_table)
-        return eri, 0, 0
+    cdef Py_ssize_t npairs = _pair_capacity(nshell)
+    cdef double[::1] shell_pair_bounds = np.empty(npairs)
+    cdef int[::1] shell_pair_n = np.empty(npairs, dtype=np.intc)
+    cdef _PrimitivePairs pairs = _PrimitivePairs(npairs * pair_cap)
+    cdef double[::1] direct_vrr_table = np.empty(direct_vrr_table_cap)
 
     for ish in range(nshell):
         p0 = <int>shell_starts_v[ish]
@@ -6108,12 +5925,12 @@ cpdef compute_dense_eri_blocked(
                 origins_v,
                 exps_v,
                 nprim_v,
-                shell_pair_a + pq_offset,
-                shell_pair_b + pq_offset,
-                shell_pair_p + pq_offset,
-                shell_pair_px + pq_offset,
-                shell_pair_py + pq_offset,
-                shell_pair_pz + pq_offset,
+                pairs.a + pq_offset,
+                pairs.b + pq_offset,
+                pairs.p + pq_offset,
+                pairs.px + pq_offset,
+                pairs.py + pq_offset,
+                pairs.pz + pq_offset,
             )
 
     for ish in range(nshell):
@@ -6160,21 +5977,21 @@ cpdef compute_dense_eri_blocked(
                         s0,
                         s1,
                         pair_cap,
-                        shell_pair_a + pq_offset,
-                        shell_pair_b + pq_offset,
-                        shell_pair_p + pq_offset,
-                        shell_pair_px + pq_offset,
-                        shell_pair_py + pq_offset,
-                        shell_pair_pz + pq_offset,
+                        pairs.a + pq_offset,
+                        pairs.b + pq_offset,
+                        pairs.p + pq_offset,
+                        pairs.px + pq_offset,
+                        pairs.py + pq_offset,
+                        pairs.pz + pq_offset,
                         shell_pair_n[pq_pair_idx],
-                        shell_pair_a + rs_offset,
-                        shell_pair_b + rs_offset,
-                        shell_pair_p + rs_offset,
-                        shell_pair_px + rs_offset,
-                        shell_pair_py + rs_offset,
-                        shell_pair_pz + rs_offset,
+                        pairs.a + rs_offset,
+                        pairs.b + rs_offset,
+                        pairs.p + rs_offset,
+                        pairs.px + rs_offset,
+                        pairs.py + rs_offset,
+                        pairs.pz + rs_offset,
                         shell_pair_n[rs_pair_idx],
-                        direct_vrr_table,
+                        &direct_vrr_table[0],
                         direct_vrr_table_cap,
                     )
                     if direct_done == 0:
@@ -6201,9 +6018,6 @@ cpdef compute_dense_eri_blocked(
                     else:
                         computed += npair_pq * npair_rs
 
-    free(shell_pair_bounds); free(shell_pair_n)
-    free(shell_pair_a); free(shell_pair_b); free(shell_pair_p); free(shell_pair_px); free(shell_pair_py); free(shell_pair_pz)
-    free(direct_vrr_table)
     return eri, int(computed), int(skipped)
 
 
@@ -6311,19 +6125,11 @@ cpdef compute_eri_s8_blocked(
     cdef int64_t computed = 0
     cdef int64_t skipped = 0
     cdef double bound_pq, bound_rs
-    cdef double* shell_pair_bounds
-    cdef int* shell_pair_min
-    cdef int* shell_pair_max
     cdef int pair_pos
-
-    shell_pair_bounds = <double*>malloc(nshell * nshell * sizeof(double))
-    shell_pair_min = <int*>malloc(nshell * nshell * sizeof(int))
-    shell_pair_max = <int*>malloc(nshell * nshell * sizeof(int))
-    if shell_pair_bounds == NULL or shell_pair_min == NULL or shell_pair_max == NULL:
-        free(shell_pair_bounds)
-        free(shell_pair_min)
-        free(shell_pair_max)
-        return eri_s8, 0, 0
+    cdef Py_ssize_t npairs = _pair_capacity(nshell)
+    cdef double[::1] shell_pair_bounds = np.empty(npairs)
+    cdef int[::1] shell_pair_min = np.empty(npairs, dtype=np.intc)
+    cdef int[::1] shell_pair_max = np.empty(npairs, dtype=np.intc)
 
     for ish in range(nshell):
         p0 = <int>shell_starts_v[ish]
@@ -6390,9 +6196,6 @@ cpdef compute_eri_s8_blocked(
                                     eri_v[pair_pair_index(ij, kl)] = block[ip, iq, ir, is_]
                                     computed += 1
 
-    free(shell_pair_bounds)
-    free(shell_pair_min)
-    free(shell_pair_max)
     return eri_s8, int(computed), int(skipped)
 
 
@@ -6461,8 +6264,7 @@ cpdef compute_cartesian_shell_quartet_block(
     cdef int* dxc
     cdef int* dyc
     cdef int* dzc
-    cdef int max_prim = exps.shape[1]
-    cdef int pair_cap = max_prim * max_prim
+    cdef int pair_cap = _pair_capacity(exps.shape[1])
     cdef int ao_p, ao_q, ao_r, ao_s
     cdef int max_a_l, max_c_l, max_m_l, use_vrr_hrr
     cdef size_t vrr_table_size
@@ -6510,7 +6312,7 @@ cpdef compute_cartesian_shell_quartet_block(
         free(pq_a); free(pq_b); free(pq_p); free(pq_px); free(pq_py); free(pq_pz)
         free(rs_a); free(rs_b); free(rs_p); free(rs_px); free(rs_py); free(rs_pz)
         free(os_keys); free(os_values); free(os_stack_ang); free(os_stack_m); free(vrr_table)
-        return block
+        raise MemoryError("Could not allocate shell quartet scratch arrays.")
 
     fill_cartesian_components(lA, ax, ay, az)
     fill_cartesian_components(lB, bx, by, bz)
@@ -7307,19 +7109,11 @@ cpdef direct_jk_blocked(
     cdef int cc[8]
     cdef int dd[8]
     cdef double value, bound_pq, bound_rs
-    cdef double* shell_pair_bounds
-    cdef int* shell_pair_min
-    cdef int* shell_pair_max
     cdef int pair_pos
-
-    shell_pair_bounds = <double*>malloc(nshell * nshell * sizeof(double))
-    shell_pair_min = <int*>malloc(nshell * nshell * sizeof(int))
-    shell_pair_max = <int*>malloc(nshell * nshell * sizeof(int))
-    if shell_pair_bounds == NULL or shell_pair_min == NULL or shell_pair_max == NULL:
-        free(shell_pair_bounds)
-        free(shell_pair_min)
-        free(shell_pair_max)
-        return vj, vk
+    cdef Py_ssize_t npairs = _pair_capacity(nshell)
+    cdef double[::1] shell_pair_bounds = np.empty(npairs)
+    cdef int[::1] shell_pair_min = np.empty(npairs, dtype=np.intc)
+    cdef int[::1] shell_pair_max = np.empty(npairs, dtype=np.intc)
 
     for ish in range(nshell):
         p0 = <int>shell_starts_v[ish]
@@ -7409,9 +7203,6 @@ cpdef direct_jk_blocked(
                                     if not direct_perm_seen(aa, bb, cc, dd, nperm, s, r, q, p):
                                         direct_jk_add_perm(vj_v, vk_v, dm_v, value, s, r, q, p)
 
-    free(shell_pair_bounds)
-    free(shell_pair_min)
-    free(shell_pair_max)
     return vj, vk
 
 
