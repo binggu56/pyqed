@@ -258,11 +258,10 @@ cdef inline double primitive_kinetic(
     return term0 + term1 + term2
 
 
-cdef inline double primitive_nuclear_attraction_kernel(
+cdef inline double primitive_nuclear_attraction(
     double a, int l1, int m1, int n1, double Ax, double Ay, double Az,
     double b, int l2, int m2, int n2, double Bx, double By, double Bz,
-    double Cx, double Cy, double Cz,
-    double radial_p
+    double Cx, double Cy, double Cz
 ) noexcept nogil:
     if l1 < 0 or m1 < 0 or n1 < 0 or l2 < 0 or m2 < 0 or n2 < 0:
         return 0.0
@@ -308,23 +307,10 @@ cdef inline double primitive_nuclear_attraction_kernel(
             exy = ex * E_rec(m1, m2, u, aby, a, b, memo_y, m2 + 1, tdim_y)
             for v in range(n1 + n2 + 1):
                 value += exy * E_rec(n1, n2, v, abz, a, b, memo_z, n2 + 1, tdim_z) * R_rec(
-                    t, u, v, 0, radial_p, dx, dy, dz, rpc, memo_r, uy_max + 1, vz_max + 1, nmax
+                    t, u, v, 0, p, dx, dy, dz, rpc, memo_r, uy_max + 1, vz_max + 1, nmax
                 )
     free(memo_x); free(memo_y); free(memo_z); free(memo_r)
     return value * (2.0 * PI / p)
-
-
-cdef inline double primitive_nuclear_attraction(
-    double a, int l1, int m1, int n1, double Ax, double Ay, double Az,
-    double b, int l2, int m2, int n2, double Bx, double By, double Bz,
-    double Cx, double Cy, double Cz
-) noexcept nogil:
-    return primitive_nuclear_attraction_kernel(
-        a, l1, m1, n1, Ax, Ay, Az,
-        b, l2, m2, n2, Bx, By, Bz,
-        Cx, Cy, Cz,
-        a + b,
-    )
 
 
 cdef double E_rec(int i, int j, int t, double Qx, double a, double b, double* memo, int jdim, int tdim) noexcept nogil:
