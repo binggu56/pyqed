@@ -252,17 +252,17 @@ class CASCIWithSolvent(_Solvation):
 
     def run(self, nstates=1, max_cycle=None, **kwargs):
         """
-        Self-consistent CASCI + PCM (PySCF-like).
-
-        - Track one root (with_solvent.state_id, default 0), or an averaged
-          root density if with_solvent.state_average/state_weights is set.
-        - Update solvent using the selected AO density.
-        - Double counting correction uses the selected AO density.
-        - Apply the SAME solvent energy correction shift to all roots
-          (matching PySCF's behavior in the CASCI+solvent wrapper you referenced)
+        Frozen PCM uses the field and offset from the supplied density.
+        Otherwise, update PCM from the selected root or state average and
+        apply the same solvent energy correction to every root.
         """
-        ws = self.with_solvent
         with_solvent = self.with_solvent
+        if with_solvent.frozen:
+            field, shift = with_solvent._frozen_reference()
+            self._run_with_solvent_hcore(nstates=nstates, **kwargs)
+            self.e_tot[:] += shift
+            self.pcm_reference_field = (field, shift)
+            return self
 
         def _dm_mo_for_state(istate):
             # 1) CASSCF：直接用 self.dm1（由 CASSCF.run 保存）
@@ -332,47 +332,8 @@ class CASCIWithSolvent(_Solvation):
                 dm_ao = weight * state_dm if dm_ao is None else dm_ao + weight * state_dm
             return dm_ao, weights
 
-        # # If solvent is frozen: do one CASCI + one correction and return
-        # if with_solvent.frozen:
-        #     super().run(nstates=nstates)
-
-        #     # build tracked-state AO density
-        #     dm_ao = _dm_ao_for_state(with_solvent.state_id)
-
-        #     #counting correction with existing ws.e, 
-        #     if with_solvent.e is not None :
-        #         edup = np.einsum('ij,ji->', ws.v, dm_ao)
-        #         self.e_tot[:] += with_solvent.e - edup
-
-        #     if not with_solvent.frozen:
-        #         with_solvent.e, with_solvent.v = with_solvent.kernel(dm)
-        #     self.converged = True
-
-        #     return self
-
         if max_cycle is None:
-            max_cycle = getattr(ws, "max_cycle", 20)
-
-
-
-        # PySCF default: follow root0 unless user sets state_id
-
-
-        # # cache active-space MO block for AO density back-transform
-        # def _dm_ao_for_state(istate):
-        #     # dm in (ncore+ncas, ncore+ncas) if with_core=True
-        #     dm_mo = self.make_rdm1(istate, with_core=True)
-
-        #     C = self.mo_coeff
-        #     ncore, ncas = self.ncore, self.ncas
-        #     C_act = C[:, :ncore + ncas]               # (nao, ncore+ncas)
-
-        #     # AO density
-        #     dm_ao = C_act @ dm_mo @ C_act.conj().T    
-        #     return dm_ao
-
-
-
+            max_cycle = with_solvent.max_cycle
 
         # Self-consistent solvent cycles
         self.converged = False
@@ -404,9 +365,7 @@ class CASCIWithSolvent(_Solvation):
                 edup = np.einsum('ij,ji->', with_solvent.v, dm_ao)
                 self.e_tot[:] += with_solvent.e - edup
 
-            if not with_solvent.frozen:
-                # print('update solvent dm_ao', dm_ao)
-                with_solvent.e, with_solvent.v = with_solvent.kernel(dm_ao)
+            with_solvent.kernel(dm_ao)
             # 5) convergence check on total energies (all roots)
             e_new = np.array(self.e_tot, copy=True)
 
@@ -461,9 +420,10 @@ class CASSCFWithSolvent(_Solvation):
         self.with_solvent = solvent
 
     def run(self, *args, **kwargs):
-        """Optimize native CASSCF at fixed field, then update PCM from its density."""
+        """Optimize CASSCF at fixed field and update PCM unless frozen."""
         ws = self.with_solvent
         reference = self.mf
+        frozen_reference = ws._frozen_reference() if ws.frozen else None
         for _ in range(1 if ws.frozen else ws.max_cycle):
             field = ws.v
             embedded = copy(reference)
@@ -481,6 +441,12 @@ class CASSCFWithSolvent(_Solvation):
                 super().run(*args, **kwargs)
             finally:
                 self.mf = reference
+
+            if frozen_reference is not None:
+                _, shift = frozen_reference
+                self.e_tot = self.casci.e_tot = np.asarray(self.e_tot) + shift
+                self.pcm_reference_field = frozen_reference
+                return self
 
             weights = ws.state_weights
             if weights is None:
@@ -500,8 +466,6 @@ class CASSCFWithSolvent(_Solvation):
                 shift = float(ws.e - np.einsum('ij,ji->', field, dm).real)
                 self.e_tot = self.casci.e_tot = np.asarray(self.e_tot) + shift
                 self.pcm_reference_field = (field.copy(), shift)
-            if ws.frozen:
-                return self
             ws.e, ws.v = ws.kernel(dm)
             if field is not None and np.max(np.abs(ws.v - field)) < ws.conv_tol:
                 return self

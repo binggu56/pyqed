@@ -1109,7 +1109,7 @@ cdef inline double _contracted_cartesian_scalar_fixed_mv(
     return value
 
 
-cdef inline double _contracted_surface_scalar_fixed_mv(
+cdef int _contracted_surface_pair(
     double[:, ::1] origins_v,
     double[:, ::1] exps_v,
     double[:, ::1] weights_v,
@@ -1118,19 +1118,14 @@ cdef inline double _contracted_surface_scalar_fixed_mv(
     int b,
     int kind_a,
     int kind_b,
-    double Cx,
-    double Cy,
-    double Cz,
-    double cexp,
+    double[:, ::1] grid,
+    double[::1] charge_exp,
+    double[::1] out,
 ) noexcept nogil:
-    cdef Py_ssize_t ia, ib
-    cdef double aexp, bexp
-    cdef double p, q, alpha, mu_ab, lam_a, lam_b
-    cdef double Px, Py, Pz
-    cdef double ABx, ABy, ABz, PQx, PQy, PQz
-    cdef double AB2, PQ2, T, pref, weight_prod, charge_weight
+    cdef Py_ssize_t ia, ib, site
+    cdef double aexp, bexp, p, q, alpha, mu_ab, lam_a, lam_b
+    cdef double Px, Py, Pz, AB2, T, pref, scale, power
     cdef double coeff_a, coeff_b, coeff_prod
-    cdef double term_total
     cdef int nterm_a, nterm_b
     cdef int na, nb, rank, pos
     cdef int ta, tb, m
@@ -1151,45 +1146,30 @@ cdef inline double _contracted_surface_scalar_fixed_mv(
     cdef int delta_axis1[RYS_FIXED_MAX_TERMS][4]
     cdef int delta_axis2[RYS_FIXED_MAX_TERMS][4]
     cdef int nterms
-    cdef double value = 0.0
 
     nterm_a = _shell_kind_term_count(kind_a)
     nterm_b = _shell_kind_term_count(kind_b)
     if nterm_a == 0 or nterm_b == 0:
-        return 1.0e300
+        return -1
 
-    q = cexp
-    charge_weight = pow(cexp / PI, 1.5)
-    CD[0] = 0.0
-    CD[1] = 0.0
-    CD[2] = 0.0
+    for m in range(3):
+        AB[m] = origins_v[a, m] - origins_v[b, m]
+        CD[m] = 0.0
+    AB2 = AB[0]*AB[0] + AB[1]*AB[1] + AB[2]*AB[2]
 
     for ia in range(nprim_v[a]):
         aexp = exps_v[a, ia]
         for ib in range(nprim_v[b]):
             bexp = exps_v[b, ib]
             p = aexp + bexp
-            alpha = p * q / (p + q)
             mu_ab = aexp * bexp / p
             lam_a = aexp / p
             lam_b = bexp / p
             Px = (aexp * origins_v[a, 0] + bexp * origins_v[b, 0]) / p
             Py = (aexp * origins_v[a, 1] + bexp * origins_v[b, 1]) / p
             Pz = (aexp * origins_v[a, 2] + bexp * origins_v[b, 2]) / p
-            ABx = origins_v[a, 0] - origins_v[b, 0]
-            ABy = origins_v[a, 1] - origins_v[b, 1]
-            ABz = origins_v[a, 2] - origins_v[b, 2]
-            AB2 = ABx * ABx + ABy * ABy + ABz * ABz
-            PQx = Px - Cx
-            PQy = Py - Cy
-            PQz = Pz - Cz
-            PQ2 = PQx * PQx + PQy * PQy + PQz * PQz
-            T = alpha * PQ2
-            pref = ERI_PREFAC * exp(-mu_ab * AB2) / (p * q * sqrt(p + q))
-            AB[0] = ABx; AB[1] = ABy; AB[2] = ABz
-            PQ[0] = PQx; PQ[1] = PQy; PQ[2] = PQz
-            weight_prod = weights_v[a, ia] * weights_v[b, ib] * charge_weight
-            term_total = 0.0
+            # Include the unit-charge Gaussian normalization in the prefactor.
+            pref = weights_v[a, ia] * weights_v[b, ib] * (2.0 * PI / p) * exp(-mu_ab * AB2)
 
             for ta in range(nterm_a):
                 _shell_kind_fill_term(kind_a, aexp, ta, &coeff_a, &na, &axa0, &axa1)
@@ -1197,12 +1177,8 @@ cdef inline double _contracted_surface_scalar_fixed_mv(
                     _shell_kind_fill_term(kind_b, bexp, tb, &coeff_b, &nb, &axb0, &axb1)
                     coeff_prod = coeff_a * coeff_b
                     rank = na + nb
-                    if rank == 0:
-                        term_total += coeff_prod * pref * _boys_value(0, T)
-                        continue
                     if rank > 4:
-                        return 1.0e300
-                    _fill_boys_values(rank, T, boys_values)
+                        return -1
                     pos = 0
                     if na > 0:
                         center_ids[pos] = 0
@@ -1225,11 +1201,13 @@ cdef inline double _contracted_surface_scalar_fixed_mv(
                             exponent_ids[pos] = bexp
                             pos += 1
 
+                    # Each increase in Boys order brings one factor of alpha.
+                    # Move it into the moments so all sites share the pair terms.
                     nterms = _build_promoted_terms_fixed(
                         rank,
                         center_ids,
                         exponent_ids,
-                        alpha,
+                        1.0,
                         mu_ab,
                         0.0,
                         lam_a,
@@ -1246,27 +1224,29 @@ cdef inline double _contracted_surface_scalar_fixed_mv(
                         delta_axis2,
                     )
                     if nterms < 0:
-                        return 1.0e300
-                    term_total += coeff_prod * _evaluate_fixed_scalar(
-                        rank,
-                        coord_ids,
-                        nterms,
-                        orders,
-                        scalars,
-                        nvec,
-                        vec_axes,
-                        vec_names,
-                        ndelta,
-                        delta_axis1,
-                        delta_axis2,
-                        boys_values,
-                        pref,
-                        AB,
-                        CD,
-                        PQ,
-                    )
-            value += weight_prod * term_total
-    return value
+                        return -1
+                    for site in range(grid.shape[0]):
+                        q = charge_exp[site]
+                        scale = q / (p + q)
+                        alpha = p * scale
+                        PQ[0] = Px - grid[site, 0]
+                        PQ[1] = Py - grid[site, 1]
+                        PQ[2] = Pz - grid[site, 2]
+                        T = alpha * (PQ[0]*PQ[0] + PQ[1]*PQ[1] + PQ[2]*PQ[2])
+                        if rank == 0:
+                            out[site] += coeff_prod * pref * sqrt(scale) * _boys_value(0, T)
+                            continue
+                        _fill_boys_values_stable(rank, T, boys_values)
+                        power = alpha
+                        for m in range(1, rank + 1):
+                            boys_values[m] *= power
+                            power *= alpha
+                        out[site] += coeff_prod * _evaluate_fixed_scalar(
+                            rank, coord_ids, nterms, orders, scalars, nvec, vec_axes,
+                            vec_names, ndelta, delta_axis1, delta_axis2, boys_values,
+                            pref * sqrt(scale), AB, CD, PQ,
+                        )
+    return 0
 
 
 cdef int _build_promoted_topology_fixed(
@@ -1591,7 +1571,6 @@ cpdef compute_surface_charge_ao_coulomb_rys(
     cdef double[:, :, ::1] tensor_v = tensor
     cdef int i, j, l
     cdef int kind_i, kind_j
-    cdef double value
 
     if charge_exponents.shape[0] != ngrids:
         raise ValueError("charge_exponents length must match grid_coords.")
@@ -1604,26 +1583,14 @@ cpdef compute_surface_charge_ao_coulomb_rys(
             kind_j = _shell_kind_axis(shells_v, j)
             if kind_j < 0:
                 raise NotImplementedError("Compiled PCM Rys integrals support Cartesian s/p/d shells.")
-            for l in range(ngrids):
-                value = _contracted_surface_scalar_fixed_mv(
-                    origins_v,
-                    exps_v,
-                    weights_v,
-                    nprim_v,
-                    i,
-                    j,
-                    kind_i,
-                    kind_j,
-                    grid_v[l, 0],
-                    grid_v[l, 1],
-                    grid_v[l, 2],
-                    charge_exp_v[l],
-                )
-                if value == 1.0e300:
-                    raise NotImplementedError("Compiled PCM Rys integral term storage was exceeded.")
-                tensor_v[i, j, l] = value
-                if i != j:
-                    tensor_v[j, i, l] = value
+            if _contracted_surface_pair(
+                origins_v, exps_v, weights_v, nprim_v, i, j, kind_i, kind_j,
+                grid_v, charge_exp_v, tensor_v[i, j],
+            ) < 0:
+                raise NotImplementedError("Compiled PCM Rys integral term storage was exceeded.")
+            if i != j:
+                for l in range(ngrids):
+                    tensor_v[j, i, l] = tensor_v[i, j, l]
     return tensor
 
 

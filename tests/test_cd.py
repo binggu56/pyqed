@@ -137,6 +137,9 @@ def test_cd_from_tda_pcm_backend_h2():
     assert np.all(np.isfinite(pcm_result.rotatory_strengths))
     assert pcm_td.with_solvent.eps == pytest.approx(1.78)
     assert pcm_tddft.with_solvent.eps == pytest.approx(1.78)
+    # Davidson applies PCM without storing the kernel. Request it for this one-transition check.
+    a, _ = pcm_td.get_ab()
+    np.testing.assert_allclose(pcm_td.e[0], a.item(), atol=1e-10, rtol=0)
     assert pcm_td.pcm_response_kernel.shape == (
         pcm_td.nocc,
         pcm_td.nvir,
