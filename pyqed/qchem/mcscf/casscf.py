@@ -64,8 +64,8 @@ from ..ci.fci import FCIStringBasis
 from .integral_blocks import IntegralBlocks, FactorIntegralBlocks
 
 
-class OrbitalDIIS:
-    """Pulay extrapolation for anti-Hermitian orbital-rotation generators."""
+class PulayDIIS:
+    """Extrapolate a sequence using its residual inner products."""
 
     def __init__(self, max_space=6, start=2, regularization=1.0e-10):
         self.max_space = int(max_space)
@@ -108,7 +108,14 @@ class OrbitalDIIS:
         for weight, stored in zip(coeff[:-1], self.vectors):
             mixed += weight * stored
 
-        # Preserve the orbital-generator manifold after the linear combination.
+        return mixed
+
+
+class OrbitalDIIS(PulayDIIS):
+    """Project extrapolated orbital generators onto the anti-Hermitian space."""
+
+    def update(self, vector, error):
+        mixed = super().update(vector, error)
         return 0.5 * (mixed - mixed.conj().T)
 
 
@@ -5932,6 +5939,9 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     keyframe_gradient = float(gnorm)
                     keyframe_mc = mc
                     keyframe_ci = self._copy_ci_guess(mc.ci)
+                    if macro == 1 and getattr(self.mf, "_initialize_macro_field", False):
+                        micro_step = 0.0
+                        break
                 elif energy > keyframe_energy + max(self.conv_tol, 1.0e-10):
                     micro_record["keyframe_rollback"] = "energy_increase"
                     U = np.eye(self.nmo)
@@ -6558,6 +6568,17 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                 checkpoint_ci.mo_coeff = np.array(mo_coeff, copy=True)
                 macro_callback(dict(casci=checkpoint_ci, mo_coeff=mo_coeff,
                                     diagnostics=dict(self.history[-1])))
+
+            update_field = getattr(self.mf, "_update_macro_field", None)
+            if update_field is not None and micro_ci_relaxed:
+                residual, changed = update_field(mo_coeff, micro_mc)
+                self.history[-1]["pcm_residual"] = residual
+                if changed:
+                    # A new Hamiltonian requires a fresh orbital gradient.
+                    prev_energy = None
+                    ci_guess = self._copy_ci_guess(micro_mc.ci)
+                    self._invalidate_ah_reference_cache()
+                    continue
 
             zero_step_plateau = bool(
                 micro_ci_relaxed

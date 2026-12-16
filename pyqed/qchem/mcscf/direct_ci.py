@@ -695,6 +695,23 @@ def transform_active_space_spatial_integrals(mf, mo_coeff, ncas, ncore, use_chol
                 np.einsum("Ppq,Prs->pqrs", factors, factors, optimize=True),
                 energy_core,
             )
+    # Frozen MO trials use identity orbitals. Their CI Hamiltonian only
+    # needs occupied integrals, including the inactive-core exchange.
+    if not use_cholesky and type(mf).__name__ == "_FrozenIntegralRHF":
+        from .integral_blocks import IntegralBlocks
+        if isinstance(mf.eri, IntegralBlocks) and ncore + ncas <= mf.eri.nocc:
+            mo = np.asarray(mo_coeff)
+            if mo.ndim == 2 and np.array_equal(mo, np.eye(mo.shape[0])):
+                core = slice(0, ncore)
+                active = slice(ncore, ncore + ncas)
+                eri = mf.eri.ppoo
+                h = mf.get_hcore()
+                vh = (2 * np.einsum("pqii->pq", eri[active, active, core, core])
+                      - np.einsum("piiq->pq", eri[active, core, core, active]))
+                cc = eri[core, core, core, core]
+                energy = (mf.energy_nuc() + 2 * np.trace(h[core, core])
+                          + 2 * np.einsum("iijj->", cc) - np.einsum("ijji->", cc))
+                return h[active, active] + vh, eri[active, active, active, active].copy(), energy
     h1, energy_core = h1e_for_cas(mf, ncas=ncas, ncore=ncore, mo_coeff=mo_coeff)
     if _is_uhf_reference(mo_coeff):
         mo_cas_a = mo_coeff[0][:, ncore:ncore+ncas]

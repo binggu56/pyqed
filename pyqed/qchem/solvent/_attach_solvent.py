@@ -420,20 +420,52 @@ class CASSCFWithSolvent(_Solvation):
         self.with_solvent = solvent
 
     def run(self, *args, **kwargs):
-        """Optimize CASSCF at fixed field and update PCM unless frozen."""
+        """Update matching SA reaction fields between full-CI macroiterations."""
+        from pyqed.qchem.mcscf.casscf import PulayDIIS, SecondOrderCASSCF
         ws = self.with_solvent
         reference = self.mf
         frozen_reference = ws._frozen_reference() if ws.frozen else None
+        coupled = (not ws.frozen and isinstance(self, SecondOrderCASSCF)
+                   and self.weights is not None and ws.state_weights is None
+                   and not ws.state_average and self.micro_ci_mode == "full"
+                   and self.coupling == "qn" and ws.max_cycle > 1)
+        mixer = PulayDIIS(max_space=5)
+        updates = 0
         for _ in range(1 if ws.frozen else ws.max_cycle):
             field = ws.v
             embedded = copy(reference)
-            if field is not None:
-                embedded.get_hcore = lambda: reference.get_hcore() + field
+            if coupled:
+                def update_field(c, ci):
+                    nonlocal field, updates
+                    if updates >= ws.max_cycle:
+                        return np.inf, False
+                    ncore = ci.ncore
+                    active_dm = sum(w * ci.make_rdm1(i)
+                                    for i, w in enumerate(self.weights) if w)
+                    core = c[:, :ncore]
+                    active = c[:, ncore:ncore + self.ncas]
+                    dm = 2 * core @ core.conj().T + active @ active_dm @ active.conj().T
+                    ws.kernel(dm)
+                    updates += 1
+                    residual = float(np.max(np.abs(ws.v if field is None else ws.v - field)))
+                    changed = (field is None or residual >= ws.conv_tol) and updates < ws.max_cycle
+                    if changed:
+                        field = ws.v if field is None else mixer.update(ws.v, ws.v - field)
+                    return residual, changed
+
+                embedded._initialize_macro_field = field is None
+                embedded._update_macro_field = update_field
+            if field is not None or coupled:
+                def get_hcore():
+                    h = reference.get_hcore()
+                    return h if field is None else h + field
 
                 def get_hcore_mo(mo_coeff=None):
                     c = reference.mo_coeff if mo_coeff is None else mo_coeff
-                    return reference.get_hcore_mo(c) + c.conj().T @ field @ c
+                    h = reference.get_hcore_mo(c)
+                    return h if field is None else h + c.conj().T @ field @ c
 
+                embedded.get_hcore = get_hcore
                 embedded.get_hcore_mo = get_hcore_mo
 
             self.mf = embedded
@@ -462,13 +494,19 @@ class CASSCFWithSolvent(_Solvation):
                      for i, w in enumerate(weights / weights.sum()) if w)
             c = self.mo_coeff
             dm = c @ dm @ c.conj().T
+            ws.e, ws.v = ws.kernel(dm)
             if field is not None:
                 shift = float(ws.e - np.einsum('ij,ji->', field, dm).real)
                 self.e_tot = self.casci.e_tot = np.asarray(self.e_tot) + shift
                 self.pcm_reference_field = (field.copy(), shift)
-            ws.e, ws.v = ws.kernel(dm)
             if field is not None and np.max(np.abs(ws.v - field)) < ws.conv_tol:
                 return self
+            if coupled and updates >= ws.max_cycle:
+                break
+
+            # The converged orbitals and CI vectors use the same active-space gauge.
+            if len(args) <= 2 and kwargs.get('active_orbitals') is None:
+                kwargs = dict(kwargs, mo_coeff=self.mo_coeff, ci0=self.ci)
 
         self.converged = False
         return self

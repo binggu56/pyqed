@@ -60,3 +60,49 @@ def test_frozen_pcm_uses_field_generating_density(lih_mf, solver):
         if solver is CASSCF:
             np.testing.assert_array_equal(mc.casci.e_tot, mc.e_tot)
     np.testing.assert_allclose(*energies, atol=1e-10, rtol=0)
+
+
+def test_pcm_macro_updates_match_outer_iteration(lih_mf):
+    weights = [0.65, 0.35]
+    results = []
+    for outer in (False, True):
+        pcm = solvent.PCM(lih_mf.mol)
+        pcm.conv_tol = 1e-9
+        if outer:
+            pcm.state_weights = weights
+        mc = CASSCF(lih_mf, 2, 2, ci_method='direct_spin0_symm', multiplicity=1, conv_tol=1e-10,
+                    conv_tol_grad=1e-6).state_average(weights)
+        mc = solvent.PCM(mc, pcm).run(nstates=2)
+        assert mc.converged
+        if not outer:
+            assert len(mc.history) > 1
+            assert mc.history[0]['pcm_residual'] > pcm.conv_tol
+            assert mc.history[-1]['pcm_residual'] < pcm.conv_tol
+            assert mc.history[-1]['gradient_norm'] < mc.conv_tol_grad
+        field, shift = mc.pcm_reference_field
+        np.testing.assert_allclose(field, pcm.v, atol=pcm.conv_tol, rtol=0)
+        results.append((mc.e_tot, field, shift))
+    for coupled, outer in zip(*results):
+        np.testing.assert_allclose(coupled, outer, atol=1e-7, rtol=0)
+
+
+def test_pcm_macro_limit_requires_field_convergence(lih_mf):
+    pcm = solvent.PCM(lih_mf.mol)
+    pcm.max_cycle = 2
+    pcm.conv_tol = 1e-12
+    mc = CASSCF(lih_mf, 2, 2, ci_method='direct_spin0_symm', multiplicity=1).state_average([0.5, 0.5])
+    mc = solvent.PCM(mc, pcm).run(nstates=2)
+    assert not mc.converged
+    assert mc.mf is lih_mf
+    assert np.max(np.abs(pcm.v - mc.pcm_reference_field[0])) > pcm.conv_tol
+
+
+def test_pcm_macro_strict_gradient(lih_mf):
+    pcm = solvent.PCM(lih_mf.mol)
+    pcm.conv_tol = 1e-9
+    mc = CASSCF(lih_mf, 2, 2, ci_method='direct_spin0_symm', multiplicity=1,
+                conv_tol=1e-10, conv_tol_grad=1e-7).state_average([0.65, 0.35])
+    mc = solvent.PCM(mc, pcm).run(nstates=2)
+    assert mc.converged
+    assert mc.history[-1]['gradient_norm'] < mc.conv_tol_grad
+    np.testing.assert_allclose(mc.pcm_reference_field[0], pcm.v, atol=pcm.conv_tol, rtol=0)

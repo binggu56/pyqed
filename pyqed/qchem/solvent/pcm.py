@@ -298,7 +298,9 @@ class PCM:
         The maximum number of iterations to relax the solvent.
 
     conv_tol : float
-        The convergence tolerance for total energy during solvent relaxation.
+        CASSCF checks the largest absolute change in the AO reaction
+        potential against this tolerance, including a final check with
+        the returned electronic density.
 
     equilibrium_solvation : bool
         Affects TDDFT and other excited state computations. Controls whether the solvent
@@ -320,7 +322,11 @@ class PCM:
 
     state_weights : array_like or None
         Optional explicit state weights for the solvent density. If set, this
-        overrides state_average.
+        overrides state_average. With both solvent weight options unset,
+        second-order state-averaged CASSCF uses the orbital weights. Its QN
+        solver with fully relaxed CI updates the field between macroiterations
+        using Pulay extrapolation of the AO potential residuals. Explicit
+        solvent weights select the outer fixed-field iteration.
 
     Saved Results:
     --------------

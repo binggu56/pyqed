@@ -106,3 +106,28 @@ def test_block_trial_casscf_matches_full_transform(monkeypatch):
         assert solver.converged
         runs.append(solver)
     np.testing.assert_allclose(runs[0].e_tot, runs[1].e_tot, atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize('ncore', [0, 2])
+def test_frozen_ci_uses_only_coulomb_blocks(ncore):
+    from types import SimpleNamespace
+    from pyqed.qchem.mcscf.direct_ci import transform_active_space_spatial_integrals
+
+    rng = np.random.default_rng(10)
+    n, ncas = 7, 3
+    npair = n * (n + 1) // 2
+    packed = rng.normal(size=npair * (npair + 1) // 2)
+    h = rng.normal(size=(n, n))
+    h += h.T
+    parent = SimpleNamespace(mol=None, mo_occ=np.ones(n), energy_nuc=lambda: 1.25)
+    identity = np.eye(n)
+    blocks = IntegralBlocks(packed, identity, ncore + ncas)
+    frozen = SecondOrderCASSCF._FrozenIntegralRHF
+    reference = frozen(parent, h, unpack_eri_s8(packed, n), identity)
+    trial = frozen(parent, h, blocks, identity)
+    # This path also has to work when the exchange block is unavailable.
+    blocks.popo = None
+    expected = transform_active_space_spatial_integrals(reference, identity, ncas, ncore)
+    actual = transform_active_space_spatial_integrals(trial, identity, ncas, ncore)
+    for a, b in zip(actual, expected):
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-12)
