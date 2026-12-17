@@ -296,6 +296,12 @@ class CASPT2:
         cvs_core_orbitals=None,
         verbose: int = 0,
         eliminate_external_doubles: bool = False,
+        schur_backend: str = 'cpu',
+        rhs_backend: str = 'cpu',
+        fock_backend: str = 'cpu',
+        doubles_backend: str = 'cpu',
+        integral_backend: str = 'cpu',
+        integral_memory_mb: float = 256.,
     ):
         self.mc = mc
         self.cvs_core_orbitals = (
@@ -331,6 +337,28 @@ class CASPT2:
             )
         self.fock_contraction = fock_contraction
         self.eliminate_external_doubles = bool(eliminate_external_doubles)
+        self.schur_backend = schur_backend
+        self.fock_backend, self.doubles_backend = fock_backend, doubles_backend
+        self.rhs_backend = rhs_backend
+        if any(b not in ('cpu', 'gpu') for b in (fock_backend, doubles_backend, rhs_backend)):
+            raise ValueError('Fock, doubles and RHS backends must be cpu or gpu.')
+        if "gpu" in (fock_backend, doubles_backend, rhs_backend) and (
+            integral_backend != "gpu" or schur_backend != "gpu"
+        ):
+            raise ValueError("GPU phases require GPU integral and Schur backends.")
+        self.integral_backend = integral_backend
+        self.integral_memory_mb = float(integral_memory_mb)
+        if integral_backend not in ('cpu', 'gpu'):
+            raise ValueError("integral_backend must be 'cpu' or 'gpu'.")
+        if integral_backend == 'gpu':
+            if not np.isfinite(self.integral_memory_mb) or self.integral_memory_mb <= 0:
+                raise ValueError('integral_memory_mb must be finite and positive.')
+            if not self.eliminate_external_doubles:
+                raise ValueError('GPU integral rectangles require external-doubles elimination.')
+        if schur_backend not in ('cpu', 'gpu'):
+            raise ValueError("schur_backend must be 'cpu' or 'gpu'.")
+        if schur_backend != 'cpu' and not self.eliminate_external_doubles:
+            raise ValueError('GPU Schur feedback requires external-doubles elimination.')
         if self.eliminate_external_doubles and (
             not shared_templates or fock_contraction != "rdm"
         ):
@@ -1519,6 +1547,9 @@ class CASPT2:
             fock_contraction=self.fock_contraction,
             eliminate_external_doubles=self.eliminate_external_doubles,
             direct_workers=self.direct_workers,
+            schur_backend=self.schur_backend,
+            integral_backend=self.integral_backend, integral_memory_mb=self.integral_memory_mb,
+            fock_backend=self.fock_backend, doubles_backend=self.doubles_backend, rhs_backend=self.rhs_backend,
             excitation_pair_cache=getattr(self, "_xms_pair_cache", None),
             transition_ci=getattr(self, "_transition_ci", None),
             progress=(
@@ -1567,6 +1598,8 @@ class CASPT2:
                 "iterative_ic_rank": result["iterative_rank"],
                 "eliminated_external_double_groups": result["eliminated_groups"],
                 "external_double_workers": result["external_double_workers"],
+                'integral_device_bytes': result['integral_device_bytes'],
+                'phase_device_bytes': result['phase_device_bytes'],
                 "planned_work_vectors": result["work_vectors"],
                 "external_orbital_label_bytes": result["orbital_label_bytes"],
                 "fock_topology_bytes": result["fock_topology_bytes"],
@@ -2673,7 +2706,25 @@ class MSCASPT2:
 
 
 class XMSCASPT2(MSCASPT2):
-    """Extended multi-state CASPT2 convenience driver."""
+    """Extended multi-state CASPT2 convenience driver.
+
+    FP64 GPU phases adapt the shared-template solver for the XMS formulation
+    of Shiozaki et al., JCP 135, 081106 (2011), doi:10.1063/1.3633329.
+    Only the shared RDM solver with RI and eliminated doubles supports all
+    device phases. Template construction and the Krylov iteration remain on CPU.
+    """
+
+    def gradient(self):
+        """Relaxed nuclear derivatives in hartree/bohr, (root, atom, xyz).
+
+        Dense implicit differentiation adaptation of Vlaisavljevich and
+        Shiozaki (2016), https://arxiv.org/abs/1606.01273. Requires PyTorch,
+        stationary singlet SA orbitals, the full set of averaged roots, fixed
+        rank, projected contraction and full gas-phase integrals. No frozen
+        core, degeneracies, fitting, direct solver or solvent response.
+        """
+        from .xms_gradient import gradient
+        return gradient(self)
 
     def __init__(self, mc, roots=None, *, weights=None, **caspt2_options):
         super().__init__(

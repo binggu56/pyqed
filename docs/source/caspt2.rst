@@ -8,7 +8,8 @@ Status and scope
 fully internally contracted energy calculations. They are **Beta**: focused
 analytic-limit, invariance and matched OpenMolcas tests pass, but broader
 molecular, active-space, intruder-state and platform coverage is still needed.
-Analytic gradients, IPEA shifts, RMS-CASPT2 and correlated transition
+Only small dense XMS calculations support analytic gradients.
+IPEA shifts, RMS-CASPT2 and correlated transition
 properties are not implemented. MS/XMS supports imaginary shifts; real-shift
 effective-Hamiltonian couplings are not implemented.
 
@@ -369,6 +370,84 @@ against fixed-orbital OpenMolcas corrections at imaginary shifts zero and
 0.25 hartree. Its reproducible decks are in
 ``benchmarks/data/caspt2_h6_nonstationary/``. The tests do not require OpenMolcas.
 ``benchmarks/caspt2_openmolcas.py`` provides the external comparison harness.
+
+GPU execution
+-------------
+
+The optional CuPy implementation adapts the shared XMS equations of
+Shiozaki et al. (2011, doi:10.1063/1.3633329) to tiled FP64 device operations.
+Use an RI reference and a CUDA-compatible CuPy installation. For example,
+
+.. code-block:: python
+
+    from pyqed.qchem import XMSCASPT2
+
+    pt = XMSCASPT2(
+        mc, use_cholesky=True, ic_basis_backend="direct",
+        direct_build_backend="shared", ic_convention="molcas",
+        fock_contraction="rdm", eliminate_external_doubles=True,
+        integral_backend="gpu", schur_backend="gpu", fock_backend="gpu",
+        doubles_backend="gpu", rhs_backend="gpu", integral_memory_mb=512,
+        imaginary_shift=0.2,
+    )
+    pt.run()
+
+All five backends default to CPU. The integral budget controls RI panels,
+not total device memory. The Fock, doubles and RHS device phases require
+both integral and Schur GPU backends. Templates, active densities and Krylov
+recurrences stay on CPU. Reduction order can affect roundoff. Run
+``PYTHONPATH=. python benchmarks/xms_device.py`` to compare the effective
+Hamiltonians for an asymmetric H6 singlet. Initialization can dominate small
+runs. This benchmark makes no prediction of large-system speedup.
+
+Relaxed XMS gradients
+---------------------
+
+With the optional torch dependency, call
+``pt = XMSCASPT2(mc, ic_basis_backend="dense", imaginary_shift=0.2)``,
+then ``pt.run()`` and ``pt.gradient()``. The latter returns one Cartesian
+gradient per energy-ordered root in hartree/bohr, shape (roots, atoms, 3).
+
+This is an adaptation of B. Vlaisavljevich and T. Shiozaki,
+`Nuclear energy gradients for internally contracted complete active space
+second-order perturbation theory: Multistate extensions
+<https://arxiv.org/abs/1606.01273>`_ (2016). It uses analytic AO derivatives
+and differentiates the dense PyQED projected equations using automatic
+differentiation. It solves the differentiated SA orbital stationarity equations
+and includes the overlap, singlet CI, average Fock, XMS rotation, contracted
+space, amplitudes, imaginary shift correction and final state mixing responses.
+The fixed right projection is a local basis for a constant-rank subspace.
+The implementation checks the reference roots and reconstructed energies.
+
+Use real stationary singlet full-CAS references with all averaged roots in
+order and the same weights. Only gas-phase full integrals, projected
+contraction, zero IPEA and zero real shift are supported. Dense determinant
+operators and the orbital Hessian limit this to small systems. There is no
+frozen-core, RI, PCM, GPU or direct-solver derivative support. Degenerate
+eigenspaces, unstable ranks and ill-conditioned response may prevent evaluation.
+These are energy gradients only. Derivative couplings remain unavailable.
+
+Cross-code validation
+---------------------
+
+Run ``PYTHONPATH=. python benchmarks/xms_regression.py --openmolcas`` with
+pymolcas on PATH or omit the flag to use the stored OpenMolcas 26.06 values.
+The artificial test geometries use H2 at 0.8, 1.2 and 2.0 angstrom and HeH+
+at 1.2 angstrom, 6-31G on each atom, C1 execution, equal-weight SA2 singlet
+CAS(2,2), zero frozen orbitals, zero IPEA and a 0.2 hartree imaginary shift.
+The driver optimizes three singlet CSFs with PyQED integrals and compares
+well-separated roots in energy order. Only the independent gradient checks
+use displaced geometries, with reoptimization at plus/minus 0.0001 angstrom.
+
+The Fe(CO)5 test replays an archived eight-state comparison at the 10 degree
+bend and 0.154 angstrom extension. The fixture records the geometry and model.
+The CAS overlap uses cross-geometry AO overlaps, inactive determinant factors
+and the Schur complement of the inactive block to transform active strings.
+Rotate both sides by their XMS mixing matrices and maximize absolute overlaps
+by one-to-one assignment. These overlaps describe the reference model space
+and exclude first-order wavefunction corrections. The matched S4 and S5
+exchange order between codes. The regression records this unresolved difference.
+It does not recompute Fe(CO)5 or establish general transition-metal accuracy.
 
 Method references and fidelity
 -------------------------------

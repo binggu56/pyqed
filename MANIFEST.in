@@ -64,3 +64,5 @@ include pyqed/gw/bse_contractions.cpp
 include pyqed/gw/contour_contractions.cpp
 include pyqed/gw/dyson.cpp
 include pyqed/linalg/row_product.hpp
+
+include pyqed/qchem/mcscf/schur_gpu.cu

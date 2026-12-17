@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import combinations_with_replacement, product
+from itertools import combinations, combinations_with_replacement, product
 from time import perf_counter
 from types import MappingProxyType
 from typing import NamedTuple
@@ -57,11 +57,13 @@ class _ExcitationCoefficients:
 
     def __init__(self, h1, eri, ncore, ncas, frozen_core):
         self.eri = eri
+        self.xp = np
         self.frozen_core = frozen_core
         self.ncore = ncore
         self.nocc = ncore + ncas
         self.nmo = len(h1)
         self.active_pair_integrals = None
+        self.pair_device = None
         p = np.arange(ncore, self.nmo)[:, None]
         q = np.arange(frozen_core, self.nocc)
         self.single = h1[p, q]
@@ -73,40 +75,36 @@ class _ExcitationCoefficients:
         for i in range(ncore, self.nocc):
             # The commutator compares (i,q) and (p,i) in q-major order.
             sign = np.where(q == i, np.sign(p - i), np.sign(i - q))
-            self.single += 0.5 * (sign - 1) * self.block(p[:, 0], q, i, i)
+            self.single += .5 * (sign - 1) * self.block(p[:, 0], q, i, i)
 
     def pair(self, p, q, r, s):
         eri = self.eri
         if isinstance(eri, ReferenceIntegrals):
             return eri.pair[p, q, r, s]
         if isinstance(eri, ReferencePairFactors):
-            return np.einsum(
-                "P...,P...->...",
-                eri.factors[:, q - eri.first_orbital, p],
-                eri.factors[:, s - eri.first_orbital, r],
-            )
+            return np.einsum('P...,P...->...', eri.factors[:, q - eri.first_orbital, p],
+                             eri.factors[:, s - eri.first_orbital, r])
         return _integrals(eri, p, q, r, s)
 
     def block(self, left, right, i, j):
         """A rectangle of (a i|b j)."""
         eri = self.eri
+        if self.pair_device is not None:
+            return self.pair_device.block(left, right, i-eri.first_orbital, j-eri.first_orbital)
         if isinstance(eri, ReferencePairFactors):
-            return (
-                eri.factors[:, i - eri.first_orbital, left].T
-                @ eri.factors[:, j - eri.first_orbital, right]
-            )
+            return eri.factors[:, i - eri.first_orbital, left].T @ eri.factors[:, j - eri.first_orbital, right]
         return self.pair(left[:, None], i, right, j)
 
     def prepare_active_pair_integrals(self, memory_bytes, cache):
         """Build the rectangular Gram block needed by the retained classes."""
         if not isinstance(self.eri, ReferencePairFactors) or self.ncore == self.nocc:
             return 0, False
-        cached = None if cache is None else cache.get("active_pair_integrals")
+        cached = None if cache is None else cache.get('active_pair_integrals')
         if cached is not None:
             if memory_bytes is None or cached.nbytes <= memory_bytes:
                 self.active_pair_integrals = cached
                 return cached.nbytes, True
-            del cache["active_pair_integrals"]
+            del cache['active_pair_integrals']
             self.active_pair_integrals = None
             return 0, False
 
@@ -137,12 +135,10 @@ class _ExcitationCoefficients:
         values = np.empty((nrows, ntrans))
         for start in range(0, ntrans, width):
             panel = slice(start, start + width)
-            np.matmul(
-                active_factors, eri.factors[:, q[panel], p[panel]], out=values[:, panel]
-            )
+            np.matmul(active_factors, eri.factors[:, q[panel], p[panel]], out=values[:, panel])
         self.active_pair_integrals = _ActivePairIntegrals(rows, values)
         if cache is not None:
-            cache["active_pair_integrals"] = self.active_pair_integrals
+            cache['active_pair_integrals'] = self.active_pair_integrals
         return storage_bytes, False
 
     def retained_pair(self, p, q, r, s):
@@ -150,15 +146,13 @@ class _ExcitationCoefficients:
         if integrals is None:
             return self.pair(p, q, r, s)
         npart = self.nmo - self.ncore
-        left = (q - self.frozen_core) * npart + p - self.ncore
-        right = (s - self.frozen_core) * npart + r - self.ncore
+        left = self.xp.asarray((q - self.frozen_core) * npart + p - self.ncore)
+        right = self.xp.asarray((s - self.frozen_core) * npart + r - self.ncore)
         left_row = integrals.rows[left]
         use_left = left_row >= 0
         # In a retained class at least one of the two pairs has an active index.
-        return integrals.values[
-            np.where(use_left, left_row, integrals.rows[right]),
-            np.where(use_left, right, left),
-        ]
+        return integrals.values[self.xp.where(use_left, left_row, integrals.rows[right]),
+                                self.xp.where(use_left, right, left)]
 
 
 def _pattern(holes, particles):
@@ -272,35 +266,18 @@ def _excitation_action(state, p, q, nmo):
 
 
 class _ActiveTemplate:
-    def __init__(
-        self,
-        pattern,
-        binary,
-        ci,
-        fock_active,
-        screen_tol,
-        lindep_tol,
-        memory_bytes=None,
-        *,
-        ic_convention="projected",
-        norm_tol=0.0,
-        fock_contraction="operator",
-    ):
-        from .caspt2 import (
-            _embed_active_determinants,
-            _one_body_sparse_matrix_in_determinant_space,
-        )
-
+    def __init__(self, pattern, binary, ci, fock_active, screen_tol, lindep_tol,
+                 memory_bytes=None, *, ic_convention='projected', norm_tol=0., fock_contraction='operator'):
+        from .caspt2 import (_embed_active_determinants,
+                             _one_body_sparse_matrix_in_determinant_space)
         self.pattern = pattern
         holes, particles = pattern
         self.ncore = len(set(holes))
         self.ncas = binary.shape[-1]
         self.nmo = self.ncore + self.ncas + len(set(particles))
         key = holes, tuple(self.ncore + self.ncas + p for p in particles)
-        bits = np.array(
-            _embed_active_determinants(binary, self.ncore, self.ncas, self.nmo),
-            dtype=np.uint64 if 2 * self.nmo <= 64 else object,
-        )
+        bits = np.array(_embed_active_determinants(binary, self.ncore, self.ncas, self.nmo),
+                        dtype=np.uint64 if 2*self.nmo <= 64 else object)
         ci = np.asarray(ci, dtype=float)
         selected = abs(ci) > screen_tol
         reference = bits[selected], ci[selected]
@@ -314,30 +291,19 @@ class _ActiveTemplate:
             if right != last_right:
                 first_action = _excitation_action(reference, *right, self.nmo)
                 last_right = right
-            state = (
-                first_action
-                if len(operator) == 1
-                else _excitation_action(first_action, *operator[0], self.nmo)
-            )
+            state = (first_action if len(operator) == 1 else
+                     _excitation_action(first_action, *operator[0], self.nmo))
             keep = abs(state[1]) > screen_tol
             state = state[0][keep], state[1][keep]
             self.operators.append(operator)
             nnz += len(state[0])
             # Sparse columns, assembly copies and canonical metric work arrays.
-            estimate = 128 * nnz + 64 * len(self.operators) ** 2
+            estimate = 128 * nnz + 64 * len(self.operators)**2
             if memory_bytes is not None and estimate > memory_bytes:
-                raise MemoryError(
-                    "Shared active template exceeds max_memory_mb during assembly."
-                )
+                raise MemoryError('Shared active template exceeds max_memory_mb during assembly.')
             columns.append(state)
-        rows = (
-            np.unique(np.concatenate([c[0] for c in columns])) if columns else bits[:0]
-        )
-        rr = (
-            np.concatenate([np.searchsorted(rows, c[0]) for c in columns])
-            if columns
-            else []
-        )
+        rows = np.unique(np.concatenate([c[0] for c in columns])) if columns else bits[:0]
+        rr = np.concatenate([np.searchsorted(rows, c[0]) for c in columns]) if columns else []
         cc = np.repeat(np.arange(len(columns)), [len(c[0]) for c in columns])
         vv = np.concatenate([c[1] for c in columns]) if columns else []
         raw = sparse.coo_matrix((vv, (rr, cc)), shape=(len(rows), len(columns))).tocsc()
@@ -347,7 +313,7 @@ class _ActiveTemplate:
         self.norms = norms
         self.nonzero = nonzero
         metric_raw = raw
-        if ic_convention == "molcas" and np.sum(binary[0]) > 0:
+        if ic_convention == 'molcas' and np.sum(binary[0]) > 0:
             # Molcas uses the ordered double generators, with singles folded
             # into their number-operator traces (SPEC1A/C/D). Keep the original
             # Hamiltonian expansion independently: changing its raw basis must
@@ -365,17 +331,17 @@ class _ActiveTemplate:
                         if t == u:
                             column = column + raw[:, lookup[((r, v),)]]
                     columns.append(column)
-                metric_raw = sparse.hstack(columns, format="csr")
+                metric_raw = sparse.hstack(columns, format='csr')
         metric_norms2 = np.asarray(metric_raw.power(2).sum(axis=0)).ravel()
         selected = metric_norms2 > max(norm_tol, screen_tol**2)
         scale = 1 / np.sqrt(metric_norms2[selected])
-        if ic_convention == "molcas":
+        if ic_convention == 'molcas':
             # SBDIAG_SER's small deterministic diagonal scaling.
             scale *= 1 + (np.flatnonzero(selected) + 1) * 3e-6
         self.raw = metric_raw[:, selected].multiply(scale).tocsr()
         self.transpose = self.raw.T.tocsr()
         metric = (self.transpose @ self.raw).toarray()
-        values, vectors = np.linalg.eigh((metric + metric.T) * 0.5)
+        values, vectors = np.linalg.eigh((metric + metric.T) * .5)
         keep = values > max(lindep_tol, np.finfo(float).eps * len(metric))
         self.transform = vectors[:, keep] / np.sqrt(values[keep])
         self.rows = rows.tolist()
@@ -385,38 +351,25 @@ class _ActiveTemplate:
         fock = np.zeros((self.nmo, self.nmo))
         active = slice(self.ncore, self.ncore + self.ncas)
         fock[active, active] = fock_active
-        if 2 * self.nmo <= 64 and np.array_equal(
-            fock_active, np.diag(np.diag(fock_active))
-        ):
+        if 2*self.nmo <= 64 and np.array_equal(fock_active, np.diag(np.diag(fock_active))):
             energies = np.zeros(len(rows))
             for a, energy in enumerate(np.diag(fock_active)):
                 for spin in (0, 1):
-                    energies += energy * (
-                        (rows >> np.uint64(spin * self.nmo + self.ncore + a))
-                        & np.uint64(1)
-                    )
-            projected = (
-                self.transpose @ self.raw.multiply(energies[:, None]).tocsr()
-            ).toarray()
-        elif fock_contraction == "density":
+                    energies += energy * ((rows >> np.uint64(spin*self.nmo+self.ncore+a)) & np.uint64(1))
+            projected = (self.transpose @ self.raw.multiply(energies[:, None]).tocsr()).toarray()
+        elif fock_contraction == 'density':
             from .transition_density import one_body_moment
-
             projected = one_body_moment(np.asarray(rows), self.raw, fock)
         else:
-            action, _ = _one_body_sparse_matrix_in_determinant_space(
-                self.rows, fock, fock, self.nmo
-            )
+            action, _ = _one_body_sparse_matrix_in_determinant_space(self.rows, fock, fock, self.nmo)
             projected = (self.transpose @ action @ self.raw).toarray()
         self.fock = self.transform.T @ projected @ self.transform
-        self.fock = (self.fock + self.fock.T) * 0.5
+        self.fock = (self.fock + self.fock.T) * .5
         self.values, self.vectors = np.linalg.eigh(self.fock)
 
     def orbital_map(self, holes, particles, ncore):
-        return np.r_[
-            sorted(set(holes)),
-            np.arange(ncore, ncore + self.ncas),
-            sorted(set(particles)),
-        ].astype(int)
+        return np.r_[sorted(set(holes)),
+                     np.arange(ncore, ncore + self.ncas), sorted(set(particles))].astype(int)
 
     def rhs(self, groups, ncore, single, pair, transition_ids):
         result = np.zeros((len(groups), self.rank))
@@ -424,11 +377,11 @@ class _ActiveTemplate:
             holes, particles = groups.orbital_batch(start, start + 1024)
             maps = np.empty((len(holes), self.nmo), dtype=int)
             if self.ncore:
-                maps[:, : self.ncore] = holes[:, : self.ncore]
-            maps[:, self.ncore : self.ncore + self.ncas] = ncore + np.arange(self.ncas)
-            nv = self.nmo - self.ncore - self.ncas
+                maps[:, :self.ncore] = holes[:, :self.ncore]
+            maps[:, self.ncore:self.ncore+self.ncas] = ncore + np.arange(self.ncas)
+            nv = self.nmo-self.ncore-self.ncas
             if nv:
-                maps[:, self.ncore + self.ncas :] = particles[:, :nv]
+                maps[:, self.ncore+self.ncas:] = particles[:, :nv]
             coeff = np.empty((len(holes), len(self.operators)))
             for j, operator in enumerate(self.operators):
                 mapped = [(maps[:, p], maps[:, q]) for p, q in operator]
@@ -438,49 +391,56 @@ class _ActiveTemplate:
                     ids = [transition_ids[t] for t in mapped]
                     coeff[:, j] = pair[ids[0], ids[1]]
                     if operator[0] == operator[1]:
-                        coeff[:, j] *= 0.5
+                        coeff[:, j] *= .5
             coeff = coeff[:, self.nonzero] * self.norms[self.nonzero]
-            result[start : start + len(holes)] = coeff @ self.rhs_transform.T
+            result[start:start + len(holes)] = coeff @ self.rhs_transform.T
         return result
 
-    def rhs_batches(self, groups, coefficients):
+    def orbital_batches(self, groups, coefficients, block):
         active = coefficients.ncore + np.arange(self.ncas)
         nv = self.nmo - self.ncore - self.ncas
-        factors = (
-            getattr(coefficients.eri, "factors", None)
-            if coefficients.active_pair_integrals is None
-            else None
-        )
-        block = (
-            1024
-            if factors is None
-            else min(1024, max(1, (8 << 20) // (16 * len(factors))))
-        )
         for start in range(0, len(groups), block):
             holes, particles = groups.orbital_batch(start, start + block)
-            maps = np.empty((self.nmo, len(holes)), dtype=int)
+            maps = np.empty((self.nmo, len(holes)), dtype=np.int64)
             if self.ncore:
-                maps[: self.ncore] = holes[:, : self.ncore].T
-            maps[self.ncore : self.ncore + self.ncas] = active[:, None]
+                maps[:self.ncore] = holes[:, :self.ncore].T
+            maps[self.ncore:self.ncore+self.ncas] = active[:, None]
             if nv:
                 maps[-nv:] = particles[:, :nv].T
-            raw = np.empty((len(holes), len(self.operators)))
+            yield slice(start, start+len(holes)), maps
+
+    @property
+    def packed_operators(self):
+        words = np.full((len(self.operators), 4), -1, dtype=np.int64)
+        for i, op in enumerate(self.operators):
+            words[i, :2*len(op)] = tuple(x for pair in op for x in pair)
+        return words
+
+    def rhs_batches(self, groups, coefficients):
+        device_batches = getattr(coefficients, 'device_rhs_batches', None)
+        if device_batches is not None:
+            yield from device_batches(self, groups)
+            return
+        factors = (getattr(coefficients.eri, 'factors', None)
+                   if coefficients.active_pair_integrals is None else None)
+        block = 1024 if factors is None else min(1024, max(1, (8 << 20) // (16 * len(factors))))
+        block = min(block, getattr(coefficients, "rhs_batch_size", block))
+        for rows, maps in self.orbital_batches(groups, coefficients, block):
+            raw = coefficients.xp.empty((maps.shape[1], len(self.operators)))
             for j, op in enumerate(self.operators):
                 p, q = maps[list(op[0])]
                 if len(op) == 1:
-                    raw[:, j] = coefficients.single[
-                        p - coefficients.ncore, q - coefficients.frozen_core
-                    ]
+                    raw[:, j] = coefficients.single[p - coefficients.ncore, q - coefficients.frozen_core]
                 else:
                     r, s = maps[list(op[1])]
                     raw[:, j] = coefficients.retained_pair(p, q, r, s)
                     if op[0] == op[1]:
-                        raw[:, j] *= 0.5
-            yield slice(start, start + len(holes)), raw
+                        raw[:, j] *= .5
+            yield rows, raw
 
     def tiled_rhs(self, groups, coefficients, out=None):
-        result = np.empty((len(groups), self.rank)) if out is None else out
-        projection = self.rhs_projection()
+        result = coefficients.xp.empty((len(groups), self.rank)) if out is None else out
+        projection = coefficients.xp.asarray(self.rhs_projection())
         for rows, raw in self.rhs_batches(groups, coefficients):
             result[rows] = raw[:, self.nonzero] @ projection
         return result
@@ -1239,20 +1199,9 @@ class _ExternalDoubles:
     _grouped_external_spaces.
     """
 
-    def __init__(
-        self,
-        templates,
-        parents,
-        groups,
-        fock,
-        ncore,
-        ncas,
-        frozen_core,
-        reference_active_fock,
-        real_shift,
-        imaginary_shift,
-        screen_tol,
-    ):
+    def __init__(self, templates, parents, groups, fock, ncore, ncas, frozen_core,
+                 reference_active_fock, real_shift, imaginary_shift, screen_tol):
+        self.xp = np
         self.templates = templates
         self.fock = fock
         self.eps = np.diag(fock)
@@ -1260,24 +1209,17 @@ class _ExternalDoubles:
         self.frozen_core = frozen_core
         self.nholes, self.nvirt = ncore - frozen_core, len(fock) - self.nocc
         self.reference_active_fock = reference_active_fock
-        self.real_shift, self.imaginary_shift, self.screen_tol = (
-            real_shift,
-            imaginary_shift,
-            screen_tol,
-        )
+        self.real_shift, self.imaginary_shift, self.screen_tol = real_shift, imaginary_shift, screen_tol
         self.edges = {}
         active = np.arange(self.ncore, self.nocc)
         correlated = np.arange(self.frozen_core, self.ncore)
         external = np.arange(self.nocc, len(fock))
         hole_fock = fock[np.ix_(active, correlated)].T
         virtual_fock = fock[np.ix_(external, active)]
-        hole_fock[abs(hole_fock) < 1e-14] = 0.0
-        virtual_fock[abs(virtual_fock) < 1e-14] = 0.0
-        self.counts = {
-            pattern: self._count(self.nholes, pattern[0])
-            * self._count(self.nvirt, pattern[1])
-            for pattern in templates
-        }
+        hole_fock[abs(hole_fock) < 1e-14] = 0.
+        virtual_fock[abs(virtual_fock) < 1e-14] = 0.
+        self.counts = {pattern: self._count(self.nholes, pattern[0]) * self._count(self.nvirt, pattern[1])
+                       for pattern in templates}
         for pattern, target in templates.items():
             holes, virtuals = pattern[0], tuple(self.nocc + v for v in pattern[1])
             edges = []
@@ -1296,9 +1238,7 @@ class _ExternalDoubles:
                     matrices = []
                     for p in ps:
                         for q in qs:
-                            key = _transition_key(
-                                (h, v), (holes, virtuals), p, q, ncore, ncas
-                            )
+                            key = _transition_key((h, v), (holes, virtuals), p, q, ncore, ncas)
                             matrix = _transition_matrix(source, target, key)
                             if np.max(abs(matrix), initial=0) >= 1e-13:
                                 matrix = -(target.vectors.T @ matrix @ source.vectors)
@@ -1308,17 +1248,11 @@ class _ExternalDoubles:
                     if not matrices or not np.any(matrices):
                         continue
                     if drop_v is None:
-                        block = np.einsum("pa,aij->pij", hole_fock, matrices)
+                        block = np.einsum('pa,aij->pij', hole_fock, matrices)
                     elif drop_h is None:
-                        block = np.einsum("pa,aij->pij", virtual_fock, matrices)
+                        block = np.einsum('pa,aij->pij', virtual_fock, matrices)
                     else:
-                        block = (
-                            matrices[0]
-                            if np.any(
-                                abs(fock[self.nocc :, frozen_core:ncore]) >= 1e-14
-                            )
-                            else None
-                        )
+                        block = matrices[0] if np.any(abs(fock[self.nocc:, frozen_core:ncore]) >= 1e-14) else None
                     if block is not None and np.any(block):
                         edges.append((source_pattern, drop_h, drop_v, block))
             self.edges[pattern] = edges
@@ -1338,27 +1272,17 @@ class _ExternalDoubles:
         all_virtuals = np.arange(self.nocc, len(self.eps))
         rectangles = []
         for start in range(0, self.nvirt, width):
-            left = all_virtuals[start : start + width]
-            positions = tuple(
-                np.nonzero(mask)
-                for mask in (
-                    left[:, None] == all_virtuals,
-                    left[:, None] < all_virtuals,
-                )
-            )
+            left = all_virtuals[start:start + width]
+            positions = tuple(np.nonzero(mask) for mask in
+                              (left[:, None] == all_virtuals, left[:, None] < all_virtuals))
             rectangles.append((left, positions))
-        for i, j in combinations_with_replacement(
-            range(self.frozen_core, self.ncore), 2
-        ):
+        for i, j in combinations_with_replacement(range(self.frozen_core, self.ncore), 2):
             hp = (0, int(i != j))
             for left, positions in rectangles:
                 if coefficients is not None:
-                    direct = coefficients.block(left, all_virtuals, i, j)
-                    exchange = (
-                        direct
-                        if i == j
-                        else coefficients.block(left, all_virtuals, j, i)
-                    )
+                    block = coefficients.block
+                    direct = block(left, all_virtuals, i, j)
+                    exchange = direct if i == j else block(left, all_virtuals, j, i)
                 for distinct, (row, col) in enumerate(positions):
                     pattern = hp, (0, distinct)
                     if pattern not in self.templates:
@@ -1367,41 +1291,29 @@ class _ExternalDoubles:
                         continue
                     a, b = left[row], all_virtuals[col]
                     template = self.templates[pattern]
-                    diag = (
-                        self.reference_active_fock
-                        + self.eps[i]
-                        + self.eps[j]
-                        - self.eps[a, None]
-                        - self.eps[b, None]
-                        - template.values
-                    )
+                    diag = (self.reference_active_fock + self.eps[i] + self.eps[j]
+                            - self.eps[a, None] - self.eps[b, None] - template.values)
                     shifted = diag - self.real_shift
                     near = abs(shifted) < self.screen_tol
                     if self.imaginary_shift:
-                        shifted = np.where(
-                            near, np.copysign(self.screen_tol, shifted), shifted
-                        )
+                        shifted = self.xp.where(near, self.xp.copysign(self.screen_tol, shifted), shifted)
                         shifted += self.imaginary_shift**2 / shifted
                     raw = None
                     if coefficients is not None:
-                        raw = np.empty((len(row), len(template.operators)))
+                        raw = self.xp.empty((len(row), len(template.operators)))
                         for k, (first, second) in enumerate(template.operators):
                             p, q = first
                             use_exchange = p - template.ncore - template.ncas != q
                             raw[:, k] = (exchange if use_exchange else direct)[row, col]
                             if first == second:
-                                raw[:, k] *= 0.5
-                    yield pattern, (i, j), (
-                        (left, all_virtuals),
-                        (row, col),
-                        (a, b),
-                    ), diag, shifted, raw
+                                raw[:, k] *= .5
+                    yield pattern, (i, j), ((left, all_virtuals), (row, col), (a, b)), diag, shifted, raw
 
     def coupling(self, pattern, holes, tile, rectangular):
         axes, _, pairs = tile
         for parent, drop_h, drop_v, block in self.edges[pattern]:
             h, v = holes, axes if rectangular and drop_v is not None else pairs
-            weight = 1.0
+            weight = 1.
             if drop_h is not None:
                 q, h = h[drop_h], (h[1 - drop_h],) * 2
             if drop_v is not None:
@@ -1413,82 +1325,59 @@ class _ExternalDoubles:
             else:
                 matrix = block
                 weight = self.fock[p, q, None]
-                weight = np.where(abs(weight) >= 1e-14, weight, 0.0)
-            hi = self._index(
-                self.nholes, h[0] - self.frozen_core, h[1] - self.frozen_core, parent[0]
-            )
+                weight = self.xp.where(abs(weight) >= 1e-14, weight, 0.)
+            hi = self._index(self.nholes, h[0] - self.frozen_core, h[1] - self.frozen_core, parent[0])
             vi = self._index(self.nvirt, v[0] - self.nocc, v[1] - self.nocc, parent[1])
             rows = hi * self._count(self.nvirt, parent[1]) + vi
             yield parent, rows, weight, matrix, drop_v
 
     def inverse(self, shifted, rhs):
         near = abs(shifted) < self.screen_tol
-        if np.any(near & (abs(rhs) > self.screen_tol)):
-            raise ZeroDivisionError(
-                "Near-zero external-doubles denominator; use an imaginary shift."
-            )
-        return np.divide(rhs, shifted, out=np.zeros_like(rhs), where=~near)
+        if self.xp.any(near & (abs(rhs) > self.screen_tol)):
+            raise ZeroDivisionError('Near-zero external-doubles denominator; use an imaginary shift.')
+        if self.xp is np:
+            return np.divide(rhs, shifted, out=np.zeros_like(rhs), where=~near)
+        return self.xp.where(near, 0., rhs/self.xp.where(near, 1., shifted))
 
     def feedback_arrays(self, slices, parents):
         """Pack the shared transition blocks for the iterative Schur action."""
         offsets = [0]
         blocks, edges = [], []
         ranks = np.zeros(4, dtype=np.int64)
-        energies = np.zeros(
-            (4, max(template.rank for template in self.templates.values()))
-        )
+        energies = np.zeros((4, max(template.rank for template in self.templates.values())))
         start = 0
         for p in product(((0, 0), (0, 1)), repeat=2):
             k = len(offsets) - 1
             if p in self.templates:
                 template = self.templates[p]
                 ranks[k] = template.rank
-                energies[k, : template.rank] = (
-                    self.reference_active_fock - template.values - self.real_shift
-                )
+                energies[k, :template.rank] = self.reference_active_fock - template.values - self.real_shift
             for parent, drop_h, drop_v, block in self.edges.get(p, ()):
-                edges.append(
-                    (
-                        -1 if drop_h is None else drop_h,
-                        -1 if drop_v is None else drop_v,
-                        slices[parent].start,
-                        parents[parent].rank,
-                        self._count(self.nvirt, parent[1]),
-                        start,
-                    )
-                )
+                edges.append((-1 if drop_h is None else drop_h, -1 if drop_v is None else drop_v,
+                              slices[parent].start, parents[parent].rank,
+                              self._count(self.nvirt, parent[1]), start))
                 blocks.append(block.ravel())
                 start += block.size
             offsets.append(len(edges))
-        cross = self.fock[self.nocc :, self.frozen_core : self.ncore].copy()
-        cross[abs(cross) < 1e-14] = 0.0
-        return (
-            self.eps[self.frozen_core : self.ncore],
-            self.eps[self.nocc :],
-            cross,
-            np.asarray(offsets, dtype=np.int64),
-            ranks,
-            energies,
-            np.asarray(edges, dtype=np.int64),
-            np.concatenate(blocks),
-            self.imaginary_shift**2,
-            self.screen_tol,
-        )
+        cross = self.fock[self.nocc:, self.frozen_core:self.ncore].copy()
+        cross[abs(cross) < 1e-14] = 0.
+        return (self.eps[self.frozen_core:self.ncore], self.eps[self.nocc:], cross,
+                np.asarray(offsets, dtype=np.int64), ranks, energies,
+                np.asarray(edges, dtype=np.int64), np.concatenate(blocks),
+                self.imaginary_shift**2, self.screen_tol)
 
     def apply(self, pattern, holes, tile, x, result, rhs, shifted):
         """Apply the local inverse and scatter its feedback to retained classes."""
         near = abs(shifted) < self.screen_tol
-        singular = np.any(near)
+        singular = self.xp.any(near)
         rectangular = pattern[1] == (0, 1) and not singular
         edges = list(self.coupling(pattern, holes, tile, rectangular))
         if singular:
             for _, _, weight, matrix, _ in edges:
-                if np.any(near & (np.any(matrix != 0.0, axis=-1) & (weight != 0.0))):
-                    raise ZeroDivisionError(
-                        "Singular coupled external-doubles block; use an imaginary shift."
-                    )
+                if self.xp.any(near & (self.xp.any(matrix != 0., axis=-1) & (weight != 0.))):
+                    raise ZeroDivisionError('Singular coupled external-doubles block; use an imaginary shift.')
         axes, indices, _ = tile
-        applied = np.zeros_like(shifted)
+        applied = self.xp.zeros_like(shifted)
         if x is not None:
             for parent, rows, weight, matrix, drop_v in edges:
                 values = x[parent][rows]
@@ -1502,30 +1391,26 @@ class _ExternalDoubles:
                     else:
                         applied += (values @ matrix.T)[keep] * weight[drop]
                 else:
-                    applied += np.einsum("...ij,...j->...i", matrix, values) * weight
+                    applied += self.xp.einsum('...ij,...j->...i', matrix, values) * weight
         amplitudes = self.inverse(shifted, rhs - applied)
         if rectangular and any(edge[-1] is not None for edge in edges):
             # The reverse contraction sums over the dropped virtual axis.
-            grid = np.zeros((amplitudes.shape[1], len(axes[0]), len(axes[1])))
+            grid = self.xp.zeros((amplitudes.shape[1], len(axes[0]), len(axes[1])))
             grid[:, indices[0], indices[1]] = amplitudes.T
         for parent, rows, weight, matrix, drop_v in edges:
             if rectangular and drop_v is not None:
                 oriented = grid if drop_v == 1 else grid.transpose(0, 2, 1)
                 if matrix.ndim == 3:
-                    contribution = sum(
-                        oriented[k] @ matrix[:, k, :] for k in range(oriented.shape[0])
-                    )
+                    contribution = sum(oriented[k] @ matrix[:, k, :] for k in range(oriented.shape[0]))
                 else:
                     contribution = (oriented @ weight[:, 0]).T @ matrix
                 result[parent][rows] += contribution
             else:
-                contribution = (
-                    np.einsum("...i,...ij->...j", amplitudes, matrix) * weight
-                )
+                contribution = self.xp.einsum('...i,...ij->...j', amplitudes, matrix) * weight
                 if drop_v is None or pattern[1] == (0, 0):
                     result[parent][rows] += contribution
                 else:
-                    np.add.at(result[parent], rows, contribution)
+                    self.xp.add.at(result[parent], rows, contribution)
         return amplitudes, applied
 
 
@@ -1665,33 +1550,15 @@ def _solve_shared_minres(
     )
 
 
-def solve_shared_fois(
-    binary,
-    ci,
-    ncore,
-    ncas,
-    h1,
-    eri,
-    fock,
-    reference_active_fock,
-    *,
-    frozen_core=0,
-    imaginary_shift=0.0,
-    real_shift=0.0,
-    screen_tol=1e-12,
-    lindep_tol=1e-10,
-    solver_tol=1e-10,
-    max_iterations=500,
-    max_memory_mb=2048.0,
-    progress=None,
-    ic_convention="projected",
-    norm_tol=0.0,
-    fock_contraction="operator",
-    transition_ci=None,
-    eliminate_external_doubles=False,
-    direct_workers=1,
-    excitation_pair_cache=None,
-):
+def solve_shared_fois(binary, ci, ncore, ncas, h1, eri, fock, reference_active_fock,
+                      *, frozen_core=0, imaginary_shift=0., real_shift=0.,
+                      screen_tol=1e-12, lindep_tol=1e-10, solver_tol=1e-10,
+                      max_iterations=500, max_memory_mb=2048., progress=None,
+                      ic_convention='projected', norm_tol=0., fock_contraction='operator',
+                      transition_ci=None, eliminate_external_doubles=False, direct_workers=1,
+                      excitation_pair_cache=None, schur_backend='cpu',
+                      integral_backend='cpu', integral_memory_mb=256.,
+                      fock_backend='cpu', doubles_backend='cpu', rhs_backend='cpu'):
     """Solve the complete spin-free external FIC space with shared templates.
 
     The blockwise imaginary shift follows Forsberg and Malmqvist, CPL 274,
@@ -1702,112 +1569,67 @@ def solve_shared_fois(
     from that projection. See https://github.com/Molcas/OpenMolcas/tree/master/src/caspt2.
     """
     from scipy.sparse.linalg import LinearOperator, gmres
-
-    from .caspt2 import (
-        CASPT2_PERTURBER_CLASSES,
-        CASPT2Component,
-        _resolve_direct_workers,
-    )
-
-    if ic_convention not in ("projected", "molcas"):
+    from .caspt2 import CASPT2Component, CASPT2_PERTURBER_CLASSES, _resolve_direct_workers
+    if ic_convention not in ('projected', 'molcas'):
         raise ValueError("ic_convention must be 'projected' or 'molcas'.")
-    if fock_contraction not in ("operator", "density", "rdm"):
+    if fock_contraction not in ('operator', 'density', 'rdm'):
         raise ValueError("fock_contraction must be 'operator', 'density', or 'rdm'.")
-    if fock_contraction == "rdm" and norm_tol < 1e-12:
-        raise ValueError("RDM contractions require norm_tol >= 1e-12.")
-    if eliminate_external_doubles and fock_contraction != "rdm":
-        raise ValueError(
-            "External-doubles elimination requires shared RDM contractions."
-        )
+    if fock_contraction=='rdm' and norm_tol<1e-12:
+        raise ValueError('RDM contractions require norm_tol >= 1e-12.')
+    if eliminate_external_doubles and fock_contraction != 'rdm':
+        raise ValueError('External-doubles elimination requires shared RDM contractions.')
+    if integral_backend not in ('cpu', 'gpu'):
+        raise ValueError("integral_backend must be 'cpu' or 'gpu'.")
+    if integral_backend == 'gpu' and (not eliminate_external_doubles or not isinstance(eri, ReferencePairFactors)):
+        raise ValueError('GPU integral rectangles require eliminated doubles and reference RI pair factors.')
+    if any(b not in ('cpu', 'gpu') for b in (fock_backend, doubles_backend, rhs_backend)):
+        raise ValueError('Fock and doubles backends must be cpu or gpu.')
+    if 'gpu' in (fock_backend, doubles_backend, rhs_backend):
+        if not eliminate_external_doubles or integral_backend != 'gpu' or schur_backend != 'gpu' or max_memory_mb is None:
+            raise ValueError('GPU phases require RI GPU rectangles, scalar GPU Schur, eliminated doubles and a finite budget.')
     started = perf_counter()
     nmo = len(h1)
     pattern_counts = _external_pattern_counts(ncore - frozen_core, nmo - ncore - ncas)
     templates = {}
     retained_bytes = 0
     budget = None if max_memory_mb is None else max_memory_mb * 1024**2
-    engine = None
-    if fock_contraction == "rdm":
+    engine=None
+    if fock_contraction=='rdm':
         from .rdm_contractions import RDMContractions
-
-        active = fock[ncore : ncore + ncas, ncore : ncore + ncas]
-        if not np.array_equal(active, np.diag(np.diag(active))):
-            raise ValueError(
-                "RDM contractions require a pseudocanonical active Fock operator."
-            )
-        engine = RDMContractions(
-            np.where(abs(ci) > screen_tol, ci, 0.0),
-            binary,
-            np.diag(active),
-            max_memory_mb,
-        )
+        active=fock[ncore:ncore+ncas,ncore:ncore+ncas]
+        if not np.array_equal(active,np.diag(np.diag(active))):
+            raise ValueError('RDM contractions require a pseudocanonical active Fock operator.')
+        engine=RDMContractions(np.where(abs(ci)>screen_tol,ci,0.),binary,np.diag(active),max_memory_mb)
         # Reserve the packed density copies used by fused contraction plans.
-        retained_bytes = 2 * sum(
-            getattr(d, "nbytes", 8) for d in (*engine.rdms, *engine.weighted)
-        )
+        retained_bytes=2*sum(getattr(d,'nbytes',8) for d in (*engine.rdms,*engine.weighted))
     for pattern, count in pattern_counts.items():
         if progress:
-            progress(f"Building active template {pattern}, external groups={count}")
+            progress(f'Building active template {pattern}, external groups={count}')
         if engine is not None:
-            templates[pattern] = _RDMTemplate(
-                pattern,
-                engine,
-                np.diag(active),
-                screen_tol,
-                lindep_tol,
-                None if budget is None else budget - retained_bytes,
-                ic_convention=ic_convention,
-                norm_tol=norm_tol,
-            )
-            retained_bytes += templates[pattern].projector.nbytes
+            templates[pattern]=_RDMTemplate(pattern,engine,np.diag(active),screen_tol,lindep_tol,
+                None if budget is None else budget-retained_bytes,ic_convention=ic_convention,norm_tol=norm_tol)
+            retained_bytes+=templates[pattern].projector.nbytes
         else:
-            templates[pattern] = _ActiveTemplate(
-                pattern,
-                binary,
-                ci,
-                fock[ncore : ncore + ncas, ncore : ncore + ncas],
-                screen_tol,
-                lindep_tol,
-                None if budget is None else budget - retained_bytes,
-                ic_convention=ic_convention,
-                norm_tol=norm_tol,
-                fock_contraction=fock_contraction,
-            )
+            templates[pattern] = _ActiveTemplate(pattern, binary, ci,
+            fock[ncore:ncore+ncas, ncore:ncore+ncas], screen_tol, lindep_tol,
+            None if budget is None else budget-retained_bytes,
+            ic_convention=ic_convention, norm_tol=norm_tol, fock_contraction=fock_contraction)
         t = templates[pattern]
-        retained_bytes += (
-            t.raw.data.nbytes
-            + t.raw.indices.nbytes
-            + t.raw.indptr.nbytes
-            + t.transpose.data.nbytes
-            + t.transpose.indices.nbytes
-            + t.transpose.indptr.nbytes
-            + t.transform.nbytes
-            + t.rhs_transform.nbytes
-            + t.fock.nbytes
-            + t.vectors.nbytes
-            + 64 * len(t.rows)
-        )
+        retained_bytes += (t.raw.data.nbytes + t.raw.indices.nbytes + t.raw.indptr.nbytes
+            + t.transpose.data.nbytes + t.transpose.indices.nbytes + t.transpose.indptr.nbytes
+            + t.transform.nbytes + t.rhs_transform.nbytes + t.fock.nbytes + t.vectors.nbytes
+            + 64 * len(t.rows))
         if progress:
-            progress(
-                f"Template {pattern}: rows={len(templates[pattern].rows)}, rank={templates[pattern].rank}"
-            )
+            progress(f'Template {pattern}: rows={len(templates[pattern].rows)}, rank={templates[pattern].rank}')
     templates = {p: t for p, t in templates.items() if t.rank}
-    double_templates = (
-        {p: t for p, t in templates.items() if len(p[0]) == len(p[1]) == 2}
-        if eliminate_external_doubles
-        else {}
-    )
+    double_templates = ({p: t for p, t in templates.items() if len(p[0]) == len(p[1]) == 2}
+                        if eliminate_external_doubles else {})
     templates = {p: t for p, t in templates.items() if p not in double_templates}
     build_seconds = perf_counter() - started
     size = sum(pattern_counts[p] * t.rank for p, t in templates.items())
-    axis_counts = (
-        _external_axis_counts(ncore - frozen_core),
-        _external_axis_counts(nmo - ncore - ncas),
-    )
-    orbital_label_bytes = 4 * sum(
-        len(axis) * axis_counts[k][axis]
-        for k in range(2)
-        for axis in {p[k] for p in templates}
-    )
+    axis_counts = (_external_axis_counts(ncore-frozen_core), _external_axis_counts(nmo-ncore-ncas))
+    orbital_label_bytes = 4 * sum(len(axis) * axis_counts[k][axis]
+                                  for k in range(2) for axis in {p[k] for p in templates})
     work_vectors = _MINRES_WORK_VECTORS if eliminate_external_doubles else 64
     # Krylov storage, RHS, diagonals, amplitudes and full-length temporaries.
     planned_bytes = size * 8 * work_vectors + retained_bytes + orbital_label_bytes
@@ -1818,14 +1640,8 @@ def solve_shared_fois(
             nv = nmo - nocc
             width = min(nv, max(1, _DOUBLE_TILE_PAIRS // nv))
             parent_classes = {(1, 1), (1, 2), (2, 1)}
-            parent_rank = max(
-                (
-                    t.rank
-                    for p, t in templates.items()
-                    if tuple(map(len, p)) in parent_classes
-                ),
-                default=0,
-            )
+            parent_rank = max((t.rank for p, t in templates.items() if tuple(map(len, p)) in parent_classes),
+                              default=0)
             double_rank = max(t.rank for t in double_templates.values())
             planned_bytes += width * nv * (256 + 32 * parent_rank * (1 + double_rank))
             planned_bytes += 8 * nv * (nv + 1)
@@ -1833,11 +1649,17 @@ def solve_shared_fois(
             planned_bytes += 16 * nh * (nh + 1)
             if isinstance(eri, ReferencePairFactors):
                 planned_bytes += 16 * len(eri.factors) * (nv + width)
+    memory_breakdown = dict(retained_rank=int(size), host_vector_count=work_vectors,
+        host_vectors_bytes=int(size * 8 * work_vectors),
+        host_templates_bytes=int(retained_bytes), orbital_labels_bytes=int(orbital_label_bytes),
+        other_host_workspace_bytes=int(planned_bytes-size*8*work_vectors-retained_bytes-orbital_label_bytes),
+        host_minimum_bytes=int(planned_bytes))
+    if progress:
+        import json
+        progress('PT2 memory audit: ' + json.dumps(memory_breakdown, sort_keys=True))
     if max_memory_mb is not None and planned_bytes > max_memory_mb * 1024**2:
-        raise MemoryError(
-            f"Shared FIC workspace requires at least {planned_bytes / 1024**2:.1f} MiB; "
-            f"max_memory_mb={max_memory_mb}."
-        )
+        raise MemoryError(f'Shared FIC workspace requires at least {planned_bytes / 1024**2:.1f} MiB; '
+                          f'max_memory_mb={max_memory_mb}.')
     groups = _grouped_external_spaces(ncore, nmo, ncas, frozen_core, tuple(templates))
     diagonal_start = perf_counter()
     diagonal, slices = {}, {}
@@ -1852,86 +1674,43 @@ def solve_shared_fois(
             diagonal[pattern] = (hole_shifts, virtual_shifts, template.values)
         else:
             shifts = (hole_shifts[:, None] - virtual_shifts).ravel()
-            diagonal[pattern] = (
-                reference_active_fock + shifts[:, None] - template.values
-            )
+            diagonal[pattern] = reference_active_fock + shifts[:, None] - template.values
         slices[pattern] = slice(offset, offset + count)
         offset += count
     diagonal_seconds = perf_counter() - diagonal_start
     graph_start = perf_counter()
     if progress:
-        progress("Building shared inter-space Fock graph")
+        progress('Building shared inter-space Fock graph')
     graph_budget = None if budget is None else budget - planned_bytes
     pair_cache = excitation_pair_cache if excitation_pair_cache is not None else {}
-    cached_pairs = pair_cache.get("active_pair_integrals")
+    cached_pairs = pair_cache.get('active_pair_integrals')
     cached_bytes = cached_pairs.nbytes if cached_pairs is not None else 0
     del cached_pairs
     compact_graph = eliminate_external_doubles
     try:
-        connections, graph_bytes, topology_bytes = _fock_connections(
-            groups,
-            templates,
-            fock,
-            ncore,
-            ncas,
-            None if graph_budget is None else graph_budget - cached_bytes,
-            ic_convention=ic_convention,
-            fock_contraction=fock_contraction,
-            compact=compact_graph,
-        )
+        connections, graph_bytes, topology_bytes = _fock_connections(groups, templates, fock, ncore, ncas,
+            None if graph_budget is None else graph_budget-cached_bytes,
+            ic_convention=ic_convention, fock_contraction=fock_contraction, compact=compact_graph)
     except MemoryError:
         if not cached_bytes:
             raise
-        del pair_cache["active_pair_integrals"]
-        connections, graph_bytes, topology_bytes = _fock_connections(
-            groups,
-            templates,
-            fock,
-            ncore,
-            ncas,
-            graph_budget,
-            ic_convention=ic_convention,
-            fock_contraction=fock_contraction,
-            compact=compact_graph,
-        )
-    if (
-        max_memory_mb is not None
-        and planned_bytes + graph_bytes > max_memory_mb * 1024**2
-    ):
-        raise MemoryError("Shared FIC Fock graph exceeds max_memory_mb.")
+        del pair_cache['active_pair_integrals']
+        connections, graph_bytes, topology_bytes = _fock_connections(groups, templates, fock, ncore, ncas,
+            graph_budget, ic_convention=ic_convention, fock_contraction=fock_contraction, compact=compact_graph)
+    if max_memory_mb is not None and planned_bytes + graph_bytes > max_memory_mb * 1024**2:
+        raise MemoryError('Shared FIC Fock graph exceeds max_memory_mb.')
     graph_seconds = perf_counter() - graph_start
     doubles = None
     if double_templates:
-        doubles = _ExternalDoubles(
-            double_templates,
-            templates,
-            groups,
-            fock,
-            ncore,
-            ncas,
-            frozen_core,
-            reference_active_fock,
-            real_shift,
-            imaginary_shift,
-            screen_tol,
-        )
+        doubles = _ExternalDoubles(double_templates, templates, groups, fock, ncore, ncas, frozen_core,
+                                   reference_active_fock, real_shift, imaginary_shift, screen_tol)
 
     def unpack(vector):
-        return {
-            p: vector[slices[p]].reshape(len(keys), templates[p].rank)
-            for p, keys in groups.items()
-        }
-
+        return {p: vector[slices[p]].reshape(len(keys), templates[p].rank) for p, keys in groups.items()}
     def pack(parts):
-        return (
-            np.concatenate([parts[p].ravel() for p in groups])
-            if groups
-            else np.empty(0)
-        )
-
+        return np.concatenate([parts[p].ravel() for p in groups]) if groups else np.empty(0)
     from .caspt2 import _cpp_attr
-
-    graph_action = None if compact_graph else _cpp_attr("apply_fic_graph")
+    graph_action = None if compact_graph else _cpp_attr('apply_fic_graph')
     if compact_graph:
         from .fic_fock_action import apply_compact_fock_graph
 
@@ -1940,75 +1719,62 @@ def solve_shared_fois(
         # np.take can buffer its output, so reserve three bounded panels.
         graph_bytes += 24 * scratch
         if budget is not None and planned_bytes + graph_bytes > budget:
-            raise MemoryError("Shared FIC action workspace exceeds max_memory_mb.")
+            raise MemoryError('Shared FIC action workspace exceeds max_memory_mb.')
         workspace, transpose_workspace = np.empty(scratch), np.empty(scratch)
     elif graph_action is not None:
-        edges = [
-            (
-                slices[s].start,
-                slices[t].start,
-                *graph.shape[::-1],
-                matrix.shape[1],
-                matrix.shape[0],
-                np.asarray(graph.indptr, dtype=np.int64),
-                np.asarray(graph.indices, dtype=np.int64),
-                np.ascontiguousarray(graph.data),
-                np.ascontiguousarray(matrix),
-            )
-            for s, t, graph, matrix in connections
-        ]
-        scratch = max((max(e[2], e[3]) * min(e[4], e[5]) for e in edges), default=0)
-        graph_bytes += (
-            sum(e[6].nbytes + e[7].nbytes + e[9].nbytes for e in edges) + 16 * scratch
-        )
-        if budget is not None and planned_bytes + graph_bytes > budget:
-            raise MemoryError("Shared FIC action workspace exceeds max_memory_mb.")
-        workspace = np.empty(scratch)
-        transpose_workspace = np.empty(scratch)
+        edges=[(slices[s].start,slices[t].start,*graph.shape[::-1],matrix.shape[1],matrix.shape[0],
+                np.asarray(graph.indptr,dtype=np.int64),np.asarray(graph.indices,dtype=np.int64),
+                np.ascontiguousarray(graph.data),np.ascontiguousarray(matrix)) for s,t,graph,matrix in connections]
+        scratch=max((max(e[2],e[3])*min(e[4],e[5]) for e in edges),default=0)
+        graph_bytes+=sum(e[6].nbytes+e[7].nbytes+e[9].nbytes for e in edges)+16*scratch
+        if budget is not None and planned_bytes+graph_bytes>budget:
+            raise MemoryError('Shared FIC action workspace exceeds max_memory_mb.')
+        workspace=np.empty(scratch);transpose_workspace=np.empty(scratch)
 
     rhs_start = perf_counter()
     if progress:
-        progress(f"Building Hamiltonian RHS, contracted rank={size}")
+        progress(f'Building Hamiltonian RHS, contracted rank={size}')
     coefficients = None
     active_pair_bytes, active_pair_reused = 0, False
+    integral_device_bytes = 0
+    integral_device_setup_seconds = 0.
     if eliminate_external_doubles:
         coefficients = _ExcitationCoefficients(h1, eri, ncore, ncas, frozen_core)
+        if integral_backend == 'gpu':
+            from ..ri_device import RIPairDevice
+            setup_start = perf_counter()
+            if budget is not None and integral_memory_mb * 2**20 > budget:
+                raise MemoryError('Integral device reservation exceeds max_memory_mb.')
+            coefficients.pair_device = RIPairDevice(eri.factors, max_memory_mb=integral_memory_mb)
+            coefficients.pair_device.xp.cuda.Stream.null.synchronize()
+            integral_device_bytes = coefficients.pair_device.workspace_bytes
+            integral_device_setup_seconds = perf_counter() - setup_start
         if groups:
-            active_pair_bytes, active_pair_reused = (
-                coefficients.prepare_active_pair_integrals(
-                    None if budget is None else budget - planned_bytes - graph_bytes,
-                    pair_cache,
-                )
-            )
+            active_pair_bytes, active_pair_reused = coefficients.prepare_active_pair_integrals(
+                None if budget is None else budget - planned_bytes - graph_bytes, pair_cache)
         b = np.empty(size)
         rhs = unpack(b)
-        for p, keys in groups.items():
-            templates[p].tiled_rhs(keys, coefficients, out=rhs[p])
+        if rhs_backend == 'gpu':
+            from .pt2_device import RetainedRHSDevice
+            retained_rhs = RetainedRHSDevice(coefficients, templates, size, budget-integral_device_bytes)
+            retained_rhs.rhs(templates, groups, slices, b)
+            del retained_rhs
+        else:
+            for p, keys in groups.items():
+                templates[p].tiled_rhs(keys, coefficients, out=rhs[p])
     else:
-        single, pair, transition_ids = _hamiltonian_coefficients(
-            h1, eri, ncore, ncas, frozen_core
-        )
-        rhs = {
-            p: templates[p].rhs(keys, ncore, single, pair, transition_ids)
-            @ templates[p].vectors
-            for p, keys in groups.items()
-        }
+        single, pair, transition_ids = _hamiltonian_coefficients(h1, eri, ncore, ncas, frozen_core)
+        rhs = {p: templates[p].rhs(keys, ncore, single, pair, transition_ids) @ templates[p].vectors
+               for p, keys in groups.items()}
     rhs_seconds = diagonal_seconds + perf_counter() - rhs_start
-
     def diagonal_blocks(shifted_equation=True):
         for pattern, (holes, virtuals, active_values) in diagonal.items():
             rank, nv = len(active_values), len(virtuals)
             rows_per_block = max(1, _DIAGONAL_BLOCK_SIZE // rank)
             for first in range(0, len(groups[pattern]), rows_per_block):
-                rows = np.arange(
-                    first, min(first + rows_per_block, len(groups[pattern]))
-                )
-                values = (
-                    reference_active_fock
-                    + holes[rows // nv, None]
-                    - virtuals[rows % nv, None]
-                    - active_values
-                ).ravel()
+                rows = np.arange(first, min(first + rows_per_block, len(groups[pattern])))
+                values = (reference_active_fock + holes[rows // nv, None]
+                          - virtuals[rows % nv, None] - active_values).ravel()
                 if shifted_equation:
                     values -= real_shift
                     if imaginary_shift:
@@ -2025,9 +1791,7 @@ def solve_shared_fois(
         if not imaginary_shift:
             for rows, values in diagonal_blocks():
                 if np.any((abs(values) < screen_tol) & (abs(b[rows]) > screen_tol)):
-                    raise ZeroDivisionError(
-                        "Near-zero shared FIC-CASPT2 denominator; use an imaginary shift."
-                    )
+                    raise ZeroDivisionError('Near-zero shared FIC-CASPT2 denominator; use an imaginary shift.')
     else:
         shifted = {}
         for p, d in diagonal.items():
@@ -2037,9 +1801,7 @@ def solve_shared_fois(
                 values = np.where(near, np.copysign(screen_tol, values), values)
                 values += imaginary_shift**2 / values
             elif np.any(near & (abs(rhs[p]) > screen_tol)):
-                raise ZeroDivisionError(
-                    "Near-zero shared FIC-CASPT2 denominator; use an imaginary shift."
-                )
+                raise ZeroDivisionError('Near-zero shared FIC-CASPT2 denominator; use an imaginary shift.')
             shifted[p] = values
         if diagonal:
             del d, near, values
@@ -2047,8 +1809,32 @@ def solve_shared_fois(
             action_diagonals = pack(diagonal), pack(shifted)
             diagonal.clear()
             shifted.clear()
-
+    gpu_fock = gpu_doubles = None
+    phase_device_bytes = 0
+    phase_start = perf_counter()
+    if fock_backend == 'gpu':
+        from .pt2_device import FockDevice
+        gpu_fock = FockDevice(groups, templates, slices, connections, diagonal_blocks, size,
+                              budget-integral_device_bytes, real_shift=real_shift,
+                              imaginary_shift=imaginary_shift, screen_tol=screen_tol)
+        phase_device_bytes += gpu_fock.workspace_bytes
+    if doubles_backend == 'gpu' and doubles is not None:
+        from .pt2_device import DoublesDevice
+        gpu_doubles = DoublesDevice(doubles, coefficients, groups, templates, slices, size,
+                                    budget-integral_device_bytes-phase_device_bytes,
+                                    workspace=None if gpu_fock is None else gpu_fock.workspace,
+                                    fused=any(doubles.edges.values()))
+        phase_device_bytes += gpu_doubles.workspace_bytes
+    if gpu_fock is not None or gpu_doubles is not None:
+        coefficients.pair_device.xp.cuda.Stream.null.synchronize()
+    phase_setup_seconds = perf_counter()-phase_start
     def action(vector, shifted_equation=True, out=None):
+        if gpu_fock is not None:
+            _, device_result = gpu_fock.apply(vector, shifted_equation, out)
+            if out is None:
+                return gpu_fock.cp.asnumpy(device_result)
+            device_result.get(out=out)
+            return out
         if compact_graph:
             add = out is not None
             if out is None:
@@ -2058,18 +1844,11 @@ def solve_shared_fois(
                     out[rows] += vector[rows] * values
                 else:
                     np.multiply(vector[rows], values, out=out[rows])
-            apply_compact_fock_graph(
-                unpack(vector), unpack(out), connections, workspace, transpose_workspace
-            )
+            apply_compact_fock_graph(unpack(vector), unpack(out), connections,
+                                     workspace, transpose_workspace)
             return out
         if graph_action is not None:
-            return graph_action(
-                vector,
-                action_diagonals[int(shifted_equation)],
-                edges,
-                workspace,
-                transpose_workspace,
-            )
+            return graph_action(vector,action_diagonals[int(shifted_equation)],edges,workspace,transpose_workspace)
         x = unpack(vector)
         d = shifted if shifted_equation else diagonal
         y = {p: d[p] * x[p] for p in groups}
@@ -2082,31 +1861,39 @@ def solve_shared_fois(
                 y[t] -= (graph @ x[s]) @ matrix.T
                 y[s] -= graph.T @ (x[t] @ matrix)
         return pack(y)
-
     def double_rhs_feedback(result):
+        if gpu_doubles is not None:
+            return gpu_doubles.feedback(result)
         output = unpack(result)
         for pattern, holes, virtuals, _, shifted, raw in doubles.tiles(coefficients):
             tile_rhs = doubles.templates[pattern].project_rhs(raw)
             doubles.apply(pattern, holes, virtuals, None, output, tile_rhs, shifted)
         return result
 
-    feedback_apply_seconds = 0.0
+    feedback_apply_seconds = 0.
 
     def reduced_action(vector, out=None):
         nonlocal feedback_apply_seconds
+        if gpu_fock is not None:
+            dx, dy = gpu_fock.apply(vector, initial=out)
+            if coupled_doubles:
+                started_feedback = perf_counter()
+                gpu_feedback.apply_device(dx, dy)
+                feedback_apply_seconds += perf_counter()-started_feedback
+            if out is None:
+                return gpu_fock.cp.asnumpy(dy)
+            dy.get(out=out)
+            return out
         result = action(vector, out=out)
         if coupled_doubles:
             started_feedback = perf_counter()
-            if executor is None:
-                apply_external_double_feedback(
-                    vector, result, hole_pairs, *feedback_arrays
-                )
+            if gpu_feedback is not None:
+                gpu_feedback(vector, result)
+            elif executor is None:
+                apply_external_double_feedback(vector, result, hole_pairs, *feedback_arrays)
             else:
-
                 def apply_chunk(pairs):
-                    apply_external_double_feedback(
-                        vector, result, pairs, *feedback_arrays
-                    )
+                    apply_external_double_feedback(vector, result, pairs, *feedback_arrays)
 
                 for batch in parallel_rounds:
                     list(executor.map(apply_chunk, batch))
@@ -2115,29 +1902,26 @@ def solve_shared_fois(
 
     coupled_doubles = doubles is not None and any(doubles.edges.values())
     workers = 1
+    gpu_feedback = None
     if coupled_doubles:
-        from .external_double_feedback import (
-            apply_external_double_feedback,
-            disjoint_hole_pair_rounds,
-        )
-
+        from .external_double_feedback import apply_external_double_feedback, disjoint_hole_pair_rounds
         feedback_arrays = doubles.feedback_arrays(slices, templates)
         hole_pairs = np.column_stack(np.triu_indices(doubles.nholes))
         count = sum(doubles.counts.values())
-        if count >= _DOUBLE_TILE_PAIRS:
-            workers = _resolve_direct_workers(
-                direct_workers, doubles.nholes // 2, count
-            )
+        if schur_backend == 'gpu':
+            from .schur_gpu import SchurGPU
+            remaining_mb = None if budget is None else (budget-integral_device_bytes-phase_device_bytes)/2**20
+            gpu_feedback = SchurGPU(size, hole_pairs, feedback_arrays,
+                                    max_memory_mb=remaining_mb, device_only=gpu_fock is not None)
+        if schur_backend == 'cpu' and count >= _DOUBLE_TILE_PAIRS:
+            workers = _resolve_direct_workers(direct_workers, doubles.nholes // 2, count)
         if workers > 1:
-            parallel_rounds = [
-                np.array_split(pairs, min(workers, len(pairs)))
-                for pairs in disjoint_hole_pair_rounds(doubles.nholes)
-                if len(pairs)
-            ]
+            parallel_rounds = [np.array_split(pairs, min(workers, len(pairs)))
+                               for pairs in disjoint_hole_pair_rounds(doubles.nholes) if len(pairs)]
             # Compile the workers' signature before their first concurrent call.
-            apply_external_double_feedback(
-                b, np.empty(0), hole_pairs[:0], *feedback_arrays
-            )
+            apply_external_double_feedback(b, np.empty(0), hole_pairs[:0], *feedback_arrays)
+    if gpu_doubles is not None:
+        gpu_doubles.schur = gpu_feedback
     feedback_start = perf_counter()
     solve_rhs = b
     if coupled_doubles:
@@ -2146,12 +1930,11 @@ def solve_shared_fois(
         double_rhs_feedback(b)
         np.negative(b, out=b)
     feedback_seconds = perf_counter() - feedback_start
-
     def preconditioner_blocks(positive=True):
         for rows, values in diagonal_blocks():
             # Preserve the exact action diagonal. Regularize only the
             # preconditioner for uncoupled zero-denominator modes.
-            values[abs(values) < screen_tol] = 1.0
+            values[abs(values) < screen_tol] = 1.
             if positive:
                 np.abs(values, out=values)
             yield rows, values
@@ -2162,96 +1945,71 @@ def solve_shared_fois(
         for rows, values in preconditioner_blocks(positive=False):
             np.divide(solve_rhs[rows], values, out=initial[rows])
     else:
-        denominators = (
-            action_diagonals[1].copy() if graph_action is not None else pack(shifted)
-        )
-        denominators[abs(denominators) < screen_tol] = 1.0
+        denominators = action_diagonals[1].copy() if graph_action is not None else pack(shifted)
+        denominators[abs(denominators) < screen_tol] = 1.
         initial = solve_rhs / denominators
     # This Gram cache accelerates RHS and bra projections, but the Schur
     # action uses only RI factors. Do not retain it alongside Krylov vectors.
-    rebuild_pairs = bool(
-        active_pair_bytes and size and (connections or coupled_doubles)
-    )
+    rebuild_pairs = bool(active_pair_bytes and size and (connections or coupled_doubles))
     if rebuild_pairs:
         coefficients.active_pair_integrals = None
-        pair_cache.pop("active_pair_integrals", None)
+        pair_cache.pop('active_pair_integrals', None)
     solve_start = perf_counter()
     history = []
     iterations = 0
-    solver = "shared_block_direct"
+    solver = 'shared_block_direct'
     if progress:
-        progress(f"Solving coupled equation: graph terms={len(connections)}")
+        progress(f'Solving coupled equation: graph terms={len(connections)}')
     if size and (connections or coupled_doubles):
         lhs = LinearOperator((size, size), matvec=reduced_action, dtype=float)
-        with (
-            ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()
-        ) as executor:
+        with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as executor:
             if eliminate_external_doubles:
-                solver = "coupled_template_minres"
+                solver = 'coupled_template_minres'
                 solution, iterations, history = _solve_shared_minres(
-                    lhs,
-                    solve_rhs,
-                    denominators,
-                    initial,
-                    solver_tol,
-                    max_iterations,
-                    accumulate=reduced_action,
-                )
+                    lhs, solve_rhs, denominators, initial, solver_tol, max_iterations,
+                    accumulate=reduced_action)
             else:
-                solver = "coupled_template_gmres"
-                pre = LinearOperator(
-                    (size, size), matvec=lambda x, d=denominators: x / d, dtype=float
-                )
-                solution, info = gmres(
-                    lhs,
-                    solve_rhs,
-                    x0=initial,
-                    M=pre,
-                    rtol=solver_tol,
-                    atol=1e-13,
-                    restart=min(40, size),
-                    maxiter=max(1, (max_iterations + 39) // 40),
-                    callback=lambda r: history.append(float(r)),
-                    callback_type="pr_norm",
-                )
+                solver = 'coupled_template_gmres'
+                pre = LinearOperator((size, size), matvec=lambda x: x / denominators, dtype=float)
+                solution, info = gmres(lhs, solve_rhs, x0=initial, M=pre, rtol=solver_tol, atol=1e-13,
+                    restart=min(40, size), maxiter=max(1, (max_iterations + 39)//40),
+                    callback=lambda r: history.append(float(r)), callback_type='pr_norm')
                 iterations = len(history)
                 if info:
-                    raise RuntimeError(
-                        f"Shared FIC-CASPT2 did not converge: GMRES info={info}."
-                    )
+                    raise RuntimeError(f'Shared FIC-CASPT2 did not converge: GMRES info={info}.')
     else:
         solution = initial
+    krylov_seconds = perf_counter() - solve_start
     del denominators, initial, solve_rhs
     if rebuild_pairs:
         pair_restore_start = perf_counter()
         coefficients.prepare_active_pair_integrals(
-            None if budget is None else budget - planned_bytes - graph_bytes, pair_cache
-        )
+            None if budget is None else budget - planned_bytes - graph_bytes, pair_cache)
         rhs_seconds += perf_counter() - pair_restore_start
     if coupled_doubles:
         rhs_restore_start = perf_counter()
-        for p, keys in groups.items():
-            templates[p].tiled_rhs(keys, coefficients, out=rhs[p])
+        if rhs_backend == 'gpu':
+            retained_rhs = RetainedRHSDevice(coefficients, templates, size,
+                budget-integral_device_bytes-phase_device_bytes-getattr(gpu_feedback, 'workspace_bytes', 0))
+            retained_rhs.rhs(templates, groups, slices, b)
+            del retained_rhs
+        else:
+            for p, keys in groups.items():
+                templates[p].tiled_rhs(keys, coefficients, out=rhs[p])
         rhs_seconds += perf_counter() - rhs_restore_start
     transition_couplings = None
     bras = []
     if transition_ci is not None:
         if engine is None:
-            raise NotImplementedError(
-                "Shared multistate couplings require RDM contractions."
-            )
-        import copy
-
+            raise NotImplementedError('Shared multistate couplings require RDM contractions.')
         from .rdm_contractions import RDMContractions
-
+        import copy
         transition_couplings = np.zeros(len(transition_ci))
         for bra in transition_ci:
             density = RDMContractions.transition(ci, bra, binary)
             bra_templates = {}
             for pattern, template in (templates | double_templates).items():
-                gram = density.matrix(
-                    template.operators, template.operators, template.ncore
-                )
+                gram = density.matrix(template.operators, template.operators, template.ncore)
                 proxy = copy.copy(template)
                 # All Hamiltonian generators must survive even when a ket's
                 # corresponding generator vanishes (transition density).
@@ -2262,34 +2020,32 @@ def solve_shared_fois(
             bras.append(bra_templates)
 
     x = unpack(solution)
-    double_energy = double_nonvariational = double_norm = double_rhs_norm = 0.0
-    double_residual = double_equation_residual = 0.0
-    cross = np.zeros_like(solution) if coupled_doubles else 0.0
+    double_energy = double_nonvariational = double_norm = double_rhs_norm = 0.
+    double_residual = double_equation_residual = 0.
+    cross = np.zeros_like(solution) if coupled_doubles and gpu_doubles is None else 0.
     reconstruction_start = perf_counter()
-    if doubles is not None:
+    if gpu_doubles is not None:
+        cross, totals = gpu_doubles.reconstruct(solution, bras)
+        (double_energy, double_nonvariational, double_norm, double_rhs_norm,
+         double_residual, double_equation_residual) = totals[:6]
+        if bras:
+            transition_couplings += totals[6:]
+    elif doubles is not None:
         tile_feedback = unpack(cross) if coupled_doubles else {}
         for pattern, holes, virtuals, diag, shifted, raw in doubles.tiles(coefficients):
             tile_rhs = double_templates[pattern].project_rhs(raw)
-            amp, tile_cross = doubles.apply(
-                pattern, holes, virtuals, x, tile_feedback, tile_rhs, shifted
-            )
+            amp, tile_cross = doubles.apply(pattern, holes, virtuals, x, tile_feedback, tile_rhs, shifted)
             tile_applied = diag * amp + tile_cross
             double_energy += float(np.sum(amp * (2 * tile_rhs - tile_applied)))
             double_nonvariational += float(np.sum(tile_rhs * amp))
             double_norm += float(np.sum(amp**2))
             double_rhs_norm += float(np.sum(tile_rhs**2))
-            double_residual += float(
-                np.sum((tile_applied - real_shift * amp - tile_rhs) ** 2)
-            )
-            double_equation_residual += float(
-                np.sum((shifted * amp + tile_cross - tile_rhs) ** 2)
-            )
+            double_residual += float(np.sum((tile_applied - real_shift * amp - tile_rhs)**2))
+            double_equation_residual += float(np.sum((shifted * amp + tile_cross - tile_rhs)**2))
             for k, bra in enumerate(bras):
-                transition_couplings[k] += float(
-                    np.sum(bra[pattern].project_rhs(raw) * amp)
-                )
+                transition_couplings[k] += float(np.sum(bra[pattern].project_rhs(raw) * amp))
     reconstruction_seconds = perf_counter() - reconstruction_start
-    if doubles is not None:
+    if doubles is not None and gpu_doubles is None:
         del tile_feedback
     applied = action(solution, False)
     applied += cross
@@ -2297,10 +2053,8 @@ def solve_shared_fois(
     if compact_graph:
         # The graph and external-double contribution are identical in both
         # equations. Only the diagonal changes, so reuse the unshifted action.
-        unshifted_residual_sq = equation_residual_sq = 0.0
-        for (rows, raw), (_, shifted_values) in zip(
-            diagonal_blocks(False), diagonal_blocks(True)
-        ):
+        unshifted_residual_sq = equation_residual_sq = 0.
+        for (rows, raw), (_, shifted_values) in zip(diagonal_blocks(False), diagonal_blocks(True)):
             residual_block = applied[rows] - b[rows]
             equation_block = residual_block + (shifted_values - raw) * solution[rows]
             if real_shift:
@@ -2320,134 +2074,72 @@ def solve_shared_fois(
         equation_residual_sq = np.dot(equation_residual, equation_residual)
         del equation_residual, cross
     ax = unpack(applied)
-    if bras:
+    if bras and rhs_backend == 'gpu':
+        retained_rhs = RetainedRHSDevice(coefficients, templates, size,
+            budget-integral_device_bytes-phase_device_bytes-getattr(gpu_feedback, 'workspace_bytes', 0))
+        transition_couplings += retained_rhs.transition(templates, groups, slices, solution, bras)
+        del retained_rhs
+    elif bras:
         for pattern, keys in groups.items():
             ket = x[pattern]
             if coefficients is None:
                 for k, bra in enumerate(bras):
                     proxy = bra[pattern]
-                    rhs_bra = (
-                        proxy.rhs(keys, ncore, single, pair, transition_ids)
-                        @ proxy.vectors
-                    )
+                    rhs_bra = proxy.rhs(keys, ncore, single, pair, transition_ids) @ proxy.vectors
                     transition_couplings[k] += float(np.sum(rhs_bra * ket))
             else:
-                projections = [
-                    (bra[pattern].nonzero, bra[pattern].rhs_projection())
-                    for bra in bras
-                ]
+                projections = [(bra[pattern].nonzero, bra[pattern].rhs_projection()) for bra in bras]
                 for rows, raw in templates[pattern].rhs_batches(keys, coefficients):
                     for k, (columns, projection) in enumerate(projections):
-                        transition_couplings[k] += float(
-                            np.sum((raw[:, columns] @ projection) * ket[rows])
-                        )
+                        transition_couplings[k] += float(np.sum((raw[:, columns] @ projection) * ket[rows]))
     components = {}
     nonvariational_components = {}
-    classes = {
-        (2, 2): 0,
-        (2, 1): 1,
-        (1, 2): 2,
-        (2, 0): 3,
-        (0, 2): 4,
-        (1, 1): 5,
-        (1, 0): 6,
-        (0, 1): 7,
-    }
+    classes = {(2, 2): 0, (2, 1): 1, (1, 2): 2, (2, 0): 3,
+               (0, 2): 4, (1, 1): 5, (1, 0): 6, (0, 1): 7}
     for i, name in enumerate(CASPT2_PERTURBER_CLASSES):
         pats = [p for p in groups if classes[len(p[0]), len(p[1])] == i]
-        nonvariational_components[name] = sum(
-            float(np.sum(rhs[p] * x[p])) for p in pats
-        )
-        components[name] = CASPT2Component(
-            name,
-            sum(
-                len(groups[p])
-                * (templates[p].rank if engine is not None else len(templates[p].rows))
-                for p in pats
-            ),
+        nonvariational_components[name] = sum(float(np.sum(rhs[p] * x[p])) for p in pats)
+        components[name] = CASPT2Component(name,
+            sum(len(groups[p]) * (templates[p].rank if engine is not None else len(templates[p].rows)) for p in pats),
             sum(float(np.sum(2 * rhs[p] * x[p] - x[p] * ax[p])) for p in pats),
-            sum(float(np.sum(x[p] ** 2)) for p in pats),
-        )
+            sum(float(np.sum(x[p]**2)) for p in pats))
     rank_doubles = 0
     raw_doubles = 0
     if doubles is not None:
-        rank_doubles = sum(
-            doubles.counts[p] * t.rank for p, t in double_templates.items()
-        )
-        raw_doubles = sum(
-            doubles.counts[p] * np.count_nonzero(t.nonzero)
-            for p, t in double_templates.items()
-        )
+        rank_doubles = sum(doubles.counts[p] * t.rank for p, t in double_templates.items())
+        raw_doubles = sum(doubles.counts[p] * np.count_nonzero(t.nonzero) for p, t in double_templates.items())
         name = CASPT2_PERTURBER_CLASSES[0]
         nonvariational_components[name] = double_nonvariational
-        components[name] = CASPT2Component(
-            name, rank_doubles, double_energy, double_norm
-        )
+        components[name] = CASPT2Component(name, rank_doubles, double_energy, double_norm)
     rhs_norm = max(np.sqrt(np.dot(b, b) + double_rhs_norm), 1e-300)
     residual = np.sqrt(unshifted_residual_sq + double_residual)
     regularized = np.sqrt(equation_residual_sq + double_equation_residual) / rhs_norm
-    if (eliminate_external_doubles or connections) and regularized > max(
-        10 * solver_tol, 1e-11
-    ):
-        raise RuntimeError(
-            f"Shared FIC-CASPT2 full equation residual is {regularized:g}."
-        )
+    if (eliminate_external_doubles or connections) and regularized > max(10 * solver_tol, 1e-11):
+        raise RuntimeError(f'Shared FIC-CASPT2 full equation residual is {regularized:g}.')
     # RHS/cache construction and post-solve diagnostics reserve six
     # full vectors. The ten-vector Krylov reserve runs with no Gram cache.
-    phase_bytes = (
-        max(
-            planned_bytes,
-            planned_bytes - size * 8 * (work_vectors - 6) + active_pair_bytes,
-        )
-        if rebuild_pairs
-        else planned_bytes + active_pair_bytes
-    )
-    return dict(
-        energy=float(energy),
-        nonvariational=float(b @ solution + double_nonvariational),
+    phase_bytes = (max(planned_bytes, planned_bytes - size * 8 * (work_vectors - 6)
+                       + active_pair_bytes) if rebuild_pairs else planned_bytes + active_pair_bytes)
+    return dict(energy=float(energy), nonvariational=float(b @ solution + double_nonvariational),
         transition_couplings=transition_couplings,
         nonvariational_components=nonvariational_components,
-        norm=float(solution @ solution + double_norm),
-        components=components,
-        rank=size + rank_doubles,
-        iterative_rank=size,
-        eliminated_groups=sum(doubles.counts.values()) if doubles else 0,
+        norm=float(solution @ solution + double_norm), components=components, rank=size + rank_doubles,
+        iterative_rank=size, eliminated_groups=sum(doubles.counts.values()) if doubles else 0,
         external_double_workers=workers,
-        raw_count=sum(
-            len(groups[p]) * np.count_nonzero(templates[p].nonzero) for p in groups
-        )
-        + raw_doubles,
-        template_count=len(templates) + len(double_templates),
-        template_rows=sum(len(t.rows) for t in templates.values()),
+        raw_count=sum(len(groups[p]) * np.count_nonzero(templates[p].nonzero) for p in groups) + raw_doubles,
+        template_count=len(templates) + len(double_templates), template_rows=sum(len(t.rows) for t in templates.values()),
         logical_rows=sum(len(groups[p]) * len(templates[p].rows) for p in groups),
-        active_pair_bytes=active_pair_bytes,
-        active_pair_reused=active_pair_reused,
-        solver=solver,
-        work_vectors=work_vectors,
-        orbital_label_bytes=orbital_label_bytes,
-        fock_topology_bytes=topology_bytes,
-        fock_graph_bytes=graph_bytes,
-        planned_bytes=max(
-            phase_bytes + graph_bytes,
-            engine.workspace_bytes if engine is not None else 0,
-        ),
-        groups=sum(map(len, groups.values())),
-        graph_terms=len(connections),
-        iterations=iterations,
-        history=history,
-        residual=float(residual),
-        relative_residual=float(residual / rhs_norm),
-        equation_residual=float(regularized),
-        timings=dict(
-            template_build_s=build_seconds,
-            rhs_s=rhs_seconds,
-            external_doubles_feedback_s=feedback_seconds if coupled_doubles else 0.0,
-            external_doubles_matvec_s=feedback_apply_seconds,
-            external_doubles_reconstruction_s=(
-                reconstruction_seconds if doubles else 0.0
-            ),
-            fock_graph_s=graph_seconds,
-            solve_s=perf_counter() - solve_start,
-            total_s=perf_counter() - started,
-        ),
-    )
+        active_pair_bytes=active_pair_bytes, active_pair_reused=active_pair_reused,
+        integral_device_bytes=integral_device_bytes, phase_device_bytes=phase_device_bytes,
+        solver=solver, work_vectors=work_vectors, orbital_label_bytes=orbital_label_bytes,
+        fock_topology_bytes=topology_bytes, fock_graph_bytes=graph_bytes,
+        planned_bytes=max(phase_bytes + graph_bytes, engine.workspace_bytes if engine is not None else 0), groups=sum(map(len, groups.values())),
+        graph_terms=len(connections), iterations=iterations, history=history,
+        residual=float(residual), relative_residual=float(residual / rhs_norm), equation_residual=float(regularized),
+        timings=dict(template_build_s=build_seconds, rhs_s=rhs_seconds,
+                     integral_device_setup_s=integral_device_setup_seconds, gpu_phase_setup_s=phase_setup_seconds, krylov_s=krylov_seconds,
+                     external_doubles_feedback_s=feedback_seconds if coupled_doubles else 0.,
+                     external_doubles_matvec_s=feedback_apply_seconds,
+                     external_doubles_reconstruction_s=reconstruction_seconds if doubles else 0.,
+                     fock_graph_s=graph_seconds, solve_s=perf_counter()-solve_start,
+                     total_s=perf_counter()-started))

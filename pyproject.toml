@@ -125,6 +125,7 @@ include = ["pyqed*"]
 namespaces = false
 
 [tool.setuptools.package-data]
+"pyqed.qchem.mcscf" = ["schur_gpu.cu"]
 "pyqed" = ["*.hpp"]
 "pyqed.qchem" = [
     "*.hpp",
