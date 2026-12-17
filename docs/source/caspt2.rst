@@ -20,6 +20,13 @@ sensitivity to the active space, basis, metric thresholds and level shift.
 Single-state calculation
 ------------------------
 
+Single-state CASPT2 also accepts spin-adapted full-CAS coefficients in
+Shavitt path order, either directly or through a converged CASSCF reference.
+It uses Clebsch–Gordan coefficients to express the same roots in the
+fixed-spin-projection determinant basis for the contraction. This temporary
+expansion scales with the determinant space and leaves the input CI vectors
+unchanged. It does not repeat the CI solve.
+
 .. code-block:: python
 
    from pyqed.qchem import CASPT2, CASSCF, Molecule

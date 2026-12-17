@@ -584,6 +584,29 @@ def test_fully_contracted_caspt2_accepts_converged_casscf_driver():
     assert pt.contracted_residual_norm < 1.0e-10
 
 
+def test_single_state_caspt2_accepts_csf_coefficients():
+    # In CAS(2,2) the open-shell singlet has equal coefficients in
+    # alpha-before-beta determinant order. The other two paths are paired.
+    mc = _lih_cas22()
+    expected = CASPT2(mc).run()
+    c = np.asarray(mc.ci[0]).reshape(2, 2)
+    np.testing.assert_allclose(c[0, 1], c[1, 0], atol=1e-10)
+    coeff = np.array([[c[0, 0], np.sqrt(2) * c[0, 1], c[1, 1]]])
+    inner = SimpleNamespace(
+        mf=mc.mf, mo_coeff=mc.mo_coeff, ncas=2, ncore=mc.ncore, e_tot=mc.e_tot,
+        nelecas_spin=(1, 1), multiplicity=1, ci_basis="csf", ci=coeff, binary=None,
+        csf_paths=(bytes([3, 0]), bytes([1, 2]), bytes([0, 3])),
+    )
+    driver = SimpleNamespace(mf=mc.mf, casci=inner, converged=True)
+    for reference in (inner, driver):
+        pt = CASPT2(reference)
+        np.testing.assert_allclose(pt.run(), expected, atol=1e-10, rtol=0)
+        assert pt.mc is reference and inner.ci is coeff and inner.binary is None
+    driver.converged = False
+    with pytest.raises(ValueError, match="Converge CASSCF"):
+        CASPT2(driver).run()
+
+
 def test_caspt2_en_zeroth_order_is_available():
     mc = _lih_cas22()
 

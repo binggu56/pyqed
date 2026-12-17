@@ -469,11 +469,21 @@ class CASPT2:
         """Evaluate CASPT2 and retain an explicit success/failure state."""
         self.success = False
         self.message = "CASPT2 is running."
+        reference = self.mc
         try:
+            inner = getattr(reference, "casci", None)
+            source = inner if getattr(inner, "ci_basis", None) == "csf" else reference
+            if getattr(source, "ci_basis", None) == "csf":
+                if source is not reference and not reference.converged:
+                    raise ValueError("Converge CASSCF before using its CSF roots for CASPT2")
+                from .csf_reference import _determinant_reference
+                self.mc = _determinant_reference(source)
             result = self._run_impl()
         except Exception as exc:
             self.message = f"CASPT2 failed: {exc}"
             raise
+        finally:
+            self.mc = reference
         self.success = True
         self.message = "CASPT2 converged."
         return result
