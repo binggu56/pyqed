@@ -869,19 +869,7 @@ class Triatom(Molecule):
         if getattr(self.dvrs[-1], "measure", None) == "sin_theta":
             if J:
                 raise NotImplementedError("Sine-weighted factorized kinetics require J=0")
-            if self.coordinates == _JACOBI_COORDINATE:
-                terms = [("jacobi", c, *ops) for c, ops in self._jacobi_kinetic().terms]
-            elif self.coordinates == "qs-qa-theta":
-                terms = self.buildK_qs_qa_theta_terms(J=0, symmetrize=True)
-            else:
-                terms = self.buildK_product_terms(J=0)
-            size = int(np.prod(self.nx))
-
-            def apply(values):
-                packet = values.reshape(*self.nx, -1)
-                return self.applyK_product_terms(packet, terms=terms).reshape(values.shape)
-
-            return LinearOperator((size, size), matvec=apply, matmat=apply, rmatvec=apply, dtype=complex)
+            return self._kinetic_products().to_linear_operator()
 
         n_dim = self.ndim
         grids = [d.x for d in self.dvrs]
@@ -2509,6 +2497,16 @@ class Triatom(Molecule):
         self.exp_V = exp_V
         self.exp_V_half = exp_V_half
 
+    def _kinetic_products(self):
+        """Return the J=0 kinetic factors in the active DVR axis order."""
+        if self.coordinates == _JACOBI_COORDINATE:
+            return self._jacobi_kinetic()
+        if self.coordinates == "qs-qa-theta":
+            terms = self.buildK_qs_qa_theta_terms(J=0, symmetrize=True)
+        else:
+            terms = self.buildK_product_terms(J=0)
+        return keo_tools.SOP(tuple((coefficient, tuple(ops)) for _, coefficient, *ops in terms))
+
     def ldr(
         self,
         electronic=None,
@@ -2521,11 +2519,19 @@ class Triatom(Molecule):
         ec_tol=1.e-4,
         training=None,
         overlap="links",
-        sparse_kinetic=True,
+        npts=None,
+        hessian=None,
+        nsigma=5.,
+        full_angle=True,
     ):
         """Configure a nuclear representation and return its unified LDR solver.
 
-        Use mol.ldr(ec).build() after set_dvr(), or pass dvrs directly.
+        Use mol.ldr(ec, npts=(15, 15, 21)).build() to size the grid from
+        the fitted EC ground root at the current minimum. See set_dvr for
+        hessian, nsigma and full_angle. A supplied Hessian takes precedence.
+        Alternatively call set_dvr first or pass dvrs directly. Matrix-free
+        propagation applies J=0 factors with ordered raw link products
+        (adapted from Xie and Gu, arXiv:2501.05003) on nonperiodic axes.
         Reuse the molecule's coordinates and the fitted EC state selection
         unless overridden. States index energy-ordered roots at each point.
 
@@ -2560,7 +2566,11 @@ class Triatom(Molecule):
         from pyqed.ldr.core import _state_indices
 
         states = _state_indices(electronic, states, default=self.nstates)
-        if dvrs is None:
+        if npts is not None and dvrs is not None:
+            raise ValueError("Choose npts or dvrs")
+        if npts is None and (hessian is not None or nsigma != 5. or not full_angle):
+            raise ValueError("Automatic grid options require npts")
+        if npts is None and dvrs is None:
             if self.dvrs is None or coordinates != self.coordinates:
                 raise ValueError("Supply dvrs for these coordinates or configure them with set_dvr()")
             dvrs = self.dvrs
@@ -2575,6 +2585,13 @@ class Triatom(Molecule):
         self.coordinates = coordinates
         if jacobi_atoms is not None:
             self._jacobi_atoms = jacobi_atoms
+        if npts is not None:
+            from pyqed.qchem.ec import EC
+
+            model = electronic if hessian is None and isinstance(electronic, EC) else None
+            self.set_dvr(npts=npts, hessian=hessian, electronic=model,
+                         nsigma=nsigma, full_angle=full_angle)
+            dvrs = self.dvrs
         if isinstance(dvrs, DVR):
             dvr = dvrs
             axes = dvr.axes
@@ -2584,13 +2601,14 @@ class Triatom(Molecule):
             axes = tuple(dvrs)
             dvr = DVR.from_axes(axes, names=self.coordinate_labels)
 
-        self._configure_dvr(axes)
+        if npts is None:
+            self._configure_dvr(axes)
 
         return LDR(
             dvr,
             len(states),
             states=states,
-            kinetic=self.buildK(sparse=bool(sparse_kinetic)),
+            keo=self._kinetic_products(),
             average_paths=self.overlap_path_average,
             electronic=electronic,
             scan_provider=self, ec=ec, ec_tol=ec_tol, training=training,

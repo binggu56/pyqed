@@ -249,13 +249,15 @@ class SOP:
     def to_dense(self):
         return self.to_sparse().toarray()
 
+    def trace(self):
+        return sum(c * np.prod([a.diagonal().sum() for a in factors])
+                   for c, factors in self.terms)
+
     def to_linear_operator(self):
-        dense = self.to_dense()
-        return LinearOperator(
-            shape=dense.shape,
-            matvec=lambda v: dense @ v,
-            rmatvec=lambda v: dense @ v,
-        )
+        from .kinetic import factorized_operator
+
+        shape = tuple(a.shape[0] for a in self.terms[0][1])
+        return factorized_operator(self, shape, 1)
 
 
 @dataclass(frozen=True)

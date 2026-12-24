@@ -995,6 +995,14 @@ class LDR:
         if backend in self._kinetic_operators:
             self.kinetic_info = dict(self._kinetic_operator_info[backend])
             return self._kinetic_operators[backend]
+        if isinstance(self.keo, keo_tools.SOP) and backend == "auto" and not self.periodic_axes:
+            operator = kinetic_tools.factorized_operator(
+                self.keo, self.shape, self.nstates, links=self.links,
+                overlaps=self.overlaps, average_paths=self.average_paths)
+            self.kinetic_info = {"backend": "factorized", "terms": len(self.keo.terms)}
+            self._kinetic_operators[backend] = operator
+            self._kinetic_operator_info[backend] = dict(self.kinetic_info)
+            return operator
         if isinstance(self.keo, keo_tools.MPOComponents) and backend == "auto":
             raise NotImplementedError(
                 "matrix-free curvilinear KEO propagation uses TNLDR.from_ldr(); "
@@ -1120,6 +1128,8 @@ class LDR:
             )
         elif self.kinetic is not None:
             kinetic_trace = _kinetic_trace(self.kinetic)
+        elif isinstance(self.keo, keo_tools.SOP):
+            kinetic_trace = self.keo.trace()
         else:
             kinetic_trace = _kinetic_trace(self._kinetic_matrix_data())
         return self.nstates * kinetic_trace + np.sum(self._energies(time))
@@ -1499,7 +1509,8 @@ class LDR:
                 if not np.isfinite(norm) or norm == 0:
                     raise ValueError("Harmonic envelope is unresolved. Refine the grid")
                 return envelope / norm
-            kinetic = self._kinetic_matrix_data()
+            factorized = matrix_free and self.ngrid > 2 and isinstance(self.keo, keo_tools.SOP)
+            kinetic = self.keo.to_linear_operator() if factorized else self._kinetic_matrix_data()
             diagonal = sp.diags(potential.ravel(), format="csr")
             if matrix_free and self.ngrid > 2:
                 operator = sla.aslinearoperator(kinetic) + sla.aslinearoperator(diagonal)

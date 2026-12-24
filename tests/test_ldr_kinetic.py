@@ -388,7 +388,7 @@ def test_ldr_auto_selects_multidimensional_sine_prefix_fft():
     automatic = solver.kinetic_operator()
     automatic_info = dict(solver.kinetic_info)
     solver._trace()
-    solver.run(vector / np.linalg.norm(vector), dt=0.01, nsteps=2)
+    solver.run(vector / np.linalg.norm(vector), 0.01, 2)
 
     assert grid._K is None
     generic = solver.kinetic_operator(backend="generic")
@@ -434,3 +434,35 @@ def test_mixed_periodic_and_hermite_prefix_operator_matches_full_ldr():
         "fft",
         "direct",
     ]
+
+
+def test_factorized_mixed_derivatives_preserve_link_order_and_adjoint():
+    from pyqed.ldr.keo import SOP
+
+    rng = np.random.default_rng(1234)
+    shape = (3, 2, 4)
+    grid = DVR.from_axes(tuple(SineDVR(1., 2., n) for n in shape))
+
+    def random_matrix(n):
+        return rng.normal(size=(n, n)) + 1j*rng.normal(size=(n, n))
+
+    links = overlap.nearest(shape, lambda i, j: random_matrix(2)/4)
+    links[0, (0, 0, 0)][:, 1] = 0  # No inverse-link assumption.
+    ops = tuple(random_matrix(n) for n in shape)
+    keo = SOP(((1j, ops), (-1j, tuple(a.conj().T for a in ops))))
+    x = rng.normal(size=2*grid.size) + 1j*rng.normal(size=2*grid.size)
+    for average in (False, True):
+        solver = LDR(grid, 2, keo=keo, links=links, average_paths=average)
+        reference = solver.kinetic_matrix(sparse=True)
+        action = solver.kinetic_operator()
+        assert solver.kinetic_info["backend"] == "factorized"
+        np.testing.assert_allclose(action @ x, reference @ x, atol=1.e-12)
+        np.testing.assert_allclose(action.H @ x, reference @ x, atol=1.e-12)
+    # Full overlap input need not equal any linked product.
+    full = random_matrix(2*grid.size)
+    full = (full + full.conj().T).reshape(grid.size, 2, grid.size, 2)
+    for i in range(grid.size):
+        full[i, :, i, :] = np.eye(2)
+    solver = LDR(grid, 2, keo=keo, overlaps=full)
+    np.testing.assert_allclose(solver.kinetic_operator() @ x,
+                               solver.kinetic_matrix() @ x, atol=1.e-12)

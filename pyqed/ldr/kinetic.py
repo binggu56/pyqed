@@ -166,6 +166,129 @@ def block(
     return value.conjugate() if nstates is None else value.conj().T
 
 
+def _transport_axis(values, matrix, axis, link, side):
+    """Apply one factor, carrying amplitudes one nearest-neighbor step at a time."""
+    x = np.moveaxis(values, axis, 0)
+    n = len(x)
+    if link is None:
+        return np.moveaxis((matrix @ x.reshape(n, -1)).reshape(x.shape), 0, axis)
+    scale = (-1,) + (1,) * (x.ndim - 1)
+    y = np.zeros_like(x)
+    if side == 0:
+        y[:] = matrix.diagonal().reshape(scale) * x
+    if side >= 0:
+        right = x
+        for d in range(1, n):
+            right = np.einsum("...ij,...j->...i", link[:n-d], right[1:])
+            y[:-d] += matrix.diagonal(d).reshape(scale) * right
+    if side <= 0:
+        left = x
+        for d in range(1, n):
+            left = np.einsum("...ji,...j->...i", link[d-1:].conj(), left[:-1])
+            y[d:] += matrix.diagonal(-d).reshape(scale) * left
+    return np.moveaxis(y, 0, axis)
+
+
+def _paths(active, average):
+    """Yield (weight, ordered sweeps, diagonal-only axes) for one product."""
+    from itertools import permutations
+    from math import factorial
+
+    if average or len(active) < 2:
+        for order in permutations(active):
+            yield 1 / factorial(len(active)), [(i, 0) for i in order], ()
+        return
+
+    # In C order the first differing axis determines bra < ket. Apply
+    # the upper triangle right-to-left and the lower in reverse path order.
+    for pos, axis in enumerate(active[:-1]):
+        tail = [(i, 0) for i in active[pos+1:]]
+        yield 1, tail[::-1] + [(axis, 1)], active[:pos]
+        yield 1, [(axis, -1)] + tail, active[:pos]
+    yield 1, [(active[-1], 0)], active[:-1]
+
+
+def factorized_operator(keo, shape, nstates, *, links=None, overlaps=None, average_paths=False):
+    """Apply a sum of products on an open grid, optionally with electronic transport.
+
+    Reorder the linked products of Xie and Gu (arXiv:2501.05003) into
+    one-axis sweeps. This preserves raw links, including singular ones,
+    and the triangular path convention of block(). No path truncation or
+    inverse is used. Explicit all-pair overlaps are contracted row by row.
+    """
+    shape = tuple(shape)
+    size = int(np.prod(shape))
+    dimension = size * nstates
+    if tuple(a.shape[0] for a in keo.terms[0][1]) != shape:
+        raise ValueError("Kinetic factors must match the individual DVR axes")
+    terms = [(c, tuple(a.toarray() if sp.issparse(a) else np.asarray(a) for a in ops))
+             for c, ops in keo.terms]
+    fields = [None] * len(shape)
+    if links is not None:
+        for axis, n in enumerate(shape):
+            extent = list(shape)
+            extent[axis] = n-1
+            field = np.empty((*extent, nstates, nstates), complex)
+            for idx in np.ndindex(*extent):
+                field[idx] = overlap_tools.as_block(links[axis, idx], nstates)
+            fields[axis] = np.moveaxis(field, axis, 0)
+    if overlaps is not None:
+        blocks = np.asarray(overlaps).reshape(size, nstates, size, nstates)
+
+    def plan(terms):
+        for coefficient, ops in terms:
+            active = tuple(i for i, a in enumerate(ops) if np.count_nonzero(a) !=
+                           np.count_nonzero(a.diagonal()))
+            stationary = tuple(i for i in range(len(shape)) if i not in active)
+            paths = (_paths(active, average_paths) if links is not None else
+                     [(1, [(i, 0) for i in active], ())])
+            for weight, sweeps, fixed in paths:
+                diagonals = []
+                for i in stationary + fixed:
+                    diag = ops[i].diagonal()
+                    if not diag.any():
+                        break
+                    if not np.all(diag == 1):
+                        diagonals.append(diag.reshape((len(diag),) + (1,)*(len(shape)-i)))
+                else:
+                    yield coefficient * weight, diagonals, [(i, ops[i], side) for i, side in sweeps]
+
+    def action(terms):
+        if overlaps is not None:
+            def full(vector):
+                x = vector.reshape(size, nstates)
+                y = np.empty_like(x, dtype=complex)
+                for row, idx in enumerate(np.ndindex(*shape)):
+                    weights = np.zeros(shape, complex)
+                    for c, ops in terms:
+                        factor = c
+                        for i, a in zip(idx, ops):
+                            factor = np.multiply.outer(factor, a[i])
+                        weights += factor
+                    y[row] = np.einsum("j,ajb,jb->a", weights.ravel(), blocks[row], x)
+                return y.ravel()
+            return full
+
+        products = tuple(plan(terms))
+
+        def apply(vector):
+            x = np.asarray(vector, complex).reshape(*shape, nstates)
+            y = np.zeros_like(x)
+            for c, diagonals, sweeps in products:
+                z = x
+                for diagonal in diagonals:
+                    z = z * diagonal
+                for axis, a, side in sweeps:
+                    z = _transport_axis(z, a, axis, fields[axis], side)
+                y += c * z
+            return y.ravel()
+        return apply
+
+    adjoint = [(np.conj(c), tuple(a.conj().T for a in ops)) for c, ops in terms]
+    return LinearOperator((dimension, dimension), matvec=action(terms),
+                          rmatvec=action(adjoint), dtype=complex)
+
+
 def linked(
     kinetic,
     shape,

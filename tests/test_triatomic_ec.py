@@ -460,10 +460,23 @@ def test_automatic_rhf_grid(tmp_path, monkeypatch):
     np.testing.assert_allclose(mol.domain, domains, rtol=1.e-5)
     ec = EC(QCDMRG(mf, 3, 2, D=16)).fit([mol.atom_coords()], states=(0, 1))
     mol.set_dvr(npts=(3, 3, 5), electronic=ec)
+    expected = mol.domain
+    from pyqed.ldr.keo import SOP
+
+    def forbid_assembly(*args, **kwargs):
+        raise AssertionError("Assembled the global kinetic operator")
+
+    monkeypatch.setattr(mol, "buildK", forbid_assembly)
+    monkeypatch.setattr(SOP, "to_sparse", forbid_assembly)
+    monkeypatch.setattr(SOP, "to_dense", forbid_assembly)
+    dyn = mol.ldr(ec, npts=(3, 3, 5)).build(n_workers=1)
+    np.testing.assert_allclose(mol.domain, expected)
     assert mol.cartesian_grid().shape == (3, 3, 5, 3, 3)
-    dyn = mol.ldr(ec).build(n_workers=1)
     assert dyn.shape == (3, 3, 5)
-    np.testing.assert_allclose(np.linalg.norm(dyn.vertical()), 1., atol=1.e-10)
+    packet = dyn.vertical()
+    dyn.run(packet, .01, 2)
+    assert dyn.kinetic_info["backend"] == "factorized"
+    np.testing.assert_allclose(np.linalg.norm(dyn.state), 1., atol=1.e-10)
 
 
 def test_automatic_jacobi_dvr():
@@ -492,3 +505,32 @@ def test_automatic_grid_rejects_invalid_curvature():
             mol.set_dvr(npts=(3, 3, 5), hessian=h)
     with pytest.raises(ValueError, match="nonpositive"):
         mol.set_dvr(npts=(3, 3, 5), hessian=np.eye(3)*1.e-9)
+
+
+@pytest.mark.parametrize("coordinates", ["valence", "jacobi", "qs-qa-theta"])
+def test_triatom_factorized_propagation(coordinates, tmp_path, monkeypatch):
+    from scipy.linalg import expm
+    from pyqed.ldr import kinetic, overlap
+
+    monkeypatch.chdir(tmp_path)
+    mol, mc, _ = hydrogen(0)
+    kwargs = {"jacobi_atoms": (0, 1, 2)} if coordinates == "jacobi" else {}
+    dyn = mol.ldr(mc, coordinates=coordinates, npts=(3, 2, 4),
+                  hessian=np.diag([.4, .6, .3]), **kwargs)
+    rng = np.random.default_rng(42)
+
+    def link(i, j):
+        return .7*np.eye(2) + .1*(rng.normal(size=(2, 2)) + 1j*rng.normal(size=(2, 2)))
+
+    links = overlap.nearest(dyn.shape, link)
+    dyn.set_overlaps(links=links)
+    dyn.energies = rng.normal(size=(*dyn.shape, 2))
+    bare = mol.buildK()
+    reference = kinetic.linked(bare, dyn.shape, links, nstates=2).toarray()
+    reference += np.diag(dyn.energies.ravel())
+    np.testing.assert_allclose(dyn._trace(), np.trace(reference), atol=1.e-12)
+    x = rng.normal(size=dyn.size) + 1j*rng.normal(size=dyn.size)
+    x /= np.linalg.norm(x)
+    np.testing.assert_allclose(dyn.hamiltonian(matrix_free=True) @ x, reference @ x, atol=1.e-12)
+    dyn.run(x.reshape(*dyn.shape, 2), .02, 2)
+    np.testing.assert_allclose(dyn.state.ravel(), expm(-.04j*reference) @ x, atol=1.e-11)

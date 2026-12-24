@@ -178,6 +178,13 @@ first retained channel regardless of its position in the energy ordering.
 
 ### Automatic triatomic domains
 
+For a fitted EC model, call `mol.ldr(ec, npts=(15, 15, 21)).build()`.
+This uses the fitted model for both grid curvature and the electronic
+scan. An explicit `hessian=H` overrides the curvature. You can also pass
+`nsigma` and `full_angle` directly to `ldr`. When training EC on the grid
+from a driver, the fit does not yet exist during grid construction, so
+supply a Hessian or use the closed-shell RHF default.
+
 For a nonlinear $J=0$ molecule at its ground-state minimum, choose the
 coordinates on `Triatom`, build the molecule and specify only point counts.
 
@@ -220,6 +227,32 @@ check angular resolution and EC accuracy near both ends of the full domain.
 For dissociation, set explicit stretch limits. Harmonic widths alone give
 no convergence guarantee for excited-state motion.
 
+### Factorized triatomic propagation
+
+For $J=0$, `mol.ldr` passes the nuclear kinetic energy as a sum of products
+of one-dimensional matrices. This includes the mixed derivatives and the
+metric terms for valence, symmetric/antisymmetric stretch and Jacobi
+coordinates. The single-surface ground-state solver uses these bare factors.
+The time propagator obtains the trace from the product of the factor traces
+in each term. Neither step needs a global nuclear kinetic matrix.
+
+On open grids with the default nearest-neighbor links, the kinetic action
+applies each factor along its axis while transporting electronic amplitudes
+one edge at a time. This reorders the linked products of
+[Xie and Gu](https://arxiv.org/abs/2501.05003) without an additional
+approximation. For mixed derivatives, the first differing grid index
+selects the axis order, with the adjoint path for the reverse pair.
+Path averaging uses every active-axis permutation. The sweeps use raw
+overlaps without inverses, singular-value truncation or a cache of
+long-range electronic blocks. Linked products remain an approximation
+to direct overlaps between distant points.
+
+After `dyn.run(...)`, inspect `dyn.kinetic_info` for the backend and
+term count. Explicit `overlap="full"` retains the supplied all-pairs
+electronic tensor and contracts one nuclear row at a time. Explicit
+`dyn.kinetic_matrix()`, `dyn.hamiltonian()` and `matrix_free=False`
+can still assemble global matrices for small-grid checks.
+
 ### Preparing an LDR wavepacket
 
 Choose coordinates before specifying the DVR. This workflow takes a closed-shell
@@ -238,8 +271,7 @@ def prepare(atom, basis, ncas, nelecas, geometries):
     mf = mol.RHF().run()
     dmrg = QCDMRG(mf, ncas=ncas, nelecas=nelecas, D=500)
     ec = EC(dmrg).fit(geometries, states=range(5))
-    mol.set_dvr(npts=(15, 15, 21), electronic=ec)
-    dyn = mol.ldr(ec).build()
+    dyn = mol.ldr(ec, npts=(15, 15, 21)).build()
     psi0 = dyn.vertical(state=1)
     dyn.run(psi0, 0.5, 1000)
     return dyn
