@@ -205,20 +205,45 @@ coordinates, CGLDR uses the aligned bath matrices described below.
 Local roots are energy ordered. Tracking a particular pair
 through crossings with other states is a separate selection problem.
 
-### Nearest-neighbor links
+### Physical overlaps in EC, LDR and CGLDR
 
-Use `ec.link(p, q)` for adjacent grid points. The caller determines adjacency.
-Both CSFs and reduced MPSs default to `second_order`. Custom matrix providers
-use their regular overlap. With both points built using `diagonalize=False`,
-the same call returns the moving EC subspace link. Set `EC(mol, link_method="exact")`
-for a whole run or use `ec.link(p, q, method="exact")` to check individual edges.
-General `ec.overlap(p, q)` defaults to exact and also accepts
-`method="second_order"` for CSFs and reduced MPSs.
+All three use `ec.overlap(left, right)`. Prepare one frame per geometry
+when several edges share the same electronic states.
+
+```python
+p, q = ec.point(R1), ec.point(R2)
+left = ec.overlap_frame(p, states=(1, 0))
+right = ec.overlap_frame(q, states=(0, 1))
+exact = ec.overlap(left, right)
+neighbor = ec.overlap(left, right, method="link")
+```
+
+`overlap_frame` defaults to the fit selection. Its columns preserve the
+requested order, which can differ at the two endpoints. DMRG reconstructs
+the selected reduced MPSs once per point. Other models retain the selected
+Ritz columns. Pass the original points directly to obtain the full overlap.
+With `diagonalize=False` the point uses the moving EC basis itself.
+
+For the physical cross-geometry basis overlap $S_{ij}$ and selected
+Ritz columns $C_i$ and $C_j$, the projected result is
+$C_i^\dagger S_{ij} C_j$. Exact contraction of two reconstructed MPS
+frames evaluates the same matrix without forming the full basis overlap.
+Mixed pairs use the projected expression. The training Gram matrix
+`ec.metric` measures linear dependence before whitening and does not
+supply the physical overlap between geometries.
+
+Use `method="link"` only for known neighbors. This selects exact
+contractions for two explicit MPS frames and the configured `link_method`
+otherwise. The latter defaults to second order for compact molecular
+points and exact for custom matrix providers. `ec.link(p, q)` is shorthand
+for the same neighbor request. Explicit `method="second_order"` uses
+the molecular expansion even for reconstructed states. Check it against
+the default exact overlap on representative edges.
 
 On a grid carrying its chart, `LDR(ec, grid=grid).build()` with a fit selection uses exact overlaps
 for root assignments in every mode. The default stores only nearest-neighbor
 edges. DMRG fits use exact overlaps between reconstructed states. Other EC
-models use `ec.link`. Longer paths in linked propagation compose those edges
+models use their configured neighbor rule. Longer paths in linked propagation compose those edges
 and can differ from direct pairwise overlaps even with exact individual links.
 Use `overlap_mode="full"` to compute exact overlaps for every distinct pair.
 This requires quadratic storage in the grid size. With `overlap_mode="none"`,
@@ -442,7 +467,7 @@ To work with individual geometries independently of LDR,
 ec = dyn.electronic
 left = ec.mps(ec.mol, states=(0, 1))
 right = ec.mps(geometry, states=(0, 1))
-overlap = left.overlap(right)
+overlap = ec.overlap(left, right)
 ```
 
 `ec.mps` also accepts an existing diagonalized `ec.point` from that fit.

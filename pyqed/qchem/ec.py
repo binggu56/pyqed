@@ -327,26 +327,44 @@ class EC:
         same orbital transformation as exact EC overlaps (Knecht et al.,
         doi:10.1021/acs.jctc.6b00889, adapted to PyQED reduced tensors).
         """
-        from pyqed.mps.nonabelian.spatial_symmetry import sum_reduced_mps
-
         if not self.is_mps:
             raise TypeError("Explicit MPS states require a reduced SU(2) DMRG fit")
         point = geometry if isinstance(geometry, _Point) else self.point(geometry)
+        return self.overlap_frame(point, states)
+
+    def overlap_frame(self, point, states=None):
+        """Prepare selected Ritz roots once for all edges incident on this point.
+
+        DMRG returns explicit reduced states. Other models retain only the
+        selected columns for the overlap rotation. Root order is preserved.
+        """
         self._check(point)
         if point.energies is None:
-            raise ValueError("Explicit MPS states require a diagonalized point")
+            raise ValueError("Root selection requires a diagonalized point")
         if states is None:
             states = self.state_indices
-        ids = list(range(self.rank) if states is None else map(operator.index, states))
-        if not ids or min(ids) < 0 or max(ids) >= self.rank or len(set(ids)) != len(ids):
+        nroots = len(point.energies)
+        ids = list(range(nroots) if states is None else map(operator.index, states))
+        if not ids or min(ids) < 0 or max(ids) >= nroots or len(set(ids)) != len(ids):
             raise ValueError("states must be distinct root indices within the EC rank")
-        weights = self.basis @ point.coefficients[:, ids]
+        coefficients = point.coefficients[:, ids]
+        energies = point.energies[ids]
+        if not self.is_mps:
+            return replace(point, coefficients=coefficients, energies=energies)
+
+        from pyqed.mps.nonabelian.spatial_symmetry import sum_reduced_mps
+        weights = self.basis @ coefficients
         roots = tuple(sum_reduced_mps(self._cas.snapshots, c) for c in weights.T)
-        return replace(point.frame, states=roots, energies=point.energies[ids])
+        return replace(point.frame, states=roots, energies=energies,
+                       coefficients=coefficients, model_id=self._model_id)
+
+    @property
+    def grid_link_method(self):
+        """Effective neighbor method after preparing selected overlap frames."""
+        return "exact" if self.is_mps else self.link_method
 
     def _subspace_overlap(self, left, right, *, method):
         """Overlap of the moving EC frames before either point's Ritz rotation."""
-        self._check(left, right)
         if self._cas is not None:
             return self._cas.overlap(left.frame, right.frame, method)
         if method != "exact":
@@ -366,7 +384,17 @@ class EC:
         'second_order' truncates active minors at second order about identity,
         following Plasser et al., doi:10.1021/acs.jctc.5b01148. Use only for
         short links after checking against exact overlaps.
+
+        Use method="link" only for adjacent points. Two explicit MPS frames
+        use exact contractions by default, including on adjacent edges.
+        Mixed pairs and second-order requests use the saved Ritz columns.
         """
+        self._check(left, right)
+        explicit = hasattr(left, "states") and hasattr(right, "states")
+        if method == "link":
+            method = self.grid_link_method if explicit else self.link_method
+        if explicit and method == "exact":
+            return left.overlap(right)
         link = self._subspace_overlap(left, right, method=method)
         return left.coefficients.conj().T @ link @ right.coefficients
 
@@ -467,12 +495,11 @@ class EC:
     def link(self, left, right, *, method=None):
         """Overlap for a known nearest-neighbor edge, in the points' frames.
 
-        The caller supplies adjacent points. Both molecular adapters default
-        to method="second_order" using cached densities or one-body MPOs.
-        Use method="exact" to audit coarse edges. Use overlap() for general
-        pairs and state tracking.
+        Shorthand for overlap(left, right, method="link"). Projected
+        molecular points default to second order. Explicit MPS pairs
+        retain exact contractions. Use overlap() for general pairs.
         """
-        return self.overlap(left, right, method=self.link_method if method is None else method)
+        return self.overlap(left, right, method="link" if method is None else method)
 
     def residual(self, geometry):
         """Return one absolute Ritz residual norm per state, in energy units.

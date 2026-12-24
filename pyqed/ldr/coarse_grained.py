@@ -2610,7 +2610,7 @@ class CGLDR:
         self._active_electronic_solver = solver
 
         grid_shape = tuple(self.nx[:self.dr])
-        explicit = getattr(solver, "is_mps", False)
+        prepare_frame = getattr(solver, "overlap_frame", None)
         reference_objects = np.empty(grid_shape, dtype=object)
         residuals = {}
         alignment = []
@@ -2642,7 +2642,7 @@ class CGLDR:
                 point_energies, point_object = self._electronic_point(center_geometry)
             energies[index] = point_energies
             reference_objects[index] = (
-                solver.mps(point_object, self.state_ids) if explicit else point_object
+                prepare_frame(point_object, self.state_ids) if prepare_frame else point_object
             )
             if aligned:
                 from ._aligned_bath import aligned_bath
@@ -2676,10 +2676,7 @@ class CGLDR:
             overlap_blocks[bra, :, bra, :] = np.eye(self.nstates)
             for ket in range(bra + 1, ngrid):
                 left, right = flat_objects[bra], flat_objects[ket]
-                if explicit:
-                    overlap = left.overlap(right)
-                else:
-                    overlap = self._electronic_overlap(left, right, neighbor=(bra, ket) in neighbors)
+                overlap = self._electronic_overlap(left, right, neighbor=(bra, ket) in neighbors)
                 overlap_blocks[bra, :, ket, :] = overlap
                 overlap_blocks[ket, :, bra, :] = overlap.conj().T
         overlaps = overlap_blocks.reshape(
@@ -2710,7 +2707,7 @@ class CGLDR:
             metadata=metadata,
         )
         self.set_electronic_data(data)
-        self.mps_frames = reference_objects if explicit else None
+        self.mps_frames = reference_objects if getattr(solver, "is_mps", False) else None
         if self.electronic_cache is not None:
             self.electronic_cache.parent.mkdir(parents=True, exist_ok=True)
             data.to_npz(self.electronic_cache)
@@ -2723,10 +2720,11 @@ class CGLDR:
         self.electronic_data.to_npz(filename)
 
     def _link_method(self):
-        if getattr(self.solver, "is_mps", False):
-            return "exact"
-        if self.reactive_kinetic == "prefix-fft" and callable(getattr(self.solver, "link", None)):
-            return getattr(self.solver, "link_method", "exact")
+        if self.reactive_kinetic == "prefix-fft":
+            if hasattr(self.solver, "grid_link_method"):
+                return self.solver.grid_link_method
+            if callable(getattr(self.solver, "link", None)):
+                return getattr(self.solver, "link_method", "exact")
         return "exact"
 
     def _mode_frequencies(self):
@@ -2863,10 +2861,10 @@ class CGLDR:
         return point_energies[np.asarray(self.state_ids)], point_object
 
     def _electronic_overlap(self, left, right, *, neighbor=False):
-        solvers = (
-            getattr(self, "_active_electronic_solver", None),
-            self.solver,
-        )
+        active = getattr(self, "_active_electronic_solver", None)
+        if hasattr(active, "overlap_frame"):
+            return active.overlap(left, right, method="link" if neighbor else "exact")
+        solvers = (active, self.solver)
         value = None
         for solver in solvers:
             if solver is not None:

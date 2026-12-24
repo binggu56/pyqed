@@ -222,7 +222,7 @@ class LDR:
         kinetic_backend="auto",
     ):
         ec_source = electronic if isinstance(source, DVR) and scan_provider is not None else source
-        self.mps_frames = None
+        self.mps_frames = self._overlap_frames = None
         self._ec_source, self.training = _ec_training(ec_source, ec, ec_tol, training)
         self.ec_tol = ec_tol
         self.ec_info = None
@@ -596,12 +596,13 @@ class LDR:
                         store(index, frame, point_energies, count)
 
         anchor = tuple(np.argmin(abs(axis)) for axis in self.x)
-        self.mps_frames = None
-        if point_driver and getattr(self.electronic, "is_mps", False):
-            explicit = np.empty(self.shape, dtype=object)
+        self.mps_frames = self._overlap_frames = None
+        if point_driver and hasattr(self.electronic, "overlap_frame"):
+            self._overlap_frames = np.empty(self.shape, dtype=object)
             for index in indices:
-                explicit[index] = self.electronic.mps(frames[index], roots[index])
-            self.mps_frames = explicit
+                self._overlap_frames[index] = self.electronic.overlap_frame(frames[index], roots[index])
+            if self.electronic.is_mps:
+                self.mps_frames = self._overlap_frames
         self.frames = frames
         self.root_indices = roots
         self.raw_energies = raw_energies
@@ -661,6 +662,7 @@ class LDR:
             **options,
         )
         self.mps_frames = electronic_data.get("mps_frames")
+        self._overlap_frames = electronic_data.get("overlap_frames")
         if fitting:
             self.electronic = electronic_data["ec"]
             self.ec_info = electronic_data["ec_info"]
@@ -699,18 +701,19 @@ class LDR:
     def _build_overlaps(self, mode):
         if mode == "none":
             return self.set_overlaps()
-        if self.mps_frames is None and (self.frames is None or self.root_indices is None):
+        if self._overlap_frames is None and (self.frames is None or self.root_indices is None):
             raise RuntimeError("scan electronic frames before building overlaps")
 
         overlap = self._frame_overlap
         if _uses_point_driver(self.electronic):
             overlap = self.electronic.overlap
-            if mode != "full":
+            if mode != "full" and self._overlap_frames is None:
                 overlap = getattr(self.electronic, "link", overlap)
 
         def selected_overlap(left, right):
-            if self.mps_frames is not None:
-                return self.mps_frames[left].overlap(self.mps_frames[right])
+            if self._overlap_frames is not None:
+                return overlap(self._overlap_frames[left], self._overlap_frames[right],
+                               method="exact" if mode == "full" else "link")
             value = overlap(self.frames[left], self.frames[right])
             return value[np.ix_(self.root_indices[left], self.root_indices[right])]
 

@@ -360,6 +360,29 @@ def _record_methods(ec, monkeypatch):
     return calls
 
 
+@pytest.mark.parametrize("representation", ["csf", "mps"])
+def test_ec_overlap_frames(pair, representation):
+    from pyqed.qchem.dmrg import QCDMRG
+
+    if representation == "mps":
+        driver = QCDMRG(pair[0].mf, 2, 2, D=8)
+        ec = EC(driver).fit([mc.mol for mc in pair], states=(1, 0))
+    else:
+        ec = EC(pair[0].mol).fit(pair, states=(1, 0))
+    a, b = (ec.point(mc.mol) for mc in pair)
+    left = ec.overlap_frame(a)
+    right = ec.overlap_frame(b, (0,))
+    exact = ec.overlap(a, b)[[1, 0], :1]
+    approx = ec.overlap(a, b, method="second_order")[[1, 0], :1]
+    np.testing.assert_allclose(ec.overlap(left, right), exact, atol=1e-10)
+    np.testing.assert_allclose(ec.overlap(b, left)[:1], exact.conj().T, atol=1e-10)
+    np.testing.assert_allclose(ec.overlap(left, right, method="second_order"), approx, atol=1e-10)
+    np.testing.assert_allclose(ec.overlap(left, right, method="link"),
+                               exact if ec.is_mps else approx, atol=1e-10)
+    with pytest.raises(ValueError, match="earlier fit"):
+        ec.overlap(left, replace(right, model_id="stale"))
+
+
 def test_link_defaults_and_overrides(pair, monkeypatch):
     ec = EC(pair[0].mol).fit(pair, states=[0, 1])
     calls = _record_methods(ec, monkeypatch)

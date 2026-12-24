@@ -4056,19 +4056,14 @@ class Triatom(Molecule):
                         for idx, frame, _ in batch:
                             frames[idx] = frame
             self.grid_mc_objects = frames
-            explicit = driver.is_mps
-            if explicit:
-                frames = np.empty(nx, dtype=object)
-                for idx in indices:
-                    frames[idx] = driver.mps(self.grid_mc_objects[idx], range(nstates))
+            frames = np.empty(nx, dtype=object)
+            for idx in indices:
+                frames[idx] = driver.overlap_frame(self.grid_mc_objects[idx], range(nstates))
 
             def selected_overlap(a, b):
-                if explicit:
-                    return a.overlap(b)
-                method = driver.overlap if overlap_method == "full" else driver.link
-                return method(a, b)[:nstates, :nstates]
+                return driver.overlap(a, b, method="exact" if overlap_method == "full" else "link")
 
-            self.apes = np.stack([p.energies[:nstates] for p in frames.flat]).reshape(*nx, nstates)
+            self.apes = np.stack([p.energies for p in frames.flat]).reshape(*nx, nstates)
             self.overlap_links = self.overlap_matrix = None
             if overlap_method == "full":
                 self.overlap_matrix = self._build_full_overlap_matrix(
@@ -4081,7 +4076,8 @@ class Triatom(Molecule):
                     self.overlap_matrix = self._build_linked_overlap_from_links(self.overlap_links, nstates)
             self.electronic_data = dict(ec=driver, ec_info=info, coords=xyz,
                                         nstates=nstates, electronic_method="ec")
-            if explicit:
+            self.electronic_data["overlap_frames"] = frames
+            if driver.is_mps:
                 self.electronic_data["mps_frames"] = frames
             if driver._cas is not None:
                 ref = driver._cas.reference

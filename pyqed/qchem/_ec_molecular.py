@@ -544,6 +544,13 @@ class _MPSFrame:
     orbital_order: tuple | None = None
     states: tuple = ()
     energies: np.ndarray | None = None
+    model_id: str | None = None
+    coefficients: np.ndarray | None = None
+
+    @property
+    def frame(self):
+        """Orbital frame for the projected overlap path."""
+        return self
 
     def overlap(self, other):
         """Physical overlaps including the closed core and moving active orbitals."""
