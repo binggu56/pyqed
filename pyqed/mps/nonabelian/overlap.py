@@ -192,7 +192,7 @@ def _read_sites(state):
         from .orbital_transform import is_fully_reduced_su2_mps
         if not is_fully_reduced_su2_mps(state):
             raise NotImplementedError('Orbital overlap requires fully reduced SU(2) spatial-orbital MPS tensors.')
-        if state.labels != ("lv", "p", "rv"):
+        if tuple(state.labels) != ("lv", "p", "rv"):
             state = state.to_order(["lv", "p", "rv"])
         return [{tuple((q.charge, q.irrep.two_j) for q in key): np.array(block, complex, copy=True)
                  for key, block in site.data.items()} for site in state.tensors]

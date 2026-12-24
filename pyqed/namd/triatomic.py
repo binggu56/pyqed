@@ -4099,18 +4099,31 @@ class Triatom(Molecule):
                 raise ValueError("Requested more roots than the EC model supplies")
             frames = np.empty(nx, dtype=object)
             indices = self._grid_indices()
+            links = None
             if n_workers == 1:
                 for idx in indices:
                     frames[idx] = driver.point(xyz[idx])
             else:
-                from pyqed.ldr.core import _init_electronic_worker, _scan_electronic_worker
-                with ProcessPoolExecutor(max_workers=min(n_workers, len(indices)),
-                        initializer=_init_electronic_worker,
+                from pyqed.ldr.core import (_init_electronic_worker, _scan_electronic_worker,
+                                            _scan_ec_links)
+                workers = min(n_workers, len(indices))
+                with ProcessPoolExecutor(max_workers=workers, initializer=_init_electronic_worker,
                         initargs=(driver, scan_roots, worker_threads)) as pool:
                     tasks = ([(idx, xyz[idx])] for idx in indices)
                     for batch in pool.map(_scan_electronic_worker, tasks):
                         for idx, frame, _ in batch:
                             frames[idx] = frame
+                    if driver.is_mps and overlap_method in ("link-only", "linked"):
+                        # Send point data, never a copy of the MPS prefix per edge.
+                        _, _, edges = overlap_tools.layout(nx)
+                        width = max(1, min(16, len(edges) // (4 * workers)))
+                        tasks = ((states, [((axis, idx), frames.flat[i], frames.flat[j])
+                                           for axis, idx, i, j in edges[start:start+width]])
+                                 for start in range(0, len(edges), width))
+                        links = {}
+                        for batch in pool.map(_scan_ec_links, tasks):
+                            for key, block in batch:
+                                links[key] = overlap_tools.unitary(block) if unitarize_overlap_links else block
             self.grid_mc_objects = frames
             frames = np.empty(nx, dtype=object)
             for idx in indices:
@@ -4125,9 +4138,10 @@ class Triatom(Molecule):
                 self.overlap_matrix = self._build_full_overlap_matrix(
                     frames, nstates, selected_overlap)
             elif overlap_method != "none":
-                self.overlap_links = self._compute_overlap_links(
-                    frames, nstates, selected_overlap,
-                    unitarize=unitarize_overlap_links)
+                if links is None:
+                    links = self._compute_overlap_links(
+                        frames, nstates, selected_overlap, unitarize=unitarize_overlap_links)
+                self.overlap_links = links
                 if overlap_method == "linked":
                     self.overlap_matrix = self._build_linked_overlap_from_links(self.overlap_links, nstates)
             self.electronic_data = dict(ec=driver, ec_info=info, coords=xyz,

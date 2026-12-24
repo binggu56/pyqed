@@ -406,6 +406,48 @@ def test_ec_overlap_frames(pair, representation):
         ec.overlap(left, replace(right, model_id="stale"))
 
 
+def test_ec_shared_mps_roots(pair, tmp_path, monkeypatch):
+    from pyqed.mps.nonabelian import overlap as reduced
+    from pyqed.mps.nonabelian.spatial_symmetry import sum_reduced_mps
+    from pyqed.qchem.dmrg import QCDMRG
+    from pyqed.qchem.mcscf.casci import _active_link
+
+    ec = EC(QCDMRG(pair[0].mf, 2, 2, D=8)).fit([mc.mol for mc in pair], states=(0, 1, 2))
+    a, b = [ec.point(mc.mol) for mc in pair]
+    a = replace(a, coefficients=a.coefficients * np.array([1j, -1, 1]))
+    left = ec.overlap_frame(a, (2, 0))
+    right = ec.overlap_frame(b, (1, 2, 0))
+    assert left.batch.tensors[0] is right.batch.tensors[0]
+    assert left.batch.tensors[-1] is not right.batch.tensors[-1]
+
+    def separate(frame):
+        return [sum_reduced_mps(ec._cas.snapshots, column)
+                for column in (ec.basis @ frame.coefficients).T]
+
+    core, active = _active_link(left, right)
+    bras, kets = separate(left), separate(right)
+    expected = core * np.array([[bra.overlap(ket, s=active, tol=None) for ket in kets]
+                                for bra in bras])
+    calls = []
+    transform = reduced.transform_orbitals
+
+    def count(state, *args, **kwargs):
+        calls.append(len(state.root_ids))
+        return transform(state, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reduced, "transform_orbitals", count)
+        np.testing.assert_allclose(ec.link(left, right), expected, atol=1.e-11)
+    assert calls == [2, 3]
+    assert "states" not in vars(left)
+    for actual, reference in zip(left.states, bras):
+        np.testing.assert_allclose(actual.overlap(reference), 1., atol=1.e-11)
+    ec.save(tmp_path / "fit.pkl")
+    restored = EC.load(tmp_path / "fit.pkl")
+    assert "root_basis" not in vars(restored._cas)
+    np.testing.assert_allclose(restored.mps(a, (2, 0)).overlap(right), expected, atol=1.e-11)
+
+
 def test_link_defaults_and_overrides(pair, monkeypatch):
     ec = EC(pair[0].mol).fit(pair, states=[0, 1])
     calls = _record_methods(ec, monkeypatch)

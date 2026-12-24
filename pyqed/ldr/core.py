@@ -23,6 +23,7 @@ from .coord import Coord
 
 
 _LDR_ELECTRONIC_SCANNER = None
+_LDR_ELECTRONIC_DRIVER = None
 
 
 def _set_worker_thread_limits(worker_threads):
@@ -117,11 +118,31 @@ def _scanner_for(electronic, nroots):
 
 
 def _init_electronic_worker(electronic, nroots, worker_threads):
-    global _LDR_ELECTRONIC_SCANNER
+    global _LDR_ELECTRONIC_SCANNER, _LDR_ELECTRONIC_DRIVER
+    from pyqed.parallel import num_workers
+
     _set_worker_thread_limits(worker_threads)
+    if worker_threads is not None:
+        num_workers(int(worker_threads))
+    _LDR_ELECTRONIC_DRIVER = electronic
     if worker_threads is not None and hasattr(electronic, "direct_ci_workers"):
         electronic.direct_ci_workers = int(worker_threads)
     _LDR_ELECTRONIC_SCANNER = _scanner_for(electronic, nroots)
+
+
+def _scan_ec_links(task):
+    """Reconstruct selected MPSs from compact points inside the scan worker."""
+    states, edges = task
+    driver = _LDR_ELECTRONIC_DRIVER
+    frames = {}
+
+    def selected(point):
+        key = id(point)
+        if key not in frames:
+            frames[key] = driver.overlap_frame(point, states)
+        return frames[key]
+
+    return [(key, driver.link(selected(a), selected(b))) for key, a, b in edges]
 
 
 def _scan_electronic_worker(tasks):

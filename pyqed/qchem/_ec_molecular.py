@@ -1,5 +1,6 @@
 """Spin-adapted molecular adapter for pyqed.qchem.EC."""
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 import numpy as np
 
@@ -542,7 +543,7 @@ class _MPSFrame:
     ncas: int
     spin: int
     orbital_order: tuple | None = None
-    states: tuple = ()
+    batch: object = None
     energies: np.ndarray | None = None
     model_id: str | None = None
     coefficients: np.ndarray | None = None
@@ -552,15 +553,17 @@ class _MPSFrame:
         """Orbital frame for the projected overlap path."""
         return self
 
+    @cached_property
+    def states(self):
+        """Expose independent single-root MPSs only when requested."""
+        from pyqed.mps.nonabelian.spatial_symmetry import mix_reduced_roots
+
+        return tuple(mix_reduced_roots(self.batch, c) for c in np.eye(len(self.batch.root_ids)))
+
     def overlap(self, other):
-        """Physical overlaps including the closed core and moving active orbitals."""
-        return _mps_overlap(self, other, self.states, other.states)
-
-
-def _mps_overlap(left, right, bras, kets):
-    core, active = _active_link(left, right)
-    return core * np.array([[a.overlap(b, s=active, tol=None) for b in kets]
-                            for a in bras])
+        """Contract both open root boundaries with one orbital transform per side."""
+        core, active = _active_link(self, other)
+        return core * self.batch.overlap(other.batch, s=active, tol=None)
 
 
 class MPSModel(_Orbitals):
@@ -664,9 +667,22 @@ class MPSModel(_Orbitals):
         return build_su2_normal_complementary_mpo(operator.moving_environment,
                                                   fully_reduced=True)
 
+    def __getstate__(self):
+        # Checkpoints and scan workers already receive the original snapshots.
+        state = vars(self).copy()
+        state.pop("root_basis", None)
+        return state
+
+    @cached_property
+    def root_basis(self):
+        """Share the exact direct sum of training tensors across all grid points."""
+        from pyqed.mps.nonabelian.spatial_symmetry import sum_reduced_mps, mix_reduced_roots
+
+        return mix_reduced_roots(sum_reduced_mps(self.snapshots), self.basis)
+
     def _exact_overlap(self, left, right):
-        links = _mps_overlap(left, right, self.snapshots, self.snapshots)
-        return self.basis.conj().T @ links @ self.basis
+        core, active = _active_link(left, right)
+        return core * self.root_basis.overlap(self.root_basis, s=active, tol=None)
 
     def _residual(self, h, g, nroots=None):
         from .dmrg.ritz import ritz_residuals

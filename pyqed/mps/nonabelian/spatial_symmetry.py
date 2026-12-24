@@ -28,12 +28,16 @@ from pyqed.mps.nonabelian.mps import MPS
 from pyqed.symmetry import IrrepTensor
 
 
-def sum_reduced_mps(states, coefficients):
+def sum_reduced_mps(states, coefficients=None):
     """Exact direct sum on reduced virtual multiplicities, without truncation.
 
     MPS.__add__ assembles dense site arrays; it cannot preserve the reduced
-    sector legs required here. This helper sums each spin sector separately.
+    sector legs required here. Omit coefficients to keep the input
+    states as separate columns of one open right boundary.
     """
+    stack = coefficients is None
+    if stack:
+        coefficients = np.ones(len(states))
     selected = [(list(getattr(state, 'tensors', state)), weight)
                 for state, weight in zip(states, coefficients) if abs(weight) > 1e-14]
     if not selected:
@@ -43,13 +47,14 @@ def sum_reduced_mps(states, coefficients):
         raise ValueError('MPS lengths differ.')
     bond_dims, offsets = [], []
     for bond in range(length + 1):
+        shared = bond == 0 or (bond == length and not stack)
         dimensions, starts = {}, []
         for chain, _ in selected:
             leg = chain[0].legs[0] if bond == 0 else chain[bond-1].legs[2]
-            starts.append({sector: (0 if bond in (0, length) else dimensions.get(sector, 0))
+            starts.append({sector: (0 if shared else dimensions.get(sector, 0))
                            for sector in leg.dims})
             for sector, dim in leg.dims.items():
-                dimensions[sector] = max(dim, dimensions.get(sector, 0)) if bond in (0, length) else dimensions.get(sector, 0) + dim
+                dimensions[sector] = max(dim, dimensions.get(sector, 0)) if shared else dimensions.get(sector, 0) + dim
         bond_dims.append(dimensions)
         offsets.append(starts)
     result = []
@@ -68,7 +73,34 @@ def sum_reduced_mps(states, coefficients):
                [sector for sector, dim in bond_dims[site+1].items() for _ in range(dim)]]
         result.append(IrrepTensor(data=data, qns=qns, dirs=selected[0][0][site].dirs,
                                   metadata={'physical_basis': 'fully_reduced_su2'}))
-    return MPS.from_tensors(result, target_sector=result[-1].qns[2][0])
+    batch = MPS.from_tensors(result, target_sector=result[-1].qns[2][0])
+    if stack:
+        if len(bond_dims[-1]) != 1 or len(result[-1].qns[2]) != len(selected):
+            raise ValueError("Stack single roots from one target sector")
+        batch.root_ids = tuple(range(len(selected)))
+    return batch
+
+
+def mix_reduced_roots(batch, coefficients):
+    """Apply a root transformation to the final tensor of a reduced MPS batch."""
+    weights = np.asarray(coefficients)
+    single = weights.ndim == 1
+    if single:
+        weights = weights[:, None]
+    if weights.ndim != 2 or weights.shape[0] != len(batch.root_ids):
+        raise ValueError("Expected one row per input root")
+    sites = batch.tensors
+    end = sites[-1]
+    terminal = IrrepTensor(
+        data={key: block @ weights for key, block in end.data.items()},
+        qns=[end.qns[0], end.qns[1], [batch.target_sector] * weights.shape[1]],
+        dirs=end.dirs, metadata=end.metadata)
+    # Single states are public and may be modified independently.
+    prefix = [site.copy() for site in sites[:-1]] if single else sites[:-1]
+    result = MPS.from_tensors([*prefix, terminal], target_sector=batch.target_sector)
+    if not single:
+        result.root_ids = tuple(range(weights.shape[1]))
+    return result
 
 
 class SpatialMultipletSweep:

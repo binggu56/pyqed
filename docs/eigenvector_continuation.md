@@ -669,10 +669,18 @@ using direct sums of reduced SU(2) tensors. The orbital transformation
 for each edge follows PyQED's adaptation of
 [Knecht et al.](https://doi.org/10.1021/acs.jctc.6b00889) with the
 inactive core included. No determinant expansion or bond truncation is
-used. Bond dimensions can grow to the sum of the training bond dimensions
-and every grid node retains its states. For large grids, pass a fitted
-model directly as `LDR(ec, grid=grid, states=(0, 1))` to keep compact Ritz
-coefficients and use the model's configured link method.
+used. Bond dimensions can grow to the sum of the training bond dimensions.
+The fit shares the direct-sum tensors through the penultimate site.
+The final tensor carries the selected Ritz roots as separate columns.
+For each exact link, the reduced orbital transformation runs once per
+endpoint, leaving the two root indices open for the final contraction.
+This preserves the full complex overlap matrix, including the order of
+the selected roots. Accessing `frame.states` creates independent single-root
+MPSs for inspection. Saved EC fits omit the derived tensor cache.
+
+Triatomic scans reuse the electronic worker pool for exact nearest-neighbor
+MPS links. Workers receive point data and regenerate the selected terminal
+tensors from their own fit. Set `dyn.build(n_workers=1)` for serial scans.
 Exact edge contractions do not remove EC subspace error or the path
 approximation for non-neighbor overlaps. Use `overlap_mode="full"` on
 charted grids for direct contractions of every pair.

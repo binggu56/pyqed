@@ -335,8 +335,12 @@ class EC:
     def overlap_frame(self, point, states=None):
         """Prepare selected Ritz roots once for all edges incident on this point.
 
-        DMRG returns explicit reduced states. Other models retain only the
-        selected columns for the overlap rotation. Root order is preserved.
+        DMRG stores explicit reduced states in one MPS with an open root
+        boundary. Each exact edge transforms this batch once per endpoint
+        without bond truncation (adapted from Knecht et al., JCTC 12,
+        5881, 2016, doi:10.1021/acs.jctc.6b00889). Access frame.states for
+        individual copies. Other models retain only the selected columns
+        for the overlap rotation. Root order is preserved.
         """
         self._check(point)
         if point.energies is None:
@@ -352,10 +356,9 @@ class EC:
         if not self.is_mps:
             return replace(point, coefficients=coefficients, energies=energies)
 
-        from pyqed.mps.nonabelian.spatial_symmetry import sum_reduced_mps
-        weights = self.basis @ coefficients
-        roots = tuple(sum_reduced_mps(self._cas.snapshots, c) for c in weights.T)
-        return replace(point.frame, states=roots, energies=energies,
+        from pyqed.mps.nonabelian.spatial_symmetry import mix_reduced_roots
+        batch = mix_reduced_roots(self._cas.root_basis, coefficients)
+        return replace(point.frame, batch=batch, energies=energies,
                        coefficients=coefficients, model_id=self._model_id)
 
     @property
@@ -424,7 +427,7 @@ class EC:
         Mixed pairs and second-order requests use the saved Ritz columns.
         """
         self._check(left, right)
-        explicit = hasattr(left, "states") and hasattr(right, "states")
+        explicit = hasattr(left, "batch") and hasattr(right, "batch")
         if method == "link":
             method = self.grid_link_method if explicit else self.link_method
         if explicit and method == "exact":
