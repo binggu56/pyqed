@@ -1,4 +1,5 @@
 from pyqed.parallel import resolve_workers
+from pyqed.dvr.weak_form import unit_kinetic, bend_factors
 import string
 import functools
 import os
@@ -808,6 +809,17 @@ class Triatom(Molecule):
             return self._jacobi_a_bc_to_xyz_jax(q)
         return self._valence_to_xyz_jax(q)
 
+    def inverse_mass_metric(self, coordinates):
+        """Vibrational inverse mass metric in the active internal coordinates (a.u.)."""
+        with jax.enable_x64(True):
+            def geometry(q):
+                if self.coordinates == _JACOBI_COORDINATE:
+                    return self._jacobi_a_bc_to_xyz_jax(q)
+                return self._valence_xyz(*q, module=jnp)
+
+            q = jnp.asarray(coordinates, dtype=float)
+            return np.asarray(Gmat(q, jnp.asarray(self.mass), geometry))[:3, :3]
+
     def valence_to_jacobi(self, r1, r2, theta):
         """Convert valence coordinates to Jacobi coordinates for this A+BC split."""
         return self._valence_to_jacobi_geometry(r1, r2, theta, self.mass, self._jacobi_atoms)
@@ -1506,89 +1518,17 @@ class Triatom(Molecule):
                 )
             return self.build_rovibrational_keo(J=J, verbose=True)
 
-        self.M_end1, self.M_center, self.M_end2 = (
-            self.mass[0],
-            self.mass[1],
-            self.mass[2],
-        )
-        M_Y, M_X1, M_X2 = self.M_center, self.M_end1, self.M_end2
-        dvrs = self.dvrs
-
-        def momentum_matrix(dvr):
-            if sparse:
-                try:
-                    return dvr.momentum(sparse=True)
-                except TypeError:
-                    return sp.csr_matrix(dvr.momentum())
-            return dvr.momentum()
-
-        p_r1 = momentum_matrix(dvrs[0])
-        p_r2 = momentum_matrix(dvrs[1])
-        p_th = momentum_matrix(dvrs[2])
-        hbar = 1.0
-
-        r1_grid, r2_grid, th_grid = self.x
-        N_r1, N_r2, N_th = self.nx
-
-        if sparse:
-            I_r1 = sp.eye(N_r1, format="csr", dtype=complex)
-            I_r2 = sp.eye(N_r2, format="csr", dtype=complex)
-            I_th = sp.eye(N_th, format="csr", dtype=complex)
-
-            P1 = sp.kron(p_r1, sp.kron(I_r2, I_th, format="csr"), format="csr")
-            P2 = sp.kron(I_r1, sp.kron(p_r2, I_th, format="csr"), format="csr")
-            P_th_op = sp.kron(I_r1, sp.kron(I_r2, p_th, format="csr"), format="csr")
-        else:
-            I_r1, I_r2, I_th = np.eye(N_r1), np.eye(N_r2), np.eye(N_th)
-
-            P1 = np.kron(p_r1, np.kron(I_r2, I_th))
-            P2 = np.kron(I_r1, np.kron(p_r2, I_th))
-            P_th_op = np.kron(I_r1, np.kron(I_r2, p_th))
-
-        R1, R2, Th = np.meshgrid(r1_grid, r2_grid, th_grid, indexing='ij')
-        r1v, r2v, thv = R1.flatten(), R2.flatten(), Th.flatten()
-
-        val_G11 = 1.0 / M_X1 + 1.0 / M_Y
-        val_G22 = 1.0 / M_X2 + 1.0 / M_Y
-        val_G12 = np.cos(thv) / M_Y
-        val_G1th = -np.sin(thv) / (M_Y * r2v)
-        val_G2th = -np.sin(thv) / (M_Y * r1v)
-
-        inv_mu1 = 1.0 / M_X1 + 1.0 / M_Y
-        inv_mu2 = 1.0 / M_X2 + 1.0 / M_Y
-        val_Gthth = inv_mu1 / r1v**2 + inv_mu2 / r2v**2 \
-                    - 2 * np.cos(thv) / (M_Y * r1v * r2v)
-
-        csc_th = 1.0 / np.sin(thv)
-        v_metric = (
-            -(hbar**2 / 8.0) * val_Gthth * (1 + csc_th**2)
-            - hbar**2 / 2.0 / M_Y * (np.cos(thv) / (r1v * r2v))
-        )
-        V_metric = sp.diags(v_metric, format="csr") if sparse else np.diag(v_metric)
-
-        def sandwich(Pl, g, Pr):
-            if sparse:
-                return Pl.conj().T @ sp.diags(g, format="csr") @ Pr
-            return Pl.conj().T @ np.diag(g) @ Pr
-
-        T = 0.5 * (
-            sandwich(P1, np.full_like(r1v, val_G11), P1)
-            + sandwich(P2, np.full_like(r1v, val_G22), P2)
-            + sandwich(P_th_op, val_Gthth, P_th_op)
-            + sandwich(P1, val_G12, P2) + sandwich(P2, val_G12, P1)
-            + sandwich(P1, val_G1th, P_th_op) + sandwich(P_th_op, val_G1th, P1)
-            + sandwich(P2, val_G2th, P_th_op) + sandwich(P_th_op, val_G2th, P2)
-        ) + V_metric
-
-        #print(">>> T_total computed.")
-        return T.tocsr() if sparse else T
+        return self.buildK_from_product_terms(J=J, sparse=sparse)
 
     def buildK_product_terms(self, J=None, sparse=False, symmetrize=False):
         """Return the J=0 analytical kinetic operator as product terms.
 
         Each term is ``(label, coefficient, A_r1, A_r2, A_theta)`` and
         represents ``coefficient * kron(A_r1, kron(A_r2, A_theta))``.  This is
-        the TT/MPO-ready form of the same sandwich KEO used by ``buildK``.
+        the TT/MPO-ready form used by ``buildK``. Sine derivatives are
+        integrated before projection. SinCotDVR uses the sine-weighted
+        measure after radial rescaling (Schiffel and Manthe adaptation,
+        doi:10.1016/j.chemphys.2010.07.006), only for J=0 here.
         """
         J = self.J if J is None else int(J)
         if J > 0:
@@ -1619,18 +1559,17 @@ class Triatom(Molecule):
                 return sp.diags(values, format="csr")
             return np.diag(values)
 
-        def matmul(*ops):
-            out = ops[0]
-            for op in ops[1:]:
-                out = out @ op
-            return out
+        def matrix(values):
+            return sp.csr_matrix(values) if sparse else values
 
         def adjoint(op):
             return op.getH() if sp.issparse(op) else op.conj().T
 
         p_r1 = momentum_matrix(dvrs[0])
         p_r2 = momentum_matrix(dvrs[1])
-        p_th = momentum_matrix(dvrs[2])
+        angle = dvrs[2]
+        weighted = getattr(angle, "measure", None) == "sin_theta"
+        k1, k2, kb = (matrix(2 * unit_kinetic(axis)) for axis in dvrs)
 
         r1_grid, r2_grid, th_grid = self.x
         I_r1 = eye(len(r1_grid))
@@ -1642,8 +1581,7 @@ class Triatom(Molecule):
         D_r1_inv2 = diag(1.0 / np.asarray(r1_grid) ** 2)
         D_r2_inv2 = diag(1.0 / np.asarray(r2_grid) ** 2)
         D_cos = diag(np.cos(th_grid))
-        D_sin = diag(np.sin(th_grid))
-        D_csc_metric = diag(1.0 + 1.0 / np.sin(th_grid) ** 2)
+        cos_kinetic, sin_momentum = map(matrix, bend_factors(angle))
 
         inv_mu1 = 1.0 / M_X1 + 1.0 / M_Y
         inv_mu2 = 1.0 / M_X2 + 1.0 / M_Y
@@ -1652,17 +1590,17 @@ class Triatom(Molecule):
         def add(label, coef, A, B, C):
             terms.append((label, complex(coef), A, B, C))
 
-        add("p1_G11_p1", 0.5 * inv_mu1, matmul(adjoint(p_r1), p_r1), I_r2, I_th)
-        add("p2_G22_p2", 0.5 * inv_mu2, I_r1, matmul(adjoint(p_r2), p_r2), I_th)
+        add("p1_G11_p1", 0.5 * inv_mu1, k1, I_r2, I_th)
+        add("p2_G22_p2", 0.5 * inv_mu2, I_r1, k2, I_th)
 
-        add("pth_Gthth_r1_pth", 0.5 * inv_mu1, D_r1_inv2, I_r2, matmul(adjoint(p_th), p_th))
-        add("pth_Gthth_r2_pth", 0.5 * inv_mu2, I_r1, D_r2_inv2, matmul(adjoint(p_th), p_th))
+        add("pth_Gthth_r1_pth", 0.5 * inv_mu1, D_r1_inv2, I_r2, kb)
+        add("pth_Gthth_r2_pth", 0.5 * inv_mu2, I_r1, D_r2_inv2, kb)
         add(
             "pth_Gthth_r12_pth",
             -1.0 / M_Y,
             D_r1_inv,
             D_r2_inv,
-            matmul(adjoint(p_th), D_cos, p_th),
+            cos_kinetic,
         )
 
         add("p1_G12_p2", 0.5 / M_Y, adjoint(p_r1), p_r2, D_cos)
@@ -1673,40 +1611,39 @@ class Triatom(Molecule):
             -0.5 / M_Y,
             adjoint(p_r1),
             D_r2_inv,
-            matmul(D_sin, p_th),
+            sin_momentum,
         )
         add(
             "pth_G1th_p1",
             -0.5 / M_Y,
             p_r1,
             D_r2_inv,
-            matmul(adjoint(p_th), D_sin),
+            adjoint(sin_momentum),
         )
         add(
             "p2_G2th_pth",
             -0.5 / M_Y,
             D_r1_inv,
             adjoint(p_r2),
-            matmul(D_sin, p_th),
+            sin_momentum,
         )
         add(
             "pth_G2th_p2",
             -0.5 / M_Y,
             D_r1_inv,
             p_r2,
-            matmul(adjoint(p_th), D_sin),
+            adjoint(sin_momentum),
         )
 
-        add("V_metric_r1", -0.125 * inv_mu1, D_r1_inv2, I_r2, D_csc_metric)
-        add("V_metric_r2", -0.125 * inv_mu2, I_r1, D_r2_inv2, D_csc_metric)
-        add(
-            "V_metric_r12_csc",
-            0.25 / M_Y,
-            D_r1_inv,
-            D_r2_inv,
-            matmul(D_cos, D_csc_metric),
-        )
-        add("V_metric_r12_cos", -0.5 / M_Y, D_r1_inv, D_r2_inv, D_cos)
+        if weighted:
+            add("V_metric_r12_cos", -1.0 / M_Y, D_r1_inv, D_r2_inv, D_cos)
+        else:
+            metric = 1.0 + 1.0 / np.sin(th_grid) ** 2
+            add("V_metric_r1", -0.125 * inv_mu1, D_r1_inv2, I_r2, diag(metric))
+            add("V_metric_r2", -0.125 * inv_mu2, I_r1, D_r2_inv2, diag(metric))
+            add("V_metric_r12_csc", 0.25 / M_Y, D_r1_inv, D_r2_inv,
+                diag(np.cos(th_grid) * metric))
+            add("V_metric_r12_cos", -0.5 / M_Y, D_r1_inv, D_r2_inv, D_cos)
 
         if symmetrize:
             hermitian_terms = []
@@ -1838,8 +1775,11 @@ class Triatom(Molecule):
             return values
 
         p_s = momentum_matrix(dvrs[0])
-        p_th = momentum_matrix(dvrs[1])
         p_a = momentum_matrix(dvrs[2])
+        def matrix(a):
+            return sp.csr_matrix(a) if sparse else a
+        ks, kb, ka = (matrix(2 * unit_kinetic(axis)) for axis in dvrs)
+        cos_kinetic, sin_momentum = map(matrix, bend_factors(dvrs[1]))
 
         qs_grid = np.asarray(dvrs[0].x, dtype=float)
         th_grid = np.asarray(dvrs[1].x, dtype=float)
@@ -1859,7 +1799,6 @@ class Triatom(Molecule):
         I_th = eye(len(th_grid))
         I_a = eye(len(qa_grid))
         D_cos = diag(np.cos(th_grid))
-        D_sin = diag(np.sin(th_grid))
         D_csc_metric = diag(1.0 + 1.0 / np.sin(th_grid) ** 2)
 
         inv_mu1 = 1.0 / M_X1 + 1.0 / M_Y
@@ -1911,19 +1850,19 @@ class Triatom(Molecule):
         add(
             "ps_Gss_const_ps",
             0.25 * inv_mu_sum,
-            matmul(adjoint(p_s), p_s),
+            ks,
             I_th,
             I_a,
         )
-        add("ps_Gss_cos_ps", 0.5 / M_Y, matmul(adjoint(p_s), p_s), D_cos, I_a)
+        add("ps_Gss_cos_ps", 0.5 / M_Y, ks, D_cos, I_a)
         add(
             "pa_Gaa_const_pa",
             0.25 * inv_mu_sum,
             I_s,
             I_th,
-            matmul(adjoint(p_a), p_a),
+            ka,
         )
-        add("pa_Gaa_cos_pa", -0.5 / M_Y, I_s, D_cos, matmul(adjoint(p_a), p_a))
+        add("pa_Gaa_cos_pa", -0.5 / M_Y, I_s, D_cos, ka)
 
         # G_sa = (G_11 - G_22) / 2, included for non-identical terminal atoms.
         g_sa = 0.5 * inv_mu_diff
@@ -1935,19 +1874,19 @@ class Triatom(Molecule):
             "pth_Gtt_r1_pth",
             0.5 * inv_mu1,
             r1_inv2,
-            matmul(adjoint(p_th), p_th),
+            kb,
         )
         add_qsqa(
             "pth_Gtt_r2_pth",
             0.5 * inv_mu2,
             r2_inv2,
-            matmul(adjoint(p_th), p_th),
+            kb,
         )
         add_qsqa(
             "pth_Gtt_r12_pth",
             -1.0 / M_Y,
             r12_inv,
-            matmul(adjoint(p_th), D_cos, p_th),
+            cos_kinetic,
         )
 
         # Stretch/bend couplings.
@@ -1955,41 +1894,44 @@ class Triatom(Molecule):
             "ps_Gst_pth",
             -0.5 / (SQRT2 * M_Y),
             r_inv_sum,
-            matmul(D_sin, p_th),
+            sin_momentum,
             s_left=adjoint(p_s),
         )
         add_qsqa_right(
             "pth_Gts_ps",
             -0.5 / (SQRT2 * M_Y),
             r_inv_sum,
-            matmul(adjoint(p_th), D_sin),
+            adjoint(sin_momentum),
             s_right=p_s,
         )
         add_qsqa(
             "pa_Gat_pth",
             -0.5 / (SQRT2 * M_Y),
             r_inv_diff,
-            matmul(D_sin, p_th),
+            sin_momentum,
             a_left=adjoint(p_a),
         )
         add_qsqa_right(
             "pth_Gta_pa",
             -0.5 / (SQRT2 * M_Y),
             r_inv_diff,
-            matmul(adjoint(p_th), D_sin),
+            adjoint(sin_momentum),
             a_right=p_a,
         )
 
         # Metric potential after the orthogonal r1/r2 -> q_s/q_a transform.
-        add_qsqa("V_metric_r1", -0.125 * inv_mu1, r1_inv2, D_csc_metric)
-        add_qsqa("V_metric_r2", -0.125 * inv_mu2, r2_inv2, D_csc_metric)
-        add_qsqa(
-            "V_metric_r12_csc",
-            0.25 / M_Y,
-            r12_inv,
-            matmul(D_cos, D_csc_metric),
-        )
-        add_qsqa("V_metric_r12_cos", -0.5 / M_Y, r12_inv, D_cos)
+        if getattr(dvrs[1], "measure", None) == "sin_theta":
+            add_qsqa("V_metric_r12_cos", -1.0 / M_Y, r12_inv, D_cos)
+        else:
+            add_qsqa("V_metric_r1", -0.125 * inv_mu1, r1_inv2, D_csc_metric)
+            add_qsqa("V_metric_r2", -0.125 * inv_mu2, r2_inv2, D_csc_metric)
+            add_qsqa(
+                "V_metric_r12_csc",
+                0.25 / M_Y,
+                r12_inv,
+                matmul(D_cos, D_csc_metric),
+            )
+            add_qsqa("V_metric_r12_cos", -0.5 / M_Y, r12_inv, D_cos)
 
         if symmetrize:
             hermitian_terms = []
@@ -2548,11 +2490,12 @@ class Triatom(Molecule):
 
     def ldr(
         self,
-        *,
-        coordinates,
-        jacobi_atoms=None,
-        dvrs,
         electronic=None,
+        *,
+        dvrs=None,
+        coordinates=None,
+        jacobi_atoms=None,
+        states=None,
         ec=False,
         ec_tol=1.e-4,
         training=None,
@@ -2561,17 +2504,24 @@ class Triatom(Molecule):
     ):
         """Configure a nuclear representation and return its unified LDR solver.
 
+        Use mol.ldr(ec).build() after set_dvr(), or pass dvrs directly.
+        Reuse the molecule's coordinates and the fitted EC state selection
+        unless overridden. States index energy-ordered roots at each point.
+
         With ec=True, train on sparse grid probes using a spin-adapted
         CASCI or spatial SU(2) QCDMRG driver. This adapts Frame et al.
         (doi:10.1103/PhysRevLett.121.032501) to projected orbitals.
-        ec_tol bounds sampled Ritz residuals in hartree only. The scan
-        retains the lowest energy-ordered roots at each geometry.
+        ec_tol bounds sampled Ritz residuals in hartree only.
         Fitted DMRG EC models produce explicit reduced states and exact links.
         Supply training geometries in Cartesian bohr to replace adaptive sampling.
         """
 
+        if coordinates is None:
+            coordinates = self.coordinates
         coordinates = self._normalize_coordinates(coordinates)
         if coordinates == _JACOBI_COORDINATE:
+            if jacobi_atoms is None and self.coordinates == _JACOBI_COORDINATE:
+                jacobi_atoms = self._jacobi_atoms
             if jacobi_atoms is None:
                 raise ValueError(
                     "jacobi_atoms must specify the A + BC partition for Jacobi coordinates"
@@ -2586,11 +2536,13 @@ class Triatom(Molecule):
         electronic = self.driver if electronic is None else electronic
         if electronic is None:
             raise ValueError("electronic must be configured, for example with mol.casci(...)")
-        electronic_nstates = getattr(electronic, "nstates", None)
-        if not ec and electronic_nstates is not None and int(electronic_nstates) != self.nstates:
-            raise ValueError(
-                f"electronic driver has {electronic_nstates} states; molecule has {self.nstates}"
-            )
+        from pyqed.ldr.core import _state_indices
+
+        states = _state_indices(electronic, states, default=self.nstates)
+        if dvrs is None:
+            if self.dvrs is None or coordinates != self.coordinates:
+                raise ValueError("Supply dvrs for these coordinates or configure them with set_dvr()")
+            dvrs = self.dvrs
 
         overlap = str(overlap).lower().replace("_", "-")
         if overlap not in {"auto", "links", "full", "none"}:
@@ -2615,7 +2567,8 @@ class Triatom(Molecule):
 
         return LDR(
             dvr,
-            self.nstates,
+            len(states),
+            states=states,
             kinetic=self.buildK(sparse=bool(sparse_kinetic)),
             average_paths=self.overlap_path_average,
             electronic=electronic,
@@ -3444,12 +3397,12 @@ class Triatom(Molecule):
             unitarize=unitarize,
         )
 
-    def _pack_overlap_links(self, links):
+    def _pack_overlap_links(self, links, nstates=None):
         """Convert an overlap-link dictionary to arrays suitable for np.savez."""
         return overlap_tools.pack(
             links,
             ndim=self.ndim,
-            nstates=self.nstates,
+            nstates=self.nstates if nstates is None else nstates,
         )
 
     def _unpack_overlap_links(self, axes, indices, data):
@@ -3873,6 +3826,7 @@ class Triatom(Molecule):
         driver=None,
         ec=False,
         ec_tol=1.e-4,
+        states=None,
         training=None,
     ):
         """
@@ -3997,15 +3951,20 @@ class Triatom(Molecule):
             ncas = getattr(driver_ref, "ncas", ncas)
             nelecas = getattr(driver_ref, "nelecas", nelecas)
 
-        if nstates is None:
-            driver_nstates = getattr(driver, "nstates", None)
-            nstates = self.nstates if driver_nstates is None else driver_nstates
-        nstates = int(nstates)
-        if scan_roots is None:
-            scan_roots = nstates
-        scan_roots = int(scan_roots)
-        if scan_roots < nstates:
-            raise ValueError("scan_roots must be >= nstates.")
+        from pyqed.ldr.core import _state_indices
+
+        if states is not None and not using_driver:
+            raise ValueError("states requires an electronic driver")
+        if states is None and nstates is not None:
+            states = range(int(nstates))
+        states = _state_indices(driver, states, default=self.nstates)
+        if nstates is not None and len(states) != int(nstates):
+            raise ValueError("nstates must match the number of selected roots")
+        nstates = len(states)
+        required = max(states) + 1
+        scan_roots = required if scan_roots is None else int(scan_roots)
+        if scan_roots < required:
+            raise ValueError("scan_roots must cover all retained states")
         if using_driver:
             electronic_method = "driver"
         else:
@@ -4039,6 +3998,7 @@ class Triatom(Molecule):
                     raise ValueError("ec_tol must be finite and positive")
                 driver, info = _fit_grid_ec(driver, nx, xyz.__getitem__, scan_roots,
                                             ec_tol, training)
+                driver.state_indices = states
             if driver.rank < scan_roots:
                 raise ValueError("Requested more roots than the EC model supplies")
             frames = np.empty(nx, dtype=object)
@@ -4058,7 +4018,7 @@ class Triatom(Molecule):
             self.grid_mc_objects = frames
             frames = np.empty(nx, dtype=object)
             for idx in indices:
-                frames[idx] = driver.overlap_frame(self.grid_mc_objects[idx], range(nstates))
+                frames[idx] = driver.overlap_frame(self.grid_mc_objects[idx], states)
 
             def selected_overlap(a, b):
                 return driver.overlap(a, b, method="exact" if overlap_method == "full" else "link")
@@ -4075,7 +4035,7 @@ class Triatom(Molecule):
                 if overlap_method == "linked":
                     self.overlap_matrix = self._build_linked_overlap_from_links(self.overlap_links, nstates)
             self.electronic_data = dict(ec=driver, ec_info=info, coords=xyz,
-                                        nstates=nstates, electronic_method="ec")
+                                        nstates=nstates, state_indices=states, electronic_method="ec")
             self.electronic_data["overlap_frames"] = frames
             if driver.is_mps:
                 self.electronic_data["mps_frames"] = frames
@@ -4099,6 +4059,7 @@ class Triatom(Molecule):
             n_workers=n_workers,
             worker_threads=worker_threads,
             scan_roots=scan_roots,
+            state_indices=states,
             spin_filter=spin_filter,
             spin_filter_tol=spin_filter_tol,
             spin_filter_target_s2=spin_filter_target_s2,
@@ -4148,6 +4109,7 @@ class Triatom(Molecule):
                 "spin": getattr(mol0, "spin", self.spin),
                 "unit": getattr(mol0, "unit", self.unit),
                 "nstates": nstates,
+                "state_indices": states,
                 "ncas": ncas,
                 "nelecas": nelecas,
                 "electronic_method": electronic_method,
@@ -4172,15 +4134,15 @@ class Triatom(Molecule):
                 mc = grid_mc_objects[idx]
                 for state in range(nstates):
                     dm1_ao[idx + (state,)] = mc.make_rdm1(
-                        state,
+                        states[state],
                         with_core=True,
                         representation="ao",
                     )
                 for bra in range(nstates):
                     for ket in range(nstates):
                         tdm1_ao[idx + (bra, ket)] = mc.make_tdm1(
-                            bra,
-                            ket,
+                            states[bra],
+                            states[ket],
                             with_core=True,
                             representation="ao",
                         )
@@ -4226,7 +4188,8 @@ class Triatom(Molecule):
             return apes, overlap_data, electronic_data
 
         # --- 0. Skip if external inputs are already provided -------------------
-        if self.apes is not None and (
+        cached = getattr(self, "electronic_data", None) or {}
+        if self.apes is not None and cached.get("state_indices", states) == states and (
             self.overlap_matrix is not None or self.overlap_links is not None
         ):
             print("[scan] External PES and LDR overlaps already set. Skipping.")
@@ -4286,10 +4249,11 @@ class Triatom(Molecule):
             self.apes, grid_mc_objects, driver_scanner = self._run_parallel_electronic_driver_scan(
                 driver,
                 indices,
-                nstates,
+                scan_roots,
                 n_workers=n_workers,
                 worker_threads=worker_threads,
             )
+            self.apes = self.apes[..., list(states)]
         else:
             tasks = self._electronic_structure_tasks(
                 basis,
@@ -4328,6 +4292,12 @@ class Triatom(Molecule):
             else _electronic_state_overlap
         )
 
+        if using_driver and states != tuple(range(scan_roots)):
+            full_overlap = overlap_fn
+
+            def overlap_fn(left, right):
+                return np.asarray(full_overlap(left, right))[np.ix_(states, states)]
+
         np.savez("apes.npz", data=self.apes, meta=np.array(meta))
         print("[scan] Saved apes.npz")
 
@@ -4350,7 +4320,7 @@ class Triatom(Molecule):
                 overlap_fn=overlap_fn,
                 unitarize=unitarize_overlap_links,
             )
-            axes, link_indices, link_data = self._pack_overlap_links(self.overlap_links)
+            axes, link_indices, link_data = self._pack_overlap_links(self.overlap_links, nstates)
             np.savez(
                 "overlap_links.npz",
                 axes=axes,
@@ -4372,7 +4342,7 @@ class Triatom(Molecule):
                 unitarize=unitarize_overlap_links,
             )
             self.overlap_matrix = None
-            axes, link_indices, link_data = self._pack_overlap_links(self.overlap_links)
+            axes, link_indices, link_data = self._pack_overlap_links(self.overlap_links, nstates)
             np.savez(
                 "overlap_links.npz",
                 axes=axes,

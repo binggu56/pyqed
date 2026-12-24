@@ -113,3 +113,14 @@ def test_polyspherical_builds_dense_matrix():
 
     assert wrapped.shape == dense.shape
     np.testing.assert_allclose(wrapped.to_dense(), dense)
+
+
+def test_sparse_kinetic_validation_and_action_stay_sparse(monkeypatch):
+    from scipy.sparse import csr_matrix
+
+    def reject_dense(*args, **kwargs):
+        raise AssertionError("Unexpected dense conversion")
+
+    monkeypatch.setattr(csr_matrix, "toarray", reject_dense)
+    kinetic = keo.matrix(csr_matrix([[2., -1.], [-1., 2.]]))
+    np.testing.assert_allclose(kinetic.to_linear_operator() @ np.ones(2), 1.)

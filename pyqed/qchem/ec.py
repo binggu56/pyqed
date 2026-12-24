@@ -363,6 +363,40 @@ class EC:
         """Effective neighbor method after preparing selected overlap frames."""
         return "exact" if self.is_mps else self.link_method
 
+    def transition_dipole(self, point, bra_id, ket_id=0):
+        """Return <bra|-r|ket> in atomic units for distinct molecular Ritz roots.
+
+        Indices refer to the supplied point or selected overlap frame. Use
+        its actual AO basis and Ritz coefficients to preserve the phase.
+        Closed-core and nuclear terms vanish between orthogonal roots.
+        """
+        self._check(point)
+        if self._cas is None or point.energies is None:
+            raise ValueError("Transition dipoles require a diagonalized molecular EC point")
+        i, j = operator.index(bra_id), operator.index(ket_id)
+        if i == j or min(i, j) < 0 or max(i, j) >= len(point.energies):
+            raise ValueError("Choose two distinct roots of the supplied point")
+        frame = point.frame
+        # Reuse the target basis without rebuilding integrals or running SCF.
+        mol = copy(self.mol)
+        mol._bas, mol._bas_cart, mol._ao_cart2sph = (
+            frame.mol._bas, frame.mol._bas_cart, frame.mol._ao_cart2sph)
+        active = frame.mo_coeff[:, frame.ncore:frame.ncore + frame.ncas]
+        fields = -active.conj().T @ mol.position_integral() @ active
+        bra, ket = point.coefficients[:, i], point.coefficients[:, j]
+        if self.tdm1 is None:
+            from .dmrg.transition import generator_images
+
+            vectors, images = generator_images(self._cas.snapshots, fields)
+            left = (self.basis @ bra) @ vectors
+            right = np.einsum("i,ikx->kx", self.basis @ ket, images)
+            return left.conj() @ right
+        row, col = self._cas.triangle
+        lower = np.einsum("kpq,xpq->kx", self.tdm1, fields, optimize=True)
+        off = row != col
+        return ((bra[row].conj() * ket[col]) @ lower
+                + (bra[col[off]].conj() * ket[row[off]]) @ lower[off].conj())
+
     def _subspace_overlap(self, left, right, *, method):
         """Overlap of the moving EC frames before either point's Ritz rotation."""
         if self._cas is not None:

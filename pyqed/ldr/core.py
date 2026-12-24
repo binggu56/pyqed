@@ -48,6 +48,26 @@ def _uses_point_driver(electronic):
             and callable(getattr(electronic, "overlap", None)))
 
 
+def _state_indices(electronic, states=None, default=None):
+    """Resolve ordered roots for charted and molecular-grid LDR scans."""
+    if states is None:
+        states = getattr(electronic, "state_indices", None)
+    if states is None:
+        count = getattr(electronic, "nstates", None)
+        if count is None:
+            count = default
+        if count is None:
+            raise ValueError("states must be provided for an electronic driver")
+        states = range(int(count))
+    ids = tuple(states)
+    if not ids or any(isinstance(i, (bool, np.bool_)) or
+                      not isinstance(i, (int, np.integer)) or i < 0 for i in ids):
+        raise ValueError("states must contain nonnegative electronic-state indices")
+    if len(set(ids)) != len(ids):
+        raise ValueError("states must not contain duplicates")
+    return tuple(map(int, ids))
+
+
 def _ec_training(source, ec, tol, training):
     """Validate driver-based training once, including single-use geometry iterators."""
     if not isinstance(ec, (bool, np.bool_)):
@@ -227,7 +247,7 @@ class LDR:
         self.ec_tol = ec_tol
         self.ec_info = None
         if isinstance(source, DVR):
-            if grid is not None or coord is not None or states is not None:
+            if grid is not None or coord is not None or (states is not None and scan_provider is None):
                 raise ValueError(
                     "grid, coord, and states are only valid when the first "
                     "argument is an electronic driver"
@@ -240,7 +260,9 @@ class LDR:
                 ))
             if nstates is None:
                 raise TypeError("nstates is required with a precomputed DVR")
-            state_indices = None
+            state_indices = None if states is None else _state_indices(electronic, states)
+            if state_indices is not None and len(state_indices) != nstates:
+                raise ValueError("nstates must match the number of selected roots")
         else:
             if electronic is not None:
                 raise ValueError(
@@ -261,19 +283,7 @@ class LDR:
                 if coord is not None:
                     raise ValueError("grid already carries a coordinate chart. Omit coord")
                 coord = dvr.coord
-            if states is None:
-                states = getattr(electronic, "state_indices", None)
-            if states is None:
-                electronic_nstates = getattr(electronic, "nstates", None)
-                if electronic_nstates is None:
-                    raise ValueError("states must be provided for an electronic driver")
-                state_indices = tuple(range(int(electronic_nstates)))
-            else:
-                state_indices = tuple(int(state) for state in states)
-            if not state_indices or min(state_indices) < 0:
-                raise ValueError("states must contain nonnegative electronic-state indices")
-            if len(set(state_indices)) != len(state_indices):
-                raise ValueError("states must not contain duplicates")
+            state_indices = _state_indices(electronic, states)
             nstates = len(state_indices)
 
         if callable(getattr(coord, "on_grid", None)):
@@ -643,12 +653,15 @@ class LDR:
         scan_mode = "link-only" if mode in {"auto", "links"} else mode
         options = {}
         driver = self.electronic
-        if self._ec_source is not None:
-            nroots = self.nstates if nroots is None else int(nroots)
-            if nroots < self.nstates:
+        if self.state_indices is not None or self._ec_source is not None:
+            required = self.nstates if self.state_indices is None else max(self.state_indices) + 1
+            nroots = required if nroots is None else int(nroots)
+            if nroots < required:
                 raise ValueError("nroots must cover all retained states")
             options.update(scan_roots=nroots, nstates=self.nstates)
-            if self._needs_ec_fit(nroots):
+            if self.state_indices is not None:
+                options["states"] = self.state_indices
+            if self._ec_source is not None and self._needs_ec_fit(nroots):
                 driver = self._ec_source
                 options.update(ec=True, ec_tol=self.ec_tol)
                 if self.training is not None:
@@ -1129,6 +1142,103 @@ class LDR:
             return state.copy()
         raise ValueError(f"state shape {state.shape} != {expected} or {(self.size,)}")
 
+    def _surface_labels(self, state, energy_order):
+        if (isinstance(state, (bool, np.bool_)) or not isinstance(state, (int, np.integer))
+                or not 0 <= state < self.nstates):
+            raise ValueError(f"state must lie in [0, {self.nstates})")
+        if energy_order and self.energies is not None:
+            return np.argsort(self._energies(), axis=-1)[..., state]
+        return np.full(self.shape, state, dtype=int)
+
+    def transition_dipole(self, state=1, *, source=0, energy_order=True):
+        """Return the EC transition vector in the local electronic frame at each node."""
+        if self._overlap_frames is None or not callable(getattr(self.electronic, "transition_dipole", None)):
+            raise ValueError("Automatic dipole evaluation requires a molecular EC scan. Otherwise provide dipole")
+        bra = self._surface_labels(state, energy_order)
+        ket = self._surface_labels(source, energy_order)
+        values = np.empty((*self.shape, 3), complex)
+        for idx in np.ndindex(self.shape):
+            values[idx] = self.electronic.transition_dipole(
+                self._overlap_frames[idx], bra[idx], ket[idx])
+        return values
+
+    def vertical(self, state=1, *, source=0, condon=True, dipole=None, polarization=None,
+                 harmonic=False, envelope=None, energy_order=True, anchor=None):
+        """Prepare a normalized vertical excitation from a single surface.
+
+        Default to its DVR ground state and a constant transition amplitude.
+        harmonic=True uses a local quadratic approximation to the sampled PES.
+        With condon=False use EC transition dipoles, or supply local
+        <target|mu|source> values (scalar or Cartesian per grid point).
+        For vectors, polarization defaults to the strongest linear direction
+        for this envelope. The result is stored in self.polarization.
+        This is a fixed-orientation preparation without pulse dynamics.
+        """
+        from .preparation import project_dipole
+
+        if not isinstance(condon, (bool, np.bool_)):
+            raise TypeError("condon must be boolean")
+        if condon and (dipole is not None or polarization is not None):
+            raise ValueError("Use condon=False with a transition dipole or polarization")
+        if harmonic and envelope is not None:
+            raise ValueError("Choose harmonic preparation or supply an envelope")
+        target = self._surface_labels(state, energy_order)
+        if not condon:
+            if dipole is None:
+                dipole = self.transition_dipole(state, source=source, energy_order=energy_order)
+            dipole = np.asarray(dipole, dtype=complex)
+            if dipole.shape not in (self.shape, (*self.shape, 3)) or not np.isfinite(dipole).all():
+                raise ValueError("Supply one finite scalar or Cartesian dipole per grid point")
+            if dipole.shape == self.shape and polarization is not None:
+                raise ValueError("A scalar dipole is already projected")
+        if envelope is None:
+            envelope = self.ground_state(state=source, energy_order=energy_order, harmonic=harmonic)
+        # A local dipole carries the target phase and cancels the source phase.
+        labels = target if condon else self._surface_labels(source, energy_order)
+        amplitudes = self._aligned_envelope(envelope, labels, anchor)
+        self.polarization = None
+        if not condon:
+            if dipole.shape != self.shape:
+                dipole, self.polarization = project_dipole(dipole, amplitudes, polarization)
+            amplitudes *= dipole
+        return self._packet(amplitudes, target, normalize=True)
+
+    def gaussian(self, center=None, widths=None, state=0, *, momenta=0., source=0,
+                 energy_order=True, anchor=None):
+        """Prepare a harmonic Gaussian or specify independent probability widths.
+
+        Omit center and widths together to derive a correlated Gaussian from
+        the source surface. Supplied values follow DVR axis order. Scalar
+        widths and momenta broadcast. No periodic images are added.
+        """
+        if center is None and widths is None:
+            envelope = self.ground_state(state=source, energy_order=energy_order, harmonic=True)
+            momenta = np.broadcast_to(np.asarray(momenta, float), (self.ndim,))
+            if not np.isfinite(momenta).all():
+                raise ValueError("momenta must be finite")
+            if np.any(momenta):
+                envelope *= np.exp(1j * (self.points @ momenta)).reshape(self.shape)
+            return self.wavepacket(envelope, state, energy_order=energy_order, anchor=anchor)
+        if center is None or widths is None:
+            raise ValueError("Provide both center and widths or omit both")
+        from pyqed import gwp
+
+        center = np.atleast_1d(np.asarray(center, dtype=float))
+        widths = np.broadcast_to(np.asarray(widths, dtype=float), (self.ndim,))
+        momenta = np.broadcast_to(np.asarray(momenta, dtype=float), (self.ndim,))
+        if center.shape != (self.ndim,) or not np.isfinite(center).all():
+            raise ValueError("center must have one finite value per axis")
+        if not np.isfinite(widths).all() or np.any(widths <= 0):
+            raise ValueError("widths must be finite and positive")
+        if not np.isfinite(momenta).all():
+            raise ValueError("momenta must be finite")
+        envelope = 1.
+        for i, axis in enumerate(self.dvr.axes):
+            values = gwp(axis.x, a=0.5 / widths[i]**2, x0=center[i], p0=momenta[i])
+            weights = getattr(axis, "w", self.dvr.dx[i])
+            envelope = np.multiply.outer(envelope, values * np.sqrt(weights))
+        return self.wavepacket(envelope, state, energy_order=energy_order, anchor=anchor)
+
     def wavepacket(
         self,
         envelope,
@@ -1141,21 +1251,18 @@ class LDR:
     ):
         """Build a gauge-consistent packet in one energy-ordered adiabatic state."""
 
+        labels = self._surface_labels(state, energy_order)
+        amplitudes = self._aligned_envelope(envelope, labels, anchor, support_threshold)
+        return self._packet(amplitudes, labels, normalize)
+
+    def _aligned_envelope(self, envelope, labels, anchor, support_threshold=None):
         envelope = np.asarray(envelope, dtype=complex)
         if envelope.shape != self.shape:
             raise ValueError(f"envelope shape {envelope.shape} != {self.shape}")
-        state = int(state)
-        if state < 0 or state >= self.nstates:
-            raise ValueError(f"state must lie in [0, {self.nstates})")
         if anchor is None:
             anchor = tuple(np.unravel_index(np.argmax(np.abs(envelope)), self.shape))
         else:
-            anchor = tuple(int(index) for index in anchor)
-
-        if energy_order and self.energies is not None:
-            labels = np.argsort(self._energies(), axis=-1)[..., state]
-        else:
-            labels = np.full(self.shape, state, dtype=int)
+            anchor = tuple(int(i) for i in anchor)
 
         support = None
         if support_threshold is not None:
@@ -1206,15 +1313,15 @@ class LDR:
         else:
             gauge = np.ones(self.shape, dtype=complex)
 
+        return envelope * gauge
+
+    def _packet(self, amplitudes, labels, normalize):
         packet = np.zeros((*self.shape, self.nstates), dtype=complex)
-        flat_packet = packet.reshape(self.ngrid, self.nstates)
-        flat_packet[np.arange(self.ngrid), labels.reshape(-1)] = (
-            envelope * gauge
-        ).reshape(-1)
+        np.put_along_axis(packet, labels[..., None], amplitudes[..., None], axis=-1)
         if normalize:
             norm = np.linalg.norm(packet)
-            if norm == 0.0:
-                raise ValueError("wavepacket envelope has zero norm")
+            if not np.isfinite(norm) or norm == 0.0:
+                raise ValueError("wavepacket must have finite nonzero norm")
             packet /= norm
         return packet
 
@@ -1350,25 +1457,69 @@ class LDR:
 
     def ground_state(
         self,
-        state=None,
+        initial=None,
         *,
+        state=None,
+        harmonic=False,
+        energy_order=True,
         dt=0.1,
         nsteps=1000,
         tol=1.0e-10,
         matrix_free=True,
     ):
-        """Find the ground state by normalized imaginary-time propagation."""
+        """Prepare a nuclear envelope or solve the full coupled ground state.
+
+        With an electronic state index, return normalized DVR coefficients
+        on that single Born-Oppenheimer surface at time zero. Use the bare
+        nuclear KEO without electronic overlaps, derivative couplings or
+        diagonal adiabatic corrections. Set energy_order=False to select
+        a retained channel by position instead of local energy rank.
+
+        harmonic=True adapts the Wilson GF method (Wilson, Decius and
+        Cross, Molecular Vibrations, 1955). Freeze the inverse mass metric
+        at a grid-fitted quadratic minimum and retain mixed curvatures.
+        This local Gaussian approximation omits anharmonicity.
+
+        Without a state index, propagate the coupled initial ket in imaginary
+        time using dt and nsteps. Return self with the result in self.state.
+        """
+        if harmonic and state is None:
+            raise ValueError("Harmonic preparation requires a source state")
+        if state is not None:
+            if initial is not None:
+                raise ValueError("initial is for coupled imaginary-time propagation only")
+            if self.energies is None:
+                raise RuntimeError("Supply electronic energies or call build() first")
+            labels = self._surface_labels(state, energy_order)
+            potential = np.take_along_axis(self._energies(), labels[..., None], axis=-1)
+            if harmonic:
+                from .preparation import harmonic_envelope
+                envelope = harmonic_envelope(self, potential[..., 0])
+                norm = np.linalg.norm(envelope)
+                if not np.isfinite(norm) or norm == 0:
+                    raise ValueError("Harmonic envelope is unresolved. Refine the grid")
+                return envelope / norm
+            kinetic = self._kinetic_matrix_data()
+            diagonal = sp.diags(potential.ravel(), format="csr")
+            if matrix_free and self.ngrid > 2:
+                operator = sla.aslinearoperator(kinetic) + sla.aslinearoperator(diagonal)
+                start = np.random.default_rng(0).normal(size=self.ngrid)
+                _, vectors = sla.eigsh(operator, k=1, which="SA", tol=tol, v0=start)
+            else:
+                matrix = kinetic.toarray() if sp.issparse(kinetic) else np.asarray(kinetic)
+                _, vectors = scipy.linalg.eigh(matrix + diagonal.toarray(), subset_by_index=(0, 0))
+            return vectors[:, 0].reshape(self.shape)
 
         dt, nsteps, _ = self._validate_steps(dt, nsteps)
         if nsteps == 0:
             raise ValueError("ground_state requires at least one step")
         if tol <= 0.0:
             raise ValueError("tol must be positive")
-        if state is None:
+        if initial is None:
             rng = np.random.default_rng(0)
             vector = rng.normal(size=self.size).astype(complex)
         else:
-            vector = self._state_vector(state)
+            vector = self._state_vector(initial)
         norm = np.linalg.norm(vector)
         if norm == 0.0:
             raise ValueError("initial state has zero norm")

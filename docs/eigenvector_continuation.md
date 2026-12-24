@@ -140,7 +140,7 @@ print(dyn.ec_info["n_training"])
 ```
 
 The same keyword works with CASCI and with
-`mol.ldr(coordinates="valence", dvrs=axes, electronic=dmrg, ec=True,
+`mol.ldr(dmrg, dvrs=axes, ec=True,
 training=[R0, R1, R2])`. The first sample sets the EC orbital reference.
 The driver adds no other training geometries. The usual grid evaluation
 and root selection still apply. Fixed training sets skip the adaptive
@@ -149,11 +149,111 @@ residual check, so `ec_info["adaptive"]` is false and `max_residual` is
 
 ### Triatomic grids
 
-For a configured triatom, a spin-adapted driver and three DVR axes, use
-`mol.ldr(coordinates="valence", dvrs=axes, electronic=mc, ec=True).build()`.
-The solver exposes the fitted model as `dyn.electronic` and probe results
-as `dyn.ec_info`. Pass the fitted model as `electronic` without the flag
-to reuse it. On a configured grid, the lower-level
+For a `Triatom` at $J=0$, configure the nuclear grid once. The molecule
+supplies the coordinates, masses and curvilinear kinetic operator. For
+valence coordinates, supply two bond DVRs in bohr and an angle DVR in radians.
+For Jacobi coordinates, configure the fragment assignment on the molecule.
+
+```python
+mol.set_dvr(axes)
+ec = EC(dmrg).fit(geometries, states=(0, 1))
+dyn = mol.ldr(ec).build()
+```
+
+Alternatively, use a spin-adapted CASCI or SU(2) DMRG driver to train on
+the grid. Pass `dvrs=axes` directly to skip the separate `set_dvr` call.
+
+```python
+dyn = mol.ldr(dmrg, dvrs=axes, states=(0, 1), ec=True).build()
+print(dyn.ec_info["n_training"])
+excited = mol.ldr(dyn.electronic, states=(1,)).build()
+```
+
+For direct CASCI sampling use `mol.ldr(mc, states=(0, 1)).build()`.
+An explicit selection overrides the fit for that scan. Requested roots are
+indexed by local energy at each geometry and retained in the order given.
+The solver computes enough candidate roots to reach the largest index.
+Use `dyn.wavepacket(envelope, state=0, energy_order=False)` to prepare the
+first retained channel regardless of its position in the energy ordering.
+
+### Preparing an LDR wavepacket
+
+Choose coordinates before specifying the DVR. This workflow takes a closed-shell
+molecule, a singlet active space and Cartesian training geometries in bohr.
+The example domains are illustrative. Check the boundaries and convergence for
+your surface. Sine functions vanish at the endpoints.
+
+```python
+from pyqed.namd import Triatom
+from pyqed.qchem import EC
+from pyqed.qchem.dmrg import QCDMRG
+
+def prepare(atom, basis, ncas, nelecas, geometries):
+    mol = Triatom(atom, basis=basis, unit="bohr", coordinates="valence")
+    mol.build(eri="s8")
+    mol.set_dvr(domains=[(1.4, 3.0), (1.4, 3.0), (1.2, 2.8)],
+                npts=(9, 9, 9), dvr_type="sine")
+    mf = mol.RHF().run()
+    dmrg = QCDMRG(mf, ncas=ncas, nelecas=nelecas, D=500)
+    ec = EC(dmrg).fit(geometries, states=range(5))
+    dyn = mol.ldr(ec).build()
+    psi0 = dyn.vertical(state=1)
+    dyn.run(psi0, 0.5, 1000)
+    return dyn
+```
+
+For a fragment grid choose `coordinates="jacobi", jacobi_atoms=(0, (1, 2))`
+on `Triatom` and specify domains in $(r_{12}, R_{0,(12)}, \gamma)$ order.
+Here the subscripts identify zero-based atoms. The two distances use bohr
+and the angle uses radians.
+
+By default `vertical` solves for the vibrational ground state on the lowest
+retained surface and applies a constant transition amplitude (Condon).
+The single-surface solve includes the configured nuclear kinetic operator
+and omits electronic couplings and diagonal adiabatic corrections.
+`source=0` and `state=1` count retained states by local energy.
+Use `energy_order=False` to count by retained position.
+For coupled imaginary-time evolution call `dyn.ground_state()` and read `dyn.state`.
+
+The harmonic approximation and the dipole treatment are independent.
+
+```python
+psi0 = dyn.vertical(state=1, harmonic=True, condon=False, polarization=(1, 0, 0))
+```
+
+* `harmonic=True` estimates the equilibrium and full Hessian $H$ from
+  three-point differences around the sampled source minimum, including mixed
+  curvatures. The minimum must be interior and the Hessian positive definite.
+  This adaptation of the Wilson GF method (Wilson, Decius and Cross,
+  *Molecular Vibrations*, 1955) freezes the inverse mass metric $G$
+  at the fitted center. The Gaussian exponent matrix satisfies $A G A = H$
+  in atomic units. It uses the sampled surface, without a separate geometry
+  optimization or analytic Hessian. Check sensitivity to grid resolution.
+  `dyn.gaussian(state=1)` gives the same harmonic Condon packet. Supply both
+  `center` and `widths` for independent Gaussians with chosen probability
+  standard deviations. Both paths use `pyqed.gwp` and apply quadrature once.
+* `condon=False` uses the molecular EC transition vectors in the same local
+  phases as the overlaps. Inspect them with `dyn.transition_dipole(state=1)`
+  or call `ec.transition_dipole(point, 1, 0)` at one geometry. The source
+  envelope is phase aligned before multiplication. You can also supply
+  `dipole=` with a projected scalar or Cartesian vector per node.
+  Without a specified polarization, vectors use the single real direction
+  maximizing integrated strength for this packet. Inspect `dyn.polarization`.
+  Degenerate maxima require an explicit direction. This assumes a fixed
+  molecular orientation. The normalized packet omits absolute intensity,
+  orientational averaging and pulse dynamics.
+
+Reuse the same nuclear state when comparing polarizations or target surfaces.
+
+```python
+chi0 = dyn.ground_state(state=0)
+psi_x = dyn.vertical(state=1, envelope=chi0, condon=False, polarization=(1, 0, 0))
+psi_y = dyn.vertical(state=1, envelope=chi0, condon=False, polarization=(0, 1, 0))
+```
+
+### Triatomic scan details
+
+On a configured grid, the lower-level
 `mol.scan_pes(driver=mc, ec=True, overlap_method="link-only")` returns
 the energies, links and a dictionary with `ec` and `ec_info`. EC scans
 keep these results in memory and do not write AO density files.
@@ -163,8 +263,8 @@ to sparse probes on coordinate fibers and two opposite corners. The largest
 sampled Ritz residual drives enrichment. The default tolerance is
 $10^{-4}$ hartree. This does not bound errors away from probes, errors
 in the orbital space or errors in the second-order links. Target SCF and
-active integrals are still evaluated. The triatomic scanner retains the
-lowest requested roots in energy order. Check their character independently.
+active integrals are still evaluated. Check the electronic character
+of the selected roots independently near crossings.
 Nearest neighbors use exact MPS overlaps for DMRG and the model's link
 rule for CASCI. Full grids use exact overlaps. The curvilinear kinetic operator is unchanged.
 

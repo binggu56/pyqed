@@ -61,6 +61,90 @@ def test_triatom_ec_scan(spin, tmp_path, monkeypatch):
                                ec.overlap(frames[0, 0, 0], frames[1, 0, 0])[:2, :2], atol=1e-10)
 
 
+def test_triatom_vertical_preparation(tmp_path, monkeypatch):
+    from pyqed import gwp
+
+    monkeypatch.chdir(tmp_path)
+    mol, mc, axes = hydrogen(0)
+    dyn = mol.ldr(mc, dvrs=axes, ec=True).build(n_workers=1)
+    chi = dyn.ground_state(state=0)
+    kinetic = mol.buildK(sparse=False).reshape(dyn.ngrid, dyn.ngrid)
+    reference = np.linalg.eigh(kinetic + np.diag(dyn.energies[..., 0].ravel()))[1][:, 0]
+    np.testing.assert_allclose(abs(np.vdot(reference, chi)), 1., atol=1e-10)
+    packet = dyn.vertical(state=1)
+    np.testing.assert_allclose(abs(packet[..., 1]), abs(chi), atol=1e-12)
+    np.testing.assert_allclose(packet[..., 0], 0.)
+    values = np.array([gwp(q, x0=[1.5, 1.56, 2.01], a=np.eye(3), ndim=3)
+                       for q in dyn.points]).reshape(dyn.shape)
+    gaussian = dyn.wavepacket(mol.to_quadrature_normalized(values), state=1)
+    np.testing.assert_allclose(np.linalg.norm(gaussian), 1.)
+    np.testing.assert_allclose(dyn.gaussian([1.5, 1.56, 2.01], 1 / np.sqrt(2), state=1),
+                               gaussian, atol=1.e-12)
+
+
+def test_triatom_mass_metric_and_harmonic_packet():
+    mol, mc, _ = hydrogen(0)
+    axes = tuple(SineDVR(a, b, 5) for a, b in [(1., 2.), (1.5, 2.5), (.5, 2.5)])
+    r, s, theta = 1.5, 2., 1.5
+    a, b, c = mol.mass
+    g11, g22, g12 = 1/a + 1/b, 1/b + 1/c, np.cos(theta)/b
+    g1t, g2t = -np.sin(theta)/(s*b), -np.sin(theta)/(r*b)
+    gtt = g11/r**2 + g22/s**2 - 2*g12/(r*s)
+    np.testing.assert_allclose(mol.inverse_mass_metric([r, s, theta]),
+                               [[g11, g12, g1t], [g12, g22, g2t], [g1t, g2t, gtt]], atol=1e-12)
+    dyn = mol.ldr(mc, dvrs=axes, coordinates="jacobi", jacobi_atoms=(0, (1, 2)))
+    center = [1.5, 2., 1.5]
+    gr, gR = 1/b + 1/c, 1/a + 1/(b+c)
+    g = np.diag([gr, gR, gr/1.5**2 + gR/2**2])
+    np.testing.assert_allclose(mol.inverse_mass_metric(center), g, atol=1e-12)
+    q = dyn.points - center
+    v = (.5 * np.sum(q**2, axis=1)).reshape(dyn.shape)
+    dyn.energies = np.stack([v, v + 1.], axis=-1)
+    expected = np.exp(-.5 * (q**2 @ (1 / np.sqrt(g.diagonal()))))
+    np.testing.assert_allclose(dyn.vertical(harmonic=True)[..., 1].ravel(),
+                               expected / np.linalg.norm(expected), atol=1e-12)
+
+
+def test_triatom_reuses_grid_and_fitted_order(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    mol, mc, axes = hydrogen(0)
+    mol.set_dvr(axes)
+    ec = EC(mc).fit([mol.atom_coords()], states=(2, 0, 1))
+    dyn = mol.ldr(ec).build(n_workers=1)
+    assert dyn.nstates == 3 and dyn.state_indices == (2, 0, 1)
+    xyz = mol.cartesian_grid()
+    a, b = ec.point(xyz[0, 0, 0]), ec.point(xyz[1, 0, 0])
+    np.testing.assert_allclose(dyn.energies[0, 0, 0], a.energies[[2, 0, 1]])
+    ids = dyn.state_indices
+    np.testing.assert_allclose(dyn.links[0, (0, 0, 0)],
+                               ec.overlap(a, b, method="link")[np.ix_(ids, ids)])
+    subset = mol.ldr(ec, states=(2,), overlap="full").build(n_workers=1)
+    assert subset.nstates == 1 and ec.state_indices == ids
+    np.testing.assert_allclose(subset.energies[..., 0], dyn.energies[..., 0])
+    auto = mol.ldr(mc, ec=True, states=(2, 0)).build(n_workers=1)
+    assert auto.ec_info["nroots"] == 3
+    trained = auto.electronic
+    auto.build(n_workers=1)
+    assert auto.electronic is trained
+    assert trained.state_indices == (2, 0)
+    np.testing.assert_allclose(auto.energies[0, 0, 0], trained.point(xyz[0, 0, 0]).energies[[2, 0]])
+    reused = mol.ldr(trained).build(n_workers=1)
+    np.testing.assert_allclose(reused.energies, auto.energies, atol=1e-10)
+    with pytest.raises(ValueError, match="cover"):
+        auto.scan(nroots=2)
+    with pytest.raises(ValueError, match="duplicates"):
+        mol.ldr(ec, states=(1, 1))
+
+
+def test_triatom_direct_state_order(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    mol, mc, axes = hydrogen(0)
+    dyn = mol.ldr(mc, dvrs=axes, states=(1, 0)).build(n_workers=1)
+    left, right = mol.grid_mc_objects[0, 0, 0], mol.grid_mc_objects[1, 0, 0]
+    np.testing.assert_allclose(dyn.links[0, (0, 0, 0)], left.overlap(right)[::-1, ::-1])
+    np.testing.assert_allclose(dyn.energies[0, 0, 0], left.e_tot[::-1])
+
+
 def test_triatom_supplied_training(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(0)
@@ -128,6 +212,14 @@ def test_explicit_doublet_mps_links(tmp_path, monkeypatch):
     dyn = mol.ldr(coordinates="valence", dvrs=axes, electronic=dmrg, ec=True)
     dyn.build(n_workers=1)
     ec = dyn.electronic
+    mu = dyn.transition_dipole()
+    assert mu.shape == (*dyn.shape, 3)
+    chi = dyn.ground_state(state=0)
+    auto = dyn.vertical(condon=False, envelope=chi)
+    manual = dyn.vertical(condon=False, envelope=chi, dipole=mu @ dyn.polarization)
+    np.testing.assert_allclose(auto, manual, atol=1e-10)
+    dyn.run(auto, 0.01, 2)
+    np.testing.assert_allclose(np.linalg.norm(dyn.state), 1., atol=1e-10)
     assert len(dyn.mps_frames[0, 0, 0].states) == 2
     xyz = mol.cartesian_grid()
     a, b = ec.point(xyz[0, 0, 0]), ec.point(xyz[1, 0, 0])
@@ -135,7 +227,7 @@ def test_explicit_doublet_mps_links(tmp_path, monkeypatch):
     dyn.build(n_workers=1)
     assert dyn.electronic is ec
     assert dyn.ec_info["nroots"] == 2
-    reused = mol.ldr(coordinates="valence", dvrs=axes, electronic=ec).build(n_workers=1)
+    reused = mol.ldr(ec).build(n_workers=1)
     assert reused.electronic is ec and reused.ec_info is None
     assert len(reused.mps_frames[0, 0, 0].states) == 2
     for edge, link in dyn.links.items():
@@ -296,3 +388,29 @@ def test_sao_valence_tensor_spline():
         _ValenceSAO(frames, (parity, parity))
     with pytest.raises(ValueError, match="outside"):
         reduced(mol(1.39, 1.48, 2.1))
+
+
+@pytest.mark.parametrize("n", [3, 4])
+def test_valence_sine_spectrum_and_metric(n, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    mol, _, _ = hydrogen(0)
+    mol.set_dvr(tuple(SineDVR(lo, hi, n) for lo, hi in ((1., 2.), (1., 3.), (1., 2.2))))
+    terms = {name: axes for name, _, *axes in mol.buildK_product_terms()}
+    for i, name in enumerate(("p1_G11_p1", "p2_G22_p2", "pth_Gthth_r1_pth")):
+        axis = mol.dvrs[i]
+        expected = (np.arange(1, axis.npts + 1) * np.pi / axis.L) ** 2
+        np.testing.assert_allclose(np.linalg.eigvalsh(terms[name][i]), expected, rtol=1e-12)
+
+    # Independent analytic integral of cos(theta) between cosine derivatives.
+    bend = mol.dvrs[2]
+    k = np.arange(1, bend.npts + 1) * np.pi / bend.L
+
+    def integral(w):
+        return (np.sin(bend.xmax + w * bend.L) - np.sin(bend.xmin)) / (1 + w)
+
+    diff, total = np.subtract.outer(k, k), np.add.outer(k, k)
+    expected = sum(integral(w) for w in (diff, -diff, total, -total))
+    expected *= np.outer(k, k) / (2 * bend.L)
+    u = np.sqrt(2 / (bend.npts + 1)) * np.sin(np.outer(k, bend.x - bend.xmin))
+    block = terms["pth_Gthth_r12_pth"][2]
+    np.testing.assert_allclose(u @ block @ u.T, expected, atol=1e-11)

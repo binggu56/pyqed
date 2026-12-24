@@ -522,6 +522,15 @@ def test_triatomic_qsqa_transformed_keo_mpo_matches_dense_sandwich():
     for left in range(3):
         for right in range(3):
             values = metric_terms[left][right].reshape(-1)
+            if left == right and left in (0, 2):
+                axis = dvrs[left]
+                k = np.arange(1, axis.npts+1)
+                u = np.sqrt(2/(axis.npts+1))*np.sin(np.pi*np.outer(k,k)/(axis.npts+1))
+                kinetic = (u * (.5*(k*np.pi/axis.L)**2)) @ u.T
+                ops = [I_s, I_th, I_a]
+                ops[left] = kinetic
+                dense += values[:,None]*kron3(*ops)
+                continue
             dense += (
                 0.5
                 * momenta[left].conj().T

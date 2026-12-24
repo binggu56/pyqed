@@ -133,25 +133,23 @@ class Matrix:
     matrix: ArrayLike
 
     def __post_init__(self):
-        _ = _as_square(self.matrix)
+        if len(self.shape) != 2 or self.shape[0] != self.shape[1]:
+            raise ValueError("kinetic operators must be square matrices")
 
     @property
     def shape(self) -> tuple[int, int]:
-        return tuple(_as_square(self.matrix).shape)  # type: ignore[arg-type]
+        return np.shape(self.matrix)
 
     def to_dense(self):
-        return _as_square(np.asarray(self.matrix, dtype=complex))
+        return _as_square(self.matrix)
 
     def to_sparse(self):
         return _as_sparse(self.matrix)
 
     def to_linear_operator(self):
-        dense = self.to_dense()
-        return LinearOperator(
-            shape=dense.shape,
-            matvec=lambda v: dense @ v,
-            rmatvec=lambda v: dense @ v,
-        )
+        from scipy.sparse.linalg import aslinearoperator
+
+        return aslinearoperator(self.matrix if sp.issparse(self.matrix) else self.to_dense())
 
     def __array__(self, dtype=None):
         value = self.to_dense()

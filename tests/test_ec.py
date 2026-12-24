@@ -20,6 +20,29 @@ def pair():
     return solve(3.), solve(3.15)
 
 
+@pytest.mark.parametrize("representation", ["csf", "mps", "uncached"])
+def test_ec_transition_dipole(pair, representation):
+    from pyqed.qchem.dmrg import QCDMRG
+
+    left, right = pair
+    if representation == "csf":
+        ec = EC(left.mol).fit(pair, states=range(3))
+    else:
+        dmrg = QCDMRG(left.mf, 2, 2, D=8)
+        ec = EC(dmrg, cache_tdm=representation == "mps").fit([left.mol], states=range(3))
+    point = ec.point((right.mf, right.mo_coeff))
+    mu = ec.transition_dipole(point, 1)
+    reference = right.transition_dipole(1, 0)
+    assert np.linalg.norm(reference) > 1e-5
+    np.testing.assert_allclose(abs(mu), abs(reference), atol=1e-8)
+    selected = ec.overlap_frame(point, (1, 0))
+    np.testing.assert_allclose(ec.transition_dipole(selected, 0, 1), mu, atol=1e-10)
+    rotated = replace(point, coefficients=point.coefficients * np.array([1j, -1., 1.]))
+    np.testing.assert_allclose(ec.transition_dipole(rotated, 1), -1j * mu, atol=1e-10)
+    with pytest.raises(ValueError, match="distinct"):
+        ec.transition_dipole(point, 0, 0)
+
+
 def test_normal_modes_hessian_and_grid(pair, monkeypatch):
     from pyqed.dvr import DVR
     from pyqed.ldr import CGLDR, LDR, NormalModes

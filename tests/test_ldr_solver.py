@@ -403,6 +403,114 @@ def test_custom_curvilinear_keo_uses_the_same_solver_and_matrix_free_action():
     )
 
 
+def test_vertical_excitation_preserves_nuclear_envelope():
+    import pytest
+
+    for n in (4, 5):
+        grid = DVR([(-1., 1.)], [n], mass=3.)
+        x = grid.x[0]
+        phases = np.exp(1j * x)
+        frames = np.array([np.diag([1., phase]) for phase in phases])
+        energies = np.stack([x**2, 2. + x], axis=-1)
+        swap = x > 0
+        energies[swap] = energies[swap, ::-1]
+        frames[swap] = frames[swap, :, ::-1]
+        dyn = LDR(grid, 2, energies=energies, overlaps=overlap.from_frames(frames))
+        reference = np.linalg.eigh(grid.kinetic().toarray() + np.diag(x**2))[1][:, 0]
+        for matrix_free in (True, False):
+            chi = dyn.ground_state(state=0, matrix_free=matrix_free)
+            np.testing.assert_allclose(abs(np.vdot(reference, chi)), 1., atol=1e-10)
+        packet = dyn.vertical(envelope=chi, state=1, anchor=(0,))
+        physical = np.einsum("iab,ib->ia", frames, packet)
+        np.testing.assert_allclose(physical[:, 0], 0., atol=1e-12)
+        np.testing.assert_allclose(physical[:, 1], phases[0] * chi, atol=1e-12)
+        with pytest.raises(ValueError, match="state"):
+            dyn.vertical(envelope=chi, state=2)
+
+
+def test_noncondon_vertical_uses_local_transition_phases():
+    import pytest
+
+    grid = DVR([(-1., 1.)], [5], mass=2.)
+    x = grid.x[0]
+    source = np.exp(2j * x)
+    target = np.exp(-3j * x)
+    frames = np.array([np.diag(pair) for pair in zip(source, target)])
+    dyn = LDR(grid, 2, overlaps=overlap.from_frames(frames))
+    chi = np.exp(-x**2 + 1j*x)
+    mu = target.conj() * x * source
+    packet = dyn.vertical(envelope=chi, condon=False, dipole=mu, anchor=(2,))
+    expected = x * chi * source[2]
+    np.testing.assert_allclose(packet[:, 1] * target, expected / np.linalg.norm(expected), atol=1e-12)
+    np.testing.assert_allclose(packet[:, 0], 0.)
+    with pytest.raises(ValueError, match="requires"):
+        dyn.vertical(condon=False)
+    with pytest.raises(ValueError, match="condon=False"):
+        dyn.vertical(dipole=mu)
+    with pytest.raises(ValueError, match="nonzero"):
+        dyn.vertical(envelope=chi, condon=False, dipole=0*mu)
+
+
+def test_harmonic_vertical_coupled_modes():
+    import pytest
+    from pyqed.dvr import LegendreDVR
+    from pyqed.ldr.preparation import quadratic_minimum
+
+    axes = [LegendreDVR(-3., 3., n, mass=m) for n, m in [(7, 2.), (8, 3.)]]
+    grid = DVR.from_axes(axes)
+    center = np.array([.13, -.27])
+    width = np.array([[2., .6], [.6, 1.5]])
+    curvature = width @ np.diag([.5, 1/3]) @ width
+    dq = grid.points - center
+    surface = (.5 * np.sum((dq @ curvature) * dq, axis=1)).reshape(grid.shape)
+    q, h = quadratic_minimum(grid.x, surface)
+    np.testing.assert_allclose(q, center, atol=1e-12)
+    np.testing.assert_allclose(h, curvature, atol=1e-12)
+    dyn = LDR(grid, 2, energies=np.stack([surface + 10, surface], axis=-1))
+    expected = np.exp(-.5 * np.sum((dq @ width) * dq, axis=1)).reshape(grid.shape)
+    expected *= np.sqrt(np.outer(axes[0].w, axes[1].w))
+    expected /= np.linalg.norm(expected)
+    np.testing.assert_allclose(dyn.ground_state(state=0, harmonic=True), expected, atol=1e-12)
+    packet = dyn.vertical(harmonic=True)
+    np.testing.assert_allclose(packet[..., 0], expected, atol=1e-12)
+    np.testing.assert_allclose(dyn.gaussian(state=1), packet, atol=1e-12)
+    with pytest.raises(ValueError, match="interior"):
+        quadratic_minimum(grid.x, -surface)
+    with pytest.raises(ValueError, match="both"):
+        dyn.gaussian(center=center)
+
+
+def test_vertical_polarization_selection():
+    import pytest
+
+    grid = DVR([(-1., 1.)], [5], mass=2.)
+    dyn = LDR(grid, 2)
+    x = grid.x[0]
+    chi = np.ones(grid.shape)
+    mu = np.stack([x, 0*x, 2*chi], axis=-1)
+    packet = dyn.vertical(envelope=chi, dipole=mu, condon=False)
+    np.testing.assert_allclose(dyn.polarization, [0., 0., 1.], atol=1e-12)
+    np.testing.assert_allclose(packet[..., 1], chi / np.linalg.norm(chi))
+    packet = dyn.vertical(envelope=chi, dipole=mu, condon=False, polarization=[2, 0, 0])
+    np.testing.assert_allclose(packet[..., 1], x / np.linalg.norm(x))
+    with pytest.raises(ValueError, match="polarization"):
+        dyn.vertical(envelope=chi, dipole=mu, condon=False, polarization=[0, 0, 0])
+
+
+def test_gaussian_nonuniform_quadrature():
+    import pytest
+    from pyqed.dvr import LegendreDVR
+
+    axis = LegendreDVR(-1., 1., 7)
+    dyn = LDR(DVR.from_axes([axis]), 2)
+    packet = dyn.gaussian(center=.1, widths=.3, momenta=2., state=1)
+    x = axis.x - .1
+    reference = np.sqrt(axis.w) * np.exp(-x**2 / (4 * .3**2) + 2j*x)
+    np.testing.assert_allclose(packet[:, 1], reference / np.linalg.norm(reference))
+    with pytest.raises(ValueError, match="widths"):
+        dyn.gaussian(.1, 0.)
+
+
 def test_wavepacket_uses_overlap_phase_gauge():
     dvr = DVR([(-1.0, 1.0)], [4], mass=3.0)
     phases = np.asarray((1.0, -1.0, 1.0j, -1.0j), dtype=complex)
