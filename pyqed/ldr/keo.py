@@ -766,6 +766,10 @@ def jacobi(dvrs, mass, inertia):
         (-0.125, (I_r, DR, Dinv_sin2)),
     ]
 
+    if getattr(g_dvr, "measure", None) == "sin_theta":
+        # The angular kinetic matrix already uses the physical sine measure.
+        terms = terms[:4]
+
     return SOP(
         terms=tuple(
             (float(c), tuple(np.asarray(factor, dtype=complex) for factor in factors))

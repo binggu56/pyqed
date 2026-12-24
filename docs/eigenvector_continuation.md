@@ -176,12 +176,56 @@ The solver computes enough candidate roots to reach the largest index.
 Use `dyn.wavepacket(envelope, state=0, energy_order=False)` to prepare the
 first retained channel regardless of its position in the energy ordering.
 
+### Automatic triatomic domains
+
+For a nonlinear $J=0$ molecule at its ground-state minimum, choose the
+coordinates on `Triatom`, build the molecule and specify only point counts.
+
+```python
+mol.set_dvr(npts=(15, 15, 21))
+print(mol.coordinate_labels, mol.domain)
+```
+
+The default runs PyQED RHF and its analytic Hessian for a closed shell.
+To reuse an existing Hessian pass `hessian=H`. Supply an unweighted Cartesian
+matrix in the molecule's atom order and orientation, shaped (9, 9) or
+(atom, xyz, atom, xyz), or a (3, 3) matrix in the active coordinates.
+Use atomic units and radians. For a fitted EC model with Hamiltonian
+derivatives, pass `electronic=ec` to use the isolated lowest Ritz root.
+This differentiates the fixed EC subspace along three mass-weighted minimum-norm
+internal displacement directions before the scan. Open shells without EC
+response require a supplied Hessian.
+
+The input geometry sets the center. Optimize it first. The projection
+assumes a stationary point and omits gradient terms. The code rejects
+linear references and nonpositive vibrational frequencies. It adapts the
+Wilson GF approach (Wilson, Decius and Cross, *Molecular Vibrations*, 1955).
+For internal-coordinate Jacobian $B$ and Cartesian mass matrix $M$, use
+$G=B M^{-1} B^T$ and displacement matrix $D=M^{-1}B^T G^{-1}$.
+The internal Hessian is $D^T H_{\rm cart} D$. For mass-normalized modes
+$V$ and frequencies $\omega_k$, the ground-state marginal variances are
+$\sigma_i^2=\sum_k V_{ik}^2/(2\omega_k)$. Stretch domains span
+$\pm 5\sigma_i$ by default. Adjust with `nsigma`.
+
+The default uses sine DVRs for the stretches and a full polar angle
+$[0,\pi]$ with at least four interior nodes. The sine-weighted
+`SinCotDVR` adapts [Schiffel and Manthe (2010)](https://doi.org/10.1016/j.chemphys.2010.07.006)
+using numerical quadrature. It excludes the singular endpoints and uses
+the kinetic energy appropriate to $\sin\theta\,d\theta$. This applies to
+both valence and Jacobi bends. With `full_angle=False` the angle uses
+the same harmonic window as the stretches and must stay inside $(0,\pi)$.
+A local window can resolve a narrow bend with fewer points. Check that the
+propagated packet stays away from its edges. For large-amplitude bending,
+check angular resolution and EC accuracy near both ends of the full domain.
+For dissociation, set explicit stretch limits. Harmonic widths alone give
+no convergence guarantee for excited-state motion.
+
 ### Preparing an LDR wavepacket
 
 Choose coordinates before specifying the DVR. This workflow takes a closed-shell
 molecule, a singlet active space and Cartesian training geometries in bohr.
-The example domains are illustrative. Check the boundaries and convergence for
-your surface. Sine functions vanish at the endpoints.
+The input geometry should be a minimum on the isolated EC ground surface.
+Choose a model supporting EC derivatives or supply a separate Hessian.
 
 ```python
 from pyqed.namd import Triatom
@@ -191,11 +235,10 @@ from pyqed.qchem.dmrg import QCDMRG
 def prepare(atom, basis, ncas, nelecas, geometries):
     mol = Triatom(atom, basis=basis, unit="bohr", coordinates="valence")
     mol.build(eri="s8")
-    mol.set_dvr(domains=[(1.4, 3.0), (1.4, 3.0), (1.2, 2.8)],
-                npts=(9, 9, 9), dvr_type="sine")
     mf = mol.RHF().run()
     dmrg = QCDMRG(mf, ncas=ncas, nelecas=nelecas, D=500)
     ec = EC(dmrg).fit(geometries, states=range(5))
+    mol.set_dvr(npts=(15, 15, 21), electronic=ec)
     dyn = mol.ldr(ec).build()
     psi0 = dyn.vertical(state=1)
     dyn.run(psi0, 0.5, 1000)

@@ -41,6 +41,15 @@ def quadratic_minimum(axes, potential):
     return minimum, hess
 
 
+def harmonic_modes(hessian, inverse_mass):
+    """Frequencies and mass-normalized internal modes for the Wilson GF problem."""
+    # G H V = V omega^2 with V.T G^-1 V = I. Normal coordinates are V^-1 dq.
+    squared, modes = eigh(hessian, inverse_mass, type=3)
+    if squared[0] <= 0:
+        raise ValueError("Harmonic frequencies must be positive")
+    return np.sqrt(squared), modes
+
+
 def harmonic_envelope(dyn, potential):
     """Sample a coupled Gaussian using the inverse mass metric frozen at equilibrium."""
     from pyqed import gwp
@@ -56,14 +65,11 @@ def harmonic_envelope(dyn, potential):
         inverse_mass = np.diag(1 / masses)
     else:
         raise ValueError("Harmonic preparation needs product DVR masses or a molecular metric")
-    # G H V = V omega^2 with V.T G^-1 V = I. Normal coordinates are V^-1 dq.
-    squared, modes = eigh(hessian, inverse_mass, type=3)
-    if squared[0] <= 0:
-        raise ValueError("Harmonic frequencies must be positive")
+    frequencies, modes = harmonic_modes(hessian, inverse_mass)
     transform = np.linalg.inv(modes)
     dq = np.asarray(dyn.points) - center
     values = np.ones(dyn.ngrid, dtype=complex)
-    for row, omega in zip(transform, np.sqrt(squared)):
+    for row, omega in zip(transform, frequencies):
         values *= gwp(dq @ row, a=omega)
     envelope = values.reshape(dyn.shape)
     for i, axis in enumerate(dyn.dvr.axes):

@@ -516,7 +516,7 @@ class Triatom(Molecule):
         self.driver = driver
         self.coordinates = self._normalize_coordinates(coordinates)
         self.nstates = nstates
-        self.dvr_type = dvr_type  # 修复: 添加 dvr_type 属性
+        self._default_dvr_type = self.dvr_type = dvr_type
         self.overlap_matrix=None
         self.overlap_links = None
         self.overlap_path_average = False
@@ -831,6 +831,8 @@ class Triatom(Molecule):
         J = self.J if J is None else int(J)
         if J < 0:
             raise ValueError("J must be non-negative.")
+        if J == 0 and getattr(self.dvrs[-1], "measure", None) == "sin_theta":
+            return self.buildK(J=0)
         Jz = self._validate_Jz(self.Jz, J)
         return calculate_rovibrational_keo(
             self.dvrs,
@@ -863,6 +865,23 @@ class Triatom(Molecule):
         J = self.J if J is None else int(J)
         if J < 0:
             raise ValueError("J must be non-negative.")
+
+        if getattr(self.dvrs[-1], "measure", None) == "sin_theta":
+            if J:
+                raise NotImplementedError("Sine-weighted factorized kinetics require J=0")
+            if self.coordinates == _JACOBI_COORDINATE:
+                terms = [("jacobi", c, *ops) for c, ops in self._jacobi_kinetic().terms]
+            elif self.coordinates == "qs-qa-theta":
+                terms = self.buildK_qs_qa_theta_terms(J=0, symmetrize=True)
+            else:
+                terms = self.buildK_product_terms(J=0)
+            size = int(np.prod(self.nx))
+
+            def apply(values):
+                packet = values.reshape(*self.nx, -1)
+                return self.applyK_product_terms(packet, terms=terms).reshape(values.shape)
+
+            return LinearOperator((size, size), matvec=apply, matmat=apply, rmatvec=apply, dtype=complex)
 
         n_dim = self.ndim
         grids = [d.x for d in self.dvrs]
@@ -1473,7 +1492,10 @@ class Triatom(Molecule):
                 "Analytical Jacobi KEO is currently implemented for J=0 only."
             )
 
-        dvrs = self.dvrs
+        kinetic = self._jacobi_kinetic()
+        return kinetic.to_sparse() if sparse else kinetic.to_dense()
+
+    def _jacobi_kinetic(self):
         a_idx, b_idx, c_idx = getattr(self, "_jacobi_atoms", (0, 1, 2))
         m_a, m_b, m_c = (
             float(self.mass[a_idx]),
@@ -1482,8 +1504,7 @@ class Triatom(Molecule):
         )
         mu_r = m_b * m_c / (m_b + m_c)
         mu_R = m_a * (m_b + m_c) / (m_a + m_b + m_c)
-        kinetic = keo_tools.jacobi(self.dvrs, (mu_r, mu_R), inertia=None)
-        return kinetic.to_sparse() if sparse else kinetic.to_dense()
+        return keo_tools.jacobi(self.dvrs, (mu_r, mu_R), inertia=None)
 
     def buildK(self, J=None, sparse=False):
         """Build the analytical kinetic energy operator in bond-distance /
@@ -3101,6 +3122,8 @@ class Triatom(Molecule):
             getattr(dvr, "type", dvr.__class__.__name__.lower())
             for dvr in self.dvrs
         )
+        self.domain = [(d.xmin, d.xmax) for d in self.dvrs] if all(
+            hasattr(d, "xmin") and hasattr(d, "xmax") for d in self.dvrs) else None
         self.x = [np.asarray(dvr.x) for dvr in self.dvrs]
         self.nx = [len(axis) for axis in self.x]
         self.dx = [float(dvr.dx) for dvr in self.dvrs]
@@ -3121,102 +3144,157 @@ class Triatom(Molecule):
         self.electronic_data = None
         return self
 
-    def set_dvr(self, dvrs=None, domains=None, npts=None, dvr_type=None, dvr_params=None):
-        """
-        Set DVRs for the active internal coordinates.
-        Can be called with either existing DVR setup `dvrs` OR `domains` and `npts`.
+    def _harmonic_domains(self, hessian, electronic, nsigma, full_angle):
+        from pyqed.ldr.preparation import harmonic_modes
 
-        Parameters
-        ----------
-        dvrs : list of DVR objects, optional
-            已构建好的 DVR 对象列表。
-        domains : list of [min, max], optional
-            每个维度的定义域范围，例如 [[1.0, 4.0], ...]。
-        npts : list of int, optional
-            每个维度的格点数量，例如 [10, 10, 10]。
-        dvr_type : str or sequence, optional
-            DVR type.  The default triatomic setup is
-            ``['podvr', 'podvr', 'legendre']``: Morse-reference PODVRs for
-            the two bond stretches and Legendre DVR for the bending angle.
-            Use ``'sine'`` to recover the old uniform sine DVR behavior.
-        dvr_params : dict or sequence of dict, optional
-            Per-coordinate keyword arguments passed to the DVR constructor.
-        """
-        # 情况 1: 通过 domains 和 npts 初始化新的 DVR
-        if domains is not None and npts is not None:
-            if len(domains) != len(npts):
-                raise ValueError("Length of 'domains' and 'npts' must match.")
+        if self.J:
+            raise NotImplementedError("Automatic grids support J=0")
+        if not np.isfinite(nsigma) or nsigma <= 0:
+            raise ValueError("nsigma must be finite and positive")
+        xyz = np.asarray(self.atom_coords(), float)
+        mass = np.asarray(self.mass, float)
 
-            self.dvrs = []
-            if dvr_type is None:
-                dvr_type = self.dvr_type
-            if isinstance(dvr_type, str):
-                if dvr_type == 'default':
-                    dvr_types = ['podvr', 'podvr', 'legendre']
-                else:
-                    dvr_types = [dvr_type] * len(npts)
+        def internal(x):
+            if self.coordinates == _JACOBI_COORDINATE:
+                a, b, c = self._jacobi_atoms
+                u = x[c] - x[b]
+                v = x[a] - (mass[b]*x[b] + mass[c]*x[c]) / (mass[b]+mass[c])
             else:
-                dvr_types = list(dvr_type)
-            if len(dvr_types) != len(npts):
-                raise ValueError("Length of 'dvr_type' and 'npts' must match.")
+                u, v = x[0] - x[1], x[2] - x[1]
+            r, s = jnp.linalg.norm(u), jnp.linalg.norm(v)
+            angle = jnp.arctan2(jnp.linalg.norm(jnp.cross(u, v)), jnp.dot(u, v))
+            if self.coordinates == "qs-qa-theta":
+                r, s = (r+s)/SQRT2, (r-s)/SQRT2
+            return jnp.array([r, s, angle])
 
-            if dvr_params is None:
-                param_list = [{} for _ in npts]
-            elif isinstance(dvr_params, dict):
-                param_list = [dvr_params.copy() for _ in npts]
-            else:
-                param_list = [dict(params) for params in dvr_params]
-            if len(param_list) != len(npts):
-                raise ValueError("Length of 'dvr_params' and 'npts' must match.")
-
-            for dom, n, kind, params in zip(domains, npts, dvr_types, param_list):
-                kind = kind.lower()
-                if kind == 'sine':
-                    self.dvrs.append(SineDVR(dom[0], dom[1], n, **params))
-                elif kind == 'podvr':
-                    self.dvrs.append(PODVR(dom[0], dom[1], n, **params))
-                elif kind in ('fedvr', 'fe-dvr', 'fe_dvr'):
-                    params = dict(params)
-                    n_elements = int(params.pop("n_elements", n))
-                    n_lobatto = int(params.pop("n_lobatto", 5))
-                    self.dvrs.append(
-                        FEDVR(dom[0], dom[1], n_elements, n_lobatto, **params)
-                    )
-                elif kind in ('legendre', 'legendre_dvr'):
-                    self.dvrs.append(LegendreDVR(dom[0], dom[1], n, **params))
-                elif kind in ('jacobi', 'jacobi_dvr'):
-                    self.dvrs.append(JacobiDVR(dom[0], dom[1], n, **params))
-                elif kind in ('pt', 'ptdvr', 'poschl-teller', 'poschl_teller'):
-                    self.dvrs.append(PTDVR(dom[0], dom[1], n, **params))
-                else:
-                    raise ValueError(f"Unsupported DVR type: {kind!r}.")
-
-            self.dvr_type = dvr_types
-
-        # 情况 2: 传入已有的 DVR 对象列表
-        elif dvrs is not None:
-            self.dvrs = dvrs
-            if hasattr(dvrs[0], 'type'):
-                self.dvr_type = dvrs[0].type
-            else:
-                self.dvr_type = 'sine'
-
+        with jax.enable_x64(True):
+            center = np.asarray(internal(jnp.asarray(xyz)))
+            if not 1.e-7 < center[2] < np.pi - 1.e-7:
+                raise ValueError("Automatic grids require a nonlinear equilibrium geometry")
+            # Wilson B in the original Cartesian orientation and atom order.
+            b = np.asarray(jax.jacfwd(internal)(jnp.asarray(xyz))).reshape(3, 9)
+        mb = b.T / np.repeat(mass, 3)[:, None]
+        metric = b @ mb
+        directions = np.linalg.solve(metric, mb.T)
+        if electronic is not None:
+            if hessian is not None:
+                raise ValueError("Choose electronic or hessian")
+            _, _, curvature = electronic.hamiltonian_derivatives(
+                xyz, directions.reshape(3, 3, 3), [0])
+            hessian = np.real_if_close(curvature[:, :, 0, 0])
+        elif hessian is None:
+            if self.spin:
+                raise ValueError("Supply a ground-state hessian for an open-shell molecule")
+            hessian = self.RHF().run().Hessian().run()
+        h = np.asarray(hessian)
+        if h.shape == (3, 3, 3, 3):
+            h = h.reshape(9, 9)
+        if (h.shape not in ((3, 3), (9, 9)) or np.iscomplexobj(h)
+                or not np.isfinite(h).all() or not np.allclose(h, h.T)):
+            raise ValueError("Expected a finite real symmetric internal (3,3) or Cartesian (9,9) Hessian")
+        if h.shape == (9, 9):
+            h = directions @ h @ directions.T
+        omega, modes = harmonic_modes(h, metric)
+        sigma = np.sqrt((modes**2) @ (0.5 / omega))
+        lo, hi = center - nsigma*sigma, center + nsigma*sigma
+        if self.coordinates == "qs-qa-theta":
+            invalid = lo[0] <= max(abs(lo[1]), abs(hi[1]))
         else:
-            raise ValueError("Must provide either 'dvrs' or both 'domains' and 'npts'.")
+            invalid = min(lo[:2]) < 0
+        if invalid:
+            raise ValueError("Grid reaches nonpositive bond lengths. Reduce nsigma or supply domains")
+        if full_angle:
+            lo[2], hi[2] = 0., np.pi
+        elif lo[2] <= 0 or hi[2] >= np.pi:
+            raise ValueError("Local angle window reaches an endpoint. Use full_angle=True")
+        return list(zip(lo, hi))
 
-        # 统一设置网格坐标和点数属性
-        self.x = [d.x for d in self.dvrs]
-        self.nx = [len(x) for x in self.x]
-        self.dx=[d.dx for d in self.dvrs]
-        self.dv=np.prod(self.dx)
-        self.w = [getattr(d, 'w', np.ones(len(d.x)) * d.dx) for d in self.dvrs]
-        self.grid_weights = self._build_grid_weights()
-        self.sqrt_grid_weights = np.sqrt(self.grid_weights)
-        self._cartesian_grid_cache = None
-        # 兼容旧代码，将属性也暴露为 domain
-        if domains is not None:
-            self.domain = domains
+    def set_dvr(self, dvrs=None, domains=None, npts=None, dvr_type=None, dvr_params=None,
+                *, hessian=None, electronic=None, nsigma=5., full_angle=True):
+        """Install three axes or build them from domains and point counts.
 
+        With npts alone, assume the current nonlinear geometry is a minimum.
+        Use the PyQED RHF ground-state Hessian, a supplied unweighted Cartesian
+        (9,9) or internal (3,3) Hessian in atomic units, or electronic=ec for
+        the fitted model's isolated lowest Ritz root. No geometry optimization
+        or nonstationary gradient corrections are performed.
+
+        Adapt Wilson, Decius and Cross (Molecular Vibrations, 1955) to set
+        stretch limits at nsigma marginal ground-state standard deviations.
+        This is a local harmonic estimate, without a convergence guarantee.
+        Full angles use the sine-weighted SinCotDVR adaptation of Schiffel
+        and Manthe (doi:10.1016/j.chemphys.2010.07.006). Set full_angle=False
+        for a local harmonic window. Automatic grids require J=0.
+        """
+        from pyqed.dvr import SinCotDVR
+
+        auto = dvrs is None and domains is None
+        if not auto and (hessian is not None or electronic is not None
+                         or nsigma != 5. or not full_angle):
+            raise ValueError("Harmonic grid options require npts without dvrs or domains")
+        if dvrs is not None:
+            if domains is not None or npts is not None:
+                raise ValueError("Choose dvrs or grid parameters")
+            return self._configure_dvr(dvrs)
+        if npts is None or len(npts) != 3 or any(
+                not isinstance(n, (int, np.integer)) or n < 1 for n in npts):
+            raise ValueError("Supply three positive integer point counts")
+        if auto:
+            if full_angle and npts[2] < 4:
+                raise ValueError("Full angles require at least four angular points")
+            domains = self._harmonic_domains(hessian, electronic, nsigma, full_angle)
+        if len(domains) != 3:
+            raise ValueError("Supply three coordinate domains")
+        if dvr_type is None:
+            dvr_type = "sine" if auto else self._default_dvr_type
+        if isinstance(dvr_type, str):
+            dvr_types = (["podvr", "podvr", "legendre"] if dvr_type == "default"
+                         else [dvr_type] * 3)
+        else:
+            dvr_types = list(dvr_type)
+        if len(dvr_types) != 3:
+            raise ValueError("Supply three DVR types")
+        if auto and full_angle:
+            dvr_types[2] = "sincot"
+        if dvr_params is None:
+            param_list = [{} for _ in npts]
+        elif isinstance(dvr_params, dict):
+            param_list = [dvr_params.copy() for _ in npts]
+        else:
+            param_list = [dict(params) for params in dvr_params]
+        if len(param_list) != len(npts):
+            raise ValueError("Length of 'dvr_params' and 'npts' must match.")
+
+        axes = []
+        for dom, n, kind, params in zip(domains, npts, dvr_types, param_list):
+            kind = kind.lower()
+            if kind == "sincot":
+                if len(axes) != 2 or not np.allclose(dom, (0., np.pi)):
+                    raise ValueError("SinCotDVR requires the full polar angle")
+                axes.append(SinCotDVR(n, **params))
+            elif kind == 'sine':
+                axes.append(SineDVR(dom[0], dom[1], n, **params))
+            elif kind == 'podvr':
+                axes.append(PODVR(dom[0], dom[1], n, **params))
+            elif kind in ('fedvr', 'fe-dvr', 'fe_dvr'):
+                params = dict(params)
+                n_elements = int(params.pop("n_elements", n))
+                n_lobatto = int(params.pop("n_lobatto", 5))
+                axes.append(
+                    FEDVR(dom[0], dom[1], n_elements, n_lobatto, **params)
+                )
+            elif kind in ('legendre', 'legendre_dvr'):
+                axes.append(LegendreDVR(dom[0], dom[1], n, **params))
+            elif kind in ('jacobi', 'jacobi_dvr'):
+                axes.append(JacobiDVR(dom[0], dom[1], n, **params))
+            elif kind in ('pt', 'ptdvr', 'poschl-teller', 'poschl_teller'):
+                axes.append(PTDVR(dom[0], dom[1], n, **params))
+            else:
+                raise ValueError(f"Unsupported DVR type: {kind!r}.")
+
+        self._configure_dvr(axes)
+        self.dvr_type = dvr_types
+        self.domain = domains
         return self
 
     def _build_grid_weights(self):

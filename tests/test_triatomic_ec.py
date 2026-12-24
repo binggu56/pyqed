@@ -414,3 +414,81 @@ def test_valence_sine_spectrum_and_metric(n, tmp_path, monkeypatch):
     u = np.sqrt(2 / (bend.npts + 1)) * np.sin(np.outer(k, bend.x - bend.xmin))
     block = terms["pth_Gthth_r12_pth"][2]
     np.testing.assert_allclose(u @ block @ u.T, expected, atol=1e-11)
+
+
+@pytest.mark.parametrize("n", [5, 6])
+def test_automatic_valence_dvr(n, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    mol, _, _ = hydrogen(0)
+    center = np.array([1.5, np.hypot(.7, 1.4), np.arctan2(1.4, -.7)])
+    g = mol.inverse_mass_metric(center)
+    # For H = omega^2 G^-1 the ground-state covariance is G/(2 omega).
+    omega = .02
+    h = omega**2 * np.linalg.inv(g)
+    width = 3 * np.sqrt(g.diagonal() / (2 * omega))
+    mol.set_dvr(npts=(3, 4, n), hessian=h, nsigma=3)
+    limits = np.column_stack((center-width, center+width))
+    np.testing.assert_allclose(mol.domain[:2], limits[:2])
+    angle = mol.dvrs[2]
+    np.testing.assert_allclose(mol.domain[2], (0., np.pi))
+    assert np.all((angle.x > 0) & (angle.x < np.pi))
+    np.testing.assert_allclose(sum(angle.w), 2., atol=1.e-12)
+    ell = np.arange(n-2)
+    np.testing.assert_allclose(np.linalg.eigvalsh(angle.t())[:n-2],
+                               ell*(ell+1)/2, atol=1.e-11)
+    keo = mol.buildK(sparse=True).toarray()
+    np.testing.assert_allclose(keo, keo.conj().T, atol=1.e-12)
+    assert np.linalg.eigvalsh(keo)[0] > 0
+    action = mol.build_factorized_rovibrational_keo(verbose=False)
+    np.testing.assert_allclose(action @ np.eye(len(keo)), keo, atol=1.e-12)
+    mol.set_dvr(npts=(3, 4, n), hessian=h, nsigma=3, full_angle=False)
+    np.testing.assert_allclose(mol.domain, limits)
+
+
+def test_automatic_rhf_grid(tmp_path, monkeypatch):
+    from pyqed.qchem.dmrg import QCDMRG
+
+    monkeypatch.chdir(tmp_path)
+    # Near-equilateral test geometry with an isolated ground root.
+    mol = Triatom([("H", (1.63, 0., 0.)), ("H", (0., 0., 0.)), ("H", (.82, 1.42, 0.))],
+                  basis="sto-3g", charge=1, unit="bohr")
+    mol.build(eri="s8")
+    mf = mol.RHF().run()
+    mol.set_dvr(npts=(3, 3, 5))
+    domains = mol.domain
+    mol.set_dvr(npts=(3, 3, 5), hessian=mf.Hessian().run())
+    np.testing.assert_allclose(mol.domain, domains, rtol=1.e-5)
+    ec = EC(QCDMRG(mf, 3, 2, D=16)).fit([mol.atom_coords()], states=(0, 1))
+    mol.set_dvr(npts=(3, 3, 5), electronic=ec)
+    assert mol.cartesian_grid().shape == (3, 3, 5, 3, 3)
+    dyn = mol.ldr(ec).build(n_workers=1)
+    assert dyn.shape == (3, 3, 5)
+    np.testing.assert_allclose(np.linalg.norm(dyn.vertical()), 1., atol=1.e-10)
+
+
+def test_automatic_jacobi_dvr():
+    from pyqed.dvr import SinCotDVR
+
+    atom = [("H", (1.5, 0., 0.)), ("H", (0., 0., 0.)), ("H", (-.7, 1.4, 0.))]
+    mol = Triatom(atom, charge=1, unit="bohr", coordinates="jacobi", jacobi_atoms=(1, 2, 0))
+    mol.set_dvr(npts=(3, 4, 7), hessian=np.eye(3))
+    r, R, angle = mol.dvrs
+    assert isinstance(angle, SinCotDVR)
+    np.testing.assert_allclose(np.mean(mol.domain[:2], axis=1), [np.hypot(2.2, 1.4), np.hypot(.4, .7)])
+    # The constant angular mode has zero energy in the sine-weighted measure.
+    m = mol.mass[0]
+    radial = np.kron(r.t()/(m/2), np.eye(4)) + np.kron(np.eye(3), R.t()/(2*m/3))
+    embed = np.kron(np.eye(12), np.sqrt(angle.w[:, None]/2))
+    reference = embed @ radial
+    np.testing.assert_allclose(mol.buildK() @ embed, reference, atol=1.e-12)
+    action = mol.build_factorized_rovibrational_keo(verbose=False)
+    np.testing.assert_allclose(action @ embed, reference, atol=1.e-12)
+
+
+def test_automatic_grid_rejects_invalid_curvature():
+    mol, _, _ = hydrogen(0)
+    for h in (np.diag([1., 1., -1.]), np.ones((2, 2)), np.zeros((3, 3))):
+        with pytest.raises(ValueError, match="positive|Hessian"):
+            mol.set_dvr(npts=(3, 3, 5), hessian=h)
+    with pytest.raises(ValueError, match="nonpositive"):
+        mol.set_dvr(npts=(3, 3, 5), hessian=np.eye(3)*1.e-9)
