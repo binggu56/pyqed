@@ -4,7 +4,9 @@
 #include <Python.h>
 #include <numpy/arrayobject.h>
 
+#include <algorithm>
 #include <complex>
+#include <type_traits>
 #include <vector>
 
 using Complex = std::complex<double>;
@@ -355,7 +357,116 @@ static PyObject* linked_overlap_dense(PyObject* self, PyObject* args, PyObject* 
     return reinterpret_cast<PyObject*>(output);
 }
 
+static inline Complex multiply(Complex a, Complex b) {
+    return {a.real()*b.real() - a.imag()*b.imag(),
+            a.real()*b.imag() + a.imag()*b.real()};
+}
+
+static inline Complex multiply(double a, Complex b) {
+    return a * b;
+}
+
+// Each line is independent. Walk out from each source, carrying only the
+// current electronic vector. Lower-triangle transport uses adjoint links.
+template<int States, class Link>
+static void sweep_lines(const Complex* x, const Complex* weights, const Link* links,
+                        Complex* y, npy_intp lines, npy_intp n, npy_intp states,
+                        int side, int workers, Complex* scratch) {
+    const npy_intp s = States ? States : states;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(workers) if(workers > 1)
+#endif
+    for (npy_intp line = 0; line < lines; ++line) {
+        const Complex* input = x + line*n*s;
+        Complex* output = y + line*n*s;
+        const Link* edges = links + line*(n-1)*s*s;
+        Complex* work = scratch + line*2*s;
+        for (npy_intp j = 0; j < n; ++j) {
+            const Complex* source = input + j*s;
+            if (!side) {
+                for (npy_intp a = 0; a < s; ++a)
+                    output[j*s+a] += multiply(weights[j*n+j], source[a]);
+            }
+            for (int step : {-1, 1}) {
+                if (step == side) continue;
+                const Complex* v = source;
+                Complex* next = work;
+                for (npy_intp i = j+step; i >= 0 && i < n; i += step) {
+                    const Link* edge = edges + (step < 0 ? i : i-1)*s*s;
+                    for (npy_intp a = 0; a < s; ++a) {
+                        Complex sum = 0.;
+                        for (npy_intp b = 0; b < s; ++b) {
+                            Link w = step < 0 ? edge[a*s+b] : edge[b*s+a];
+                            if constexpr (std::is_same_v<Link, Complex>) {
+                                if (step > 0) w = std::conj(w);
+                            }
+                            sum += multiply(w, v[b]);
+                        }
+                        next[a] = sum;
+                        output[i*s+a] += multiply(weights[i*n+j], sum);
+                    }
+                    v = next;
+                    next = next == work ? work+s : work;
+                }
+            }
+        }
+    }
+}
+
+static PyObject* linked_sweep(PyObject*, PyObject* args) {
+    PyArrayObject *x, *weights, *links;
+    int side, workers;
+    if (!PyArg_ParseTuple(args, "O!O!O!ii", &PyArray_Type, &x, &PyArray_Type, &weights,
+                          &PyArray_Type, &links, &side, &workers)) return nullptr;
+    auto valid = [](PyArrayObject* a, int ndim, int type) {
+        return PyArray_NDIM(a) == ndim && PyArray_TYPE(a) == type &&
+               PyArray_ISCARRAY_RO(a) && PyArray_ISNOTSWAPPED(a);
+    };
+    if (!valid(x, 3, NPY_COMPLEX128) || !valid(weights, 2, NPY_COMPLEX128) ||
+        !(valid(links, 4, NPY_COMPLEX128) || valid(links, 4, NPY_DOUBLE))) {
+        PyErr_SetString(PyExc_TypeError, "Expected contiguous complex lines and weights, real or complex links");
+        return nullptr;
+    }
+    const auto lines = PyArray_DIM(x, 0), n = PyArray_DIM(x, 1), s = PyArray_DIM(x, 2);
+    if (lines < 1 || n < 1 || s < 1 || PyArray_DIM(weights, 0) != n ||
+        PyArray_DIM(weights, 1) != n || PyArray_DIM(links, 0) != lines ||
+        PyArray_DIM(links, 1) != n-1 || PyArray_DIM(links, 2) != s ||
+        PyArray_DIM(links, 3) != s || side < -1 || side > 1 || workers < 1) {
+        PyErr_SetString(PyExc_ValueError, "Inconsistent line dimensions, sweep direction or worker count");
+        return nullptr;
+    }
+    std::vector<Complex> scratch;
+    try {
+        scratch.resize(2*lines*s);
+    } catch (const std::exception&) {
+        return PyErr_NoMemory();
+    }
+    auto* out = reinterpret_cast<PyArrayObject*>(PyArray_ZEROS(3, PyArray_DIMS(x), NPY_COMPLEX128, 0));
+    if (!out) return nullptr;
+    workers = static_cast<int>(std::min<npy_intp>(workers, lines));
+    const auto* input = static_cast<Complex*>(PyArray_DATA(x));
+    const auto* matrix = static_cast<Complex*>(PyArray_DATA(weights));
+    auto* output = static_cast<Complex*>(PyArray_DATA(out));
+    auto run = [&](auto* field) {
+        auto dispatch = [&](auto count) {
+            sweep_lines<decltype(count)::value>(input, matrix, field, output, lines, n, s,
+                                                side, workers, scratch.data());
+        };
+        if (s == 2) dispatch(std::integral_constant<int, 2>{});
+        else if (s == 5) dispatch(std::integral_constant<int, 5>{});
+        else dispatch(std::integral_constant<int, 0>{});
+    };
+    const bool real = PyArray_TYPE(links) == NPY_DOUBLE;
+    void* data = PyArray_DATA(links);
+    Py_BEGIN_ALLOW_THREADS
+    if (real) run(static_cast<double*>(data));
+    else run(static_cast<Complex*>(data));
+    Py_END_ALLOW_THREADS
+    return reinterpret_cast<PyObject*>(out);
+}
+
 static PyMethodDef methods[] = {
+    {"linked_sweep", linked_sweep, METH_VARARGS, "Apply one factor along independent LPA lines."},
     {
         "linked_overlap_dense",
         reinterpret_cast<PyCFunction>(linked_overlap_dense),

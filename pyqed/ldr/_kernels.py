@@ -1,4 +1,4 @@
-"""Optional native kernels for LDR overlap matrix materialization."""
+"""Optional kernels for linked LDR transport and overlap materialization."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ try:
     from . import _kernels_cpp  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
     _kernels_cpp = None
+
+
+linked_sweep = getattr(_kernels_cpp, "linked_sweep", None)
 
 
 def linked_overlap_dense(shape, links, *, nstates, average_paths=False):

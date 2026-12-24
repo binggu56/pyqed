@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import scipy.sparse as sp
 
 from pyqed.dvr import DVR, ExponentialDVR, HermiteDVR, SineDVR
@@ -466,3 +467,44 @@ def test_factorized_mixed_derivatives_preserve_link_order_and_adjoint():
     solver = LDR(grid, 2, keo=keo, overlaps=full)
     np.testing.assert_allclose(solver.kinetic_operator() @ x,
                                solver.kinetic_matrix() @ x, atol=1.e-12)
+
+
+def test_compiled_linked_sweeps_match_numpy(monkeypatch):
+    from pyqed.ldr import _kernels, keo
+
+    if _kernels.linked_sweep is None:
+        pytest.skip("LDR extension is not built")
+    rng = np.random.default_rng(123)
+    shape = (3, 4, 2)
+    factors = tuple(rng.normal(size=(n, n)) + 1j*rng.normal(size=(n, n)) for n in shape)
+    products = keo.SOP(((1j, factors),))
+    for states in (1, 2, 3, 5):
+        for complex_links in (False, True):
+            def edge(i, j):
+                a = rng.normal(size=(states, states))
+                if complex_links:
+                    a = a + 1j*rng.normal(size=a.shape)
+                return a / states
+
+            links = overlap.nearest(shape, edge)
+            links[0, (0, 0, 0)][:, 0] = 0.
+            with monkeypatch.context() as patch:
+                patch.setattr(_kernels, "linked_sweep", None)
+                reference = kinetic.factorized_operator(products, shape, states, links=links)
+            actual = kinetic.factorized_operator(products, shape, states, links=links)
+            assert actual.info["linked_sweep"] == "compiled"
+            assert reference.info["linked_sweep"] == "numpy"
+            n = actual.shape[0]
+            x = rng.normal(size=n) + 1j*rng.normal(size=n)
+            np.testing.assert_allclose(actual @ x, reference @ x, atol=1.e-12)
+            np.testing.assert_allclose(actual.H @ x, reference.H @ x, atol=1.e-12)
+
+
+def test_linked_sweep_rejects_inconsistent_shapes():
+    from pyqed.ldr._kernels import linked_sweep
+
+    if linked_sweep is None:
+        pytest.skip("LDR extension is not built")
+    with pytest.raises(ValueError, match="dimensions"):
+        linked_sweep(np.zeros((2, 3, 1), complex), np.eye(3, dtype=complex),
+                     np.zeros((2, 1, 1, 1)), 0, 1)

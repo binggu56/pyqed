@@ -216,6 +216,9 @@ def factorized_operator(keo, shape, nstates, *, links=None, overlaps=None, avera
     and the triangular path convention of block(). No path truncation or
     inverse is used. Explicit all-pair overlaps are contracted row by row.
     """
+    from pyqed.parallel import num_workers
+    from ._kernels import linked_sweep
+
     shape = tuple(shape)
     size = int(np.prod(shape))
     dimension = size * nstates
@@ -223,6 +226,8 @@ def factorized_operator(keo, shape, nstates, *, links=None, overlaps=None, avera
         raise ValueError("Kinetic factors must match the individual DVR axes")
     terms = [(c, tuple(a.toarray() if sp.issparse(a) else np.asarray(a) for a in ops))
              for c, ops in keo.terms]
+    sweep = linked_sweep if links is not None else None
+    workers = num_workers() if sweep else 1
     fields = [None] * len(shape)
     if links is not None:
         for axis, n in enumerate(shape):
@@ -231,12 +236,22 @@ def factorized_operator(keo, shape, nstates, *, links=None, overlaps=None, avera
             field = np.empty((*extent, nstates, nstates), complex)
             for idx in np.ndindex(*extent):
                 field[idx] = overlap_tools.as_block(links[axis, idx], nstates)
-            fields[axis] = np.moveaxis(field, axis, 0)
+            if sweep:
+                # Pack once. Real links still act on complex wavepackets.
+                if not field.imag.any():
+                    field = field.real
+                lines = size // n
+                fields[axis] = np.ascontiguousarray(np.moveaxis(field, axis, -3)).reshape(
+                    lines, n-1, nstates, nstates)
+            else:
+                fields[axis] = np.moveaxis(field, axis, 0)
     if overlaps is not None:
         blocks = np.asarray(overlaps).reshape(size, nstates, size, nstates)
 
     def plan(terms):
         for coefficient, ops in terms:
+            if sweep:
+                ops = tuple(np.ascontiguousarray(a, complex) for a in ops)
             active = tuple(i for i, a in enumerate(ops) if np.count_nonzero(a) !=
                            np.count_nonzero(a.diagonal()))
             stationary = tuple(i for i in range(len(shape)) if i not in active)
@@ -279,14 +294,24 @@ def factorized_operator(keo, shape, nstates, *, links=None, overlaps=None, avera
                 for diagonal in diagonals:
                     z = z * diagonal
                 for axis, a, side in sweeps:
-                    z = _transport_axis(z, a, axis, fields[axis], side)
+                    if sweep:
+                        lines = np.ascontiguousarray(np.moveaxis(z, axis, -2))
+                        packed = lines.reshape(-1, shape[axis], nstates)
+                        result = sweep(packed, a, fields[axis], side, workers)
+                        z = np.moveaxis(result.reshape(lines.shape), -2, axis)
+                    else:
+                        z = _transport_axis(z, a, axis, fields[axis], side)
                 y += c * z
             return y.ravel()
         return apply
 
     adjoint = [(np.conj(c), tuple(a.conj().T for a in ops)) for c, ops in terms]
-    return LinearOperator((dimension, dimension), matvec=action(terms),
-                          rmatvec=action(adjoint), dtype=complex)
+    operator = LinearOperator((dimension, dimension), matvec=action(terms),
+                              rmatvec=action(adjoint), dtype=complex)
+    operator.info = {"backend": "factorized", "terms": len(terms)}
+    if links is not None:
+        operator.info["linked_sweep"] = "compiled" if sweep else "numpy"
+    return operator
 
 
 def linked(

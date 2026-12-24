@@ -121,7 +121,7 @@ def test_cpp_davidson_links_the_selected_runtime_by_path(monkeypatch, tmp_path):
     assert str(runtime) in link_args
     assert "-lomp" not in link_args
     assert not any(arg.startswith("-L") for arg in link_args)
-    assert signature == str(prefix)
+    assert signature == str(runtime) + "|pinned-install-name"
 
 
 def test_cpp_davidson_prefers_homebrew_to_conda(monkeypatch, tmp_path):
@@ -145,7 +145,7 @@ def test_cpp_davidson_prefers_homebrew_to_conda(monkeypatch, tmp_path):
 
     assert str(homebrew / "lib" / "libomp.dylib") in link_args
     assert str(conda / "lib" / "libomp.dylib") not in link_args
-    assert signature == str(homebrew)
+    assert signature == str(homebrew / "lib" / "libomp.dylib") + "|pinned-install-name"
 
 
 def test_openmp_can_be_disabled(monkeypatch):
@@ -163,9 +163,11 @@ def test_qchem_extensions_are_required_by_default(monkeypatch):
     extensions = namespace["_extensions_to_build"]()
 
     assert {extension.name for extension in extensions} == {
+        "pyqed.ldr._kernels_cpp",
         "pyqed.gw._dyson",
         "pyqed.gw._bse_contractions",
         "pyqed.gw._contour_contractions",
+        "pyqed.qchem._gaussian_grid",
         "pyqed.qchem._ao2mo",
         "pyqed.qchem._basis_cy",
         "pyqed.qchem._casscf_cpp",
@@ -173,7 +175,7 @@ def test_qchem_extensions_are_required_by_default(monkeypatch):
         "pyqed.qchem._integrals_cpp",
         "pyqed.qchem._rys_cy",
     }
-    assert all(extension.optional == extension.name.startswith("pyqed.gw.")
+    assert all(extension.optional == extension.name.startswith(("pyqed.gw.", "pyqed.ldr."))
                for extension in extensions)
 
 
@@ -194,6 +196,7 @@ def test_extra_extension_groups_keep_qchem_required(monkeypatch):
         "pyqed.gw._dyson",
         "pyqed.gw._bse_contractions",
         "pyqed.gw._contour_contractions",
+        "pyqed.qchem._gaussian_grid",
         "pyqed.qchem._ao2mo",
         "pyqed.qchem._basis_cy",
         "pyqed.qchem._casscf_cpp",

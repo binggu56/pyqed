@@ -199,7 +199,7 @@ def _extensions_to_build():
         )
     groups = {
         item.strip().lower()
-        for item in os.environ.get("PYQED_EXTENSION_GROUPS", "qchem").split(",")
+        for item in os.environ.get("PYQED_EXTENSION_GROUPS", "qchem,ldr").split(",")
         if item.strip()
     }
     valid_groups = {"all", "qchem", "gw", "heom", "mps", "letta", "ldr"}
@@ -410,13 +410,15 @@ def _extensions_to_build():
                 optional=True,
             )
         )
+        ldr_compile, ldr_link = _mps_openmp_flags(os.environ.get("PYQED_LDR_OPENMP", "auto"))
         extensions.append(
             Extension(
                 "pyqed.ldr._kernels_cpp",
                 ["pyqed/ldr/_kernels.cpp"],
                 include_dirs=cpp_include_dirs,
                 language="c++",
-                extra_compile_args=cpp_compile_args,
+                extra_compile_args=cpp_compile_args + ldr_compile,
+                extra_link_args=ldr_link,
                 optional=True,
             )
         )

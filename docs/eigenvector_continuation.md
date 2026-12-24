@@ -247,6 +247,22 @@ overlaps without inverses, singular-value truncation or a cache of
 long-range electronic blocks. Linked products remain an approximation
 to direct overlaps between distant points.
 
+The default build attempts the optional LDR extension. Each compiled
+sweep traverses independent lines in parallel using the PyQED worker budget
+when OpenMP is enabled. Real links act on complex amplitudes without dropping
+phases. Set `PYQED_LDR_OPENMP=off` to compile a serial sweep. If the extension
+is absent, the same LPA path runs in NumPy. Rebuild after a source update
+with `PYQED_EXTENSION_GROUPS=ldr python setup.py build_ext --inplace`.
+After a linked kinetic application, `dyn.kinetic_info["linked_sweep"]`
+reports `"compiled"` or `"numpy"`.
+
+To measure warmed kinetic applications, run
+`PYTHONPATH=. python benchmarks/no2_lpa.py --out /tmp/no2_lpa`.
+Add `--surface /path/to/surface.npz` to include archived two-doublet NO₂
+links alongside the synthetic workloads. The script tests the same input
+against NumPy, then alternates timing order for eight pairs. It excludes
+the electronic scan, setup, potential action and time integration.
+
 After `dyn.run(...)`, inspect `dyn.kinetic_info` for the backend and
 term count. Explicit `overlap="full"` retains the supplied all-pairs
 electronic tensor and contracts one nuclear row at a time. Explicit

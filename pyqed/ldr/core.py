@@ -999,7 +999,7 @@ class LDR:
             operator = kinetic_tools.factorized_operator(
                 self.keo, self.shape, self.nstates, links=self.links,
                 overlaps=self.overlaps, average_paths=self.average_paths)
-            self.kinetic_info = {"backend": "factorized", "terms": len(self.keo.terms)}
+            self.kinetic_info = dict(operator.info)
             self._kinetic_operators[backend] = operator
             self._kinetic_operator_info[backend] = dict(self.kinetic_info)
             return operator
