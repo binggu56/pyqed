@@ -335,7 +335,7 @@ def test_link_defaults_and_overrides(pair, monkeypatch):
 
 @pytest.mark.parametrize("method", ["auto", "exact"])
 @pytest.mark.parametrize("representation", ["csf", "mps"])
-def test_ldr_tracks_exactly_and_uses_link_method(pair, method, representation, monkeypatch):
+def test_ldr_tracks_exactly_and_selects_overlap_by_representation(pair, method, representation, monkeypatch):
     from pyqed.dvr import DVR
     from pyqed.ldr import Coord, LDR
 
@@ -351,7 +351,13 @@ def test_ldr_tracks_exactly_and_uses_link_method(pair, method, representation, m
     solver = LDR(ec, grid=grid, coord=coord, states=(0, 1))
     solver.build(n_workers=1)
     expected = "second_order" if method == "auto" else "exact"
-    assert calls == ["exact"]*3 + [expected]*2
+    if representation == "mps":
+        assert calls == ["exact"] * 3
+        for (_, (i,)), link in solver.links.items():
+            np.testing.assert_allclose(link, solver.mps_frames[i].overlap(solver.mps_frames[i+1]))
+    else:
+        assert solver.mps_frames is None
+        assert calls == ["exact"] * 3 + [expected] * 2
     assert len(solver.links) == 2
 
 
@@ -712,7 +718,7 @@ def test_explicit_dmrg_ec_ldr(pair):
     for (_, (i,)), block in dyn.links.items():
         exact = ec.overlap(dyn.frames[i], dyn.frames[i+1])
         np.testing.assert_allclose(block, exact[np.ix_(*dyn.root_indices[i:i+2])], atol=1e-10)
-    full = LDR(ec, grid=_bond_grid(), states=(1, 0), ec=True, overlap_mode="full")
+    full = LDR(ec, grid=_bond_grid(), states=(1, 0), overlap_mode="full")
     full.build(nroots=2, n_workers=1)
     np.testing.assert_allclose(full.hamiltonian(), full.hamiltonian().conj().T, atol=1e-11)
     np.testing.assert_allclose(full.overlaps[0, :, -1, :],
@@ -737,6 +743,9 @@ def test_ldr_inherits_fit_selection(pair):
     assert ec.rank == 3
     dyn = LDR(ec, grid=_bond_grid()).build(n_workers=1)
     assert dyn.state_indices == (1, 0)
+    assert dyn.electronic is ec and dyn.ec_info is None
+    for frame, energies in zip(dyn.mps_frames, dyn.raw_energies):
+        np.testing.assert_allclose(frame.energies, energies, atol=1e-10)
     np.testing.assert_allclose(dyn.raw_energies[2], ec.mps(mol).energies, atol=1e-10)
     subset = LDR(ec, grid=_bond_grid(), states=(0,)).build(n_workers=1)
     np.testing.assert_allclose(subset.raw_energies[:, 0], dyn.raw_energies[:, 1])

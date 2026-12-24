@@ -165,8 +165,8 @@ $10^{-4}$ hartree. This does not bound errors away from probes, errors
 in the orbital space or errors in the second-order links. Target SCF and
 active integrals are still evaluated. The triatomic scanner retains the
 lowest requested roots in energy order. Check their character independently.
-Nearest neighbors use the model's link rule and full grids use exact EC
-overlaps. The curvilinear kinetic operator is unchanged.
+Nearest neighbors use exact MPS overlaps for DMRG and the model's link
+rule for CASCI. Full grids use exact overlaps. The curvilinear kinetic operator is unchanged.
 
 For CSFs, `ec.basis` contains orthonormal columns $B$ in the common CSF order,
 obtained by snapshot SVD. `tol` is relative to the largest singular value.
@@ -217,9 +217,10 @@ General `ec.overlap(p, q)` defaults to exact and also accepts
 
 On a grid carrying its chart, `LDR(ec, grid=grid).build()` with a fit selection uses exact overlaps
 for root assignments in every mode. The default stores only nearest-neighbor
-edges from `ec.link`. Longer paths in linked propagation compose those edges
+edges. DMRG fits use exact overlaps between reconstructed states. Other EC
+models use `ec.link`. Longer paths in linked propagation compose those edges
 and can differ from direct pairwise overlaps even with exact individual links.
-Use `overlap_mode="full"` to evaluate `ec.overlap` for every distinct pair.
+Use `overlap_mode="full"` to compute exact overlaps for every distinct pair.
 This requires quadratic storage in the grid size. With `overlap_mode="none"`,
 the scan retains the tracked roots without storing overlaps. Call
 `build_links()` later to construct edges from the saved frames.
@@ -404,9 +405,17 @@ For a triatomic grid use
 `mol.ldr(coordinates="valence", dvrs=axes, electronic=dmrg, ec=True).build()`.
 Charted grids track roots against the reference. Triatomic scans keep
 the lowest roots in energy order. Frame energies are absolute and follow
-the retained order. Use `LDR(ec, grid=grid, ec=True)` with a fitted DMRG model to reconstruct
-explicit MPSs without retraining. Omitting `ec=True` keeps the compact EC
-representation. To work with individual geometries independently of LDR,
+the retained order. With a fitted model, omit both `ec=True` and `states`.
+
+```python
+ec = EC(dmrg).fit(geometries, states=(0, 1))
+dyn = LDR(ec, grid=grid).build()
+```
+
+LDR reuses the fit and reconstructs the selected MPSs at each node.
+Reserve `ec=True` for training from a CASCI or QCDMRG driver.
+
+To work with individual geometries independently of LDR,
 
 ```python
 ec = dyn.electronic
@@ -501,7 +510,7 @@ QR workspace can be substantially larger, especially at high bond dimension.
 Exact MPS overlaps, including those used for root tracking, use the
 [Knecht et al.](https://doi.org/10.1021/acs.jctc.6b00889) biorthogonal
 strategy adapted in PyQED with balanced LU and reduced orbital gates.
-The default nearest-neighbor links reuse the two tables without orbital
+Direct calls to `ec.link` default to reusing the two tables without orbital
 gates. Compare representative edges with `ec.link(p, q, method="exact")`
 to check the expansion on a given grid.
 Residuals still use an untruncated QR of the states and their full

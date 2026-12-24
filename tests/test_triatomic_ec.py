@@ -135,6 +135,11 @@ def test_explicit_doublet_mps_links(tmp_path, monkeypatch):
     dyn.build(n_workers=1)
     assert dyn.electronic is ec
     assert dyn.ec_info["nroots"] == 2
+    reused = mol.ldr(coordinates="valence", dvrs=axes, electronic=ec).build(n_workers=1)
+    assert reused.electronic is ec and reused.ec_info is None
+    assert len(reused.mps_frames[0, 0, 0].states) == 2
+    for edge, link in dyn.links.items():
+        np.testing.assert_allclose(reused.links[edge], link, atol=1e-10)
 
 
 def test_doublet_dmrg_ec_with_inactive_core():

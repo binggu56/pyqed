@@ -170,7 +170,7 @@ class LDR:
     orbitals and greedy enrichment on sparse grid probes. ``ec_tol`` is
     a probe residual tolerance in hartree, with no global error guarantee.
     See ``ec_info`` for the training indices and final probe residuals.
-    For QCDMRG, ``ec=True`` reconstructs the retained QCDMRG Ritz states in
+    A fitted DMRG EC model automatically reconstructs its Ritz states in
     ``mps_frames`` before contracting exact physical overlaps.
     Supply ``training`` with Cartesian geometries in bohr to fit only those
     samples. The first sets the orbital reference. Omit it for adaptive probes.
@@ -202,20 +202,12 @@ class LDR:
     ):
         ec_source = electronic if isinstance(source, DVR) and scan_provider is not None else source
         self.mps_frames = None
-        self._explicit_mps = False
         if not isinstance(ec, (bool, np.bool_)):
             raise TypeError("ec must be a boolean")
         if ec:
-            from pyqed.qchem.ec import EC
-            from pyqed.qchem.dmrg import QCDMRG
             from pyqed.qchem._ec_molecular import validate_ec_template
 
-            if isinstance(ec_source, EC):
-                self._explicit_mps = ec_source.is_mps
-                ec = False
-            else:
-                validate_ec_template(ec_source)
-                self._explicit_mps = isinstance(ec_source, QCDMRG)
+            validate_ec_template(ec_source)
             if not np.isfinite(ec_tol) or ec_tol <= 0:
                 raise ValueError("ec_tol must be finite and positive")
         self._ec_source = ec_source if ec else None
@@ -598,7 +590,8 @@ class LDR:
                         store(index, frame, point_energies, count)
 
         anchor = tuple(np.argmin(abs(axis)) for axis in self.x)
-        if self._explicit_mps:
+        self.mps_frames = None
+        if point_driver and getattr(self.electronic, "is_mps", False):
             explicit = np.empty(self.shape, dtype=object)
             for index in indices:
                 explicit[index] = self.electronic.mps(frames[index], roots[index])
@@ -654,8 +647,6 @@ class LDR:
                 if self.training is not None:
                     options["training"] = self.training
         fitting = options.get("ec", False)
-        if self._explicit_mps:
-            options["ec"] = True
         energies, overlap_data, electronic_data = self.scan_provider._scan_ldr(
             driver,
             overlap_method=scan_mode,
@@ -663,8 +654,7 @@ class LDR:
             worker_threads=worker_threads,
             **options,
         )
-        if self._explicit_mps:
-            self.mps_frames = electronic_data["mps_frames"]
+        self.mps_frames = electronic_data.get("mps_frames")
         if fitting:
             self.electronic = electronic_data["ec"]
             self.ec_info = electronic_data["ec_info"]
@@ -713,7 +703,7 @@ class LDR:
                 overlap = getattr(self.electronic, "link", overlap)
 
         def selected_overlap(left, right):
-            if self._explicit_mps:
+            if self.mps_frames is not None:
                 return self.mps_frames[left].overlap(self.mps_frames[right])
             value = overlap(self.frames[left], self.frames[right])
             return value[np.ix_(self.root_indices[left], self.root_indices[right])]

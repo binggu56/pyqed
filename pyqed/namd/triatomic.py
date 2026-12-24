@@ -2566,7 +2566,7 @@ class Triatom(Molecule):
         (doi:10.1103/PhysRevLett.121.032501) to projected orbitals.
         ec_tol bounds sampled Ritz residuals in hartree only. The scan
         retains the lowest energy-ordered roots at each geometry.
-        For QCDMRG, ec=True constructs explicit reduced states and exact links.
+        Fitted DMRG EC models produce explicit reduced states and exact links.
         Supply training geometries in Cartesian bohr to replace adaptive sampling.
         """
 
@@ -4056,7 +4056,7 @@ class Triatom(Molecule):
                         for idx, frame, _ in batch:
                             frames[idx] = frame
             self.grid_mc_objects = frames
-            explicit = ec and driver.is_mps
+            explicit = driver.is_mps
             if explicit:
                 frames = np.empty(nx, dtype=object)
                 for idx in indices:
