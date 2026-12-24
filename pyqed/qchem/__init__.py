@@ -1,4 +1,5 @@
 from .mol import *
+from .ec import EC
 # from .casci import *
 # from .fci import *
 

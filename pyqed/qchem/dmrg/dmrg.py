@@ -2171,6 +2171,21 @@ class DMRG(CASCI):
     The production default is the fully reduced spatial-orbital SU(2) solver.
     Pass ``symmetry=None`` or ``symmetry="sz"`` explicitly to select a dense
     or Abelian reference path.
+
+    For spatial SU(2), ordering="fiedler" adapts Olivares-Amaya et al.
+    (doi:10.1063/1.4905329) with block2's exchange plus weak hopping
+    weights. This heuristic has no convergence guarantee. The default
+    "input" preserves the supplied order. A permutation gives zero-based
+    input active indices in site order. The resulting orbital_order,
+    mo_coeff, integral axes, RDMs and MPS sites use the same site order.
+    Reuse the anchor permutation for aligned geometries and MPS restarts.
+
+    The default finite, fully reduced state-averaged singlet solver returns
+    the roots at the middle pair with no final truncation. The internal
+    center rank can exceed D. This adapts finite two-site DMRG as reviewed
+    by Schollwöck, Ann. Phys. 326, 96 (2011), doi:10.1016/j.aop.2010.09.012.
+    Matching local spectra and successive cycles tests stationarity at
+    fixed D. Check bond-dimension convergence of observables separately.
     """
     def __init__(self, mf, ncas, nelecas, D=None, init_guess='hf', m_warmup=None,\
                  spin=None, tol=1e-6, low_rank_mpo=False, low_rank_mpo_bond=None,
@@ -2204,7 +2219,7 @@ class DMRG(CASCI):
                  debug_complementary_action_check_tol=1.0e-10,
                  debug_complementary_action_check_limit=32,
                  debug_spatial_family_hamiltonian_check=False,
-                 orbsym=None):
+                 orbsym=None, *, ordering="input"):
         """
         DMRG sweeping algorithm directly using DVR set (without SCF calculations)
 
@@ -2260,6 +2275,17 @@ class DMRG(CASCI):
         self.d = 3 if self.site == "spatial" and self.spatial_site_basis == "fully_reduced" else 4 if self.site == "spatial" else 2
 
         self.nsites = self.L = ncas
+        if isinstance(ordering, str):
+            if ordering not in ("input", "fiedler"):
+                raise ValueError("Use ordering='input', 'fiedler' or an active orbital permutation")
+        else:
+            ids = np.asarray(ordering)
+            if (ids.ndim != 1 or ids.dtype.kind not in "iu"
+                    or not np.array_equal(np.sort(ids), np.arange(ncas))):
+                raise ValueError("Expected a permutation of the active orbital indices")
+            ordering = tuple(map(int, ids))
+        self.ordering = ordering
+        self.orbital_order = tuple(range(ncas))
 
         # assert(mf.eri.shape == (self.L, self.L))
 
@@ -2370,6 +2396,7 @@ class DMRG(CASCI):
             self.integral_backend_override,
         )
         self.orbsym = None if orbsym is None else tuple(int(x) for x in orbsym)
+        self._input_orbsym = self.orbsym
         self.low_rank_mpo = bool(low_rank_mpo)
         self.low_rank_mpo_bond = low_rank_mpo_bond
         self.low_rank_mpo_batch_size = int(low_rank_mpo_batch_size)
@@ -3926,6 +3953,34 @@ class DMRG(CASCI):
             metadata["complementary_operator_family_mpos"] = family_mpo_info
         return metadata
 
+    def _order_active_space(self, h1e, eri, pair_factors):
+        if self.site != "spatial" or "su2" not in (self.symmetry or ()):
+            raise ValueError("Active orbital ordering requires spatial SU(2) DMRG")
+        if self.ordering == "fiedler":
+            from .ordering import fiedler_order
+
+            if pair_factors is None:
+                exchange = np.einsum("ijji->ij", eri[0, 0])
+            else:
+                exchange = np.einsum("Pij,Pji->ij", pair_factors, pair_factors)
+            order = fiedler_order(abs(exchange) + 1.e-7 * abs(h1e[0]))
+        else:
+            order = np.asarray(self.ordering)
+        self.orbital_order = tuple(map(int, order))
+        active = slice(self.ncore, self.ncore + self.ncas)
+        self.mo_coeff = self.mo_coeff.copy()
+        self.mo_coeff[:, active] = self.mo_cas[:, order]
+        self.mo_core = self.mo_coeff[:, :self.ncore]
+        self.mo_cas = self.mo_coeff[:, active]
+        if self._input_orbsym is not None:
+            self.orbsym = tuple(self._input_orbsym[i] for i in order)
+        h1e = [h[np.ix_(order, order)] for h in h1e]
+        if eri is not None:
+            eri = eri[(Ellipsis,) + np.ix_(order, order, order, order)]
+        if pair_factors is not None:
+            pair_factors = pair_factors[:, order[:, None], order]
+        return h1e, eri, pair_factors
+
     def build(self, mo_coeff=None):
         if self.symmetry is not None and "su2" in self.symmetry:
             self._require_su2_cpp_integral_reference()
@@ -3947,10 +4002,8 @@ class DMRG(CASCI):
         ncas = self.ncas
 
         # define the core and active space orbitals
-        if mo_coeff is None:
-            self.mo_coeff = self.mf.mo_coeff # use HF MOs
-        else:
-            self.mo_coeff = mo_coeff
+        self._input_mo_coeff = self.mf.mo_coeff if mo_coeff is None else mo_coeff
+        self.mo_coeff = self._input_mo_coeff
 
         self.mo_core = self.mo_coeff[:, :ncore]
         self.mo_cas = self.mo_coeff[:, ncore:ncore+ncas]
@@ -3958,6 +4011,8 @@ class DMRG(CASCI):
 
         # effective H for CAS
         h1e, eri, pair_factors = self._get_active_hamiltonian_inputs()
+        if self.ordering != "input":
+            h1e, eri, pair_factors = self._order_active_space(h1e, eri, pair_factors)
         self.complementary_operators = None
         self.complementary_operator_mpos = None
         self.complementary_operator_term_maps = None

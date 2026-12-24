@@ -82,4 +82,47 @@ class Coord:
     __call__ = cartesian
 
 
-__all__ = ["Coord"]
+class NormalModes:
+    """Cartesian displacements in bohr per dimensionless normal coordinate."""
+
+    def __init__(self, mol, frequencies, modes, *, labels=None):
+        self.origin = np.array(mol.atom_coords(), dtype=float)
+        self.frequencies = np.array(frequencies, dtype=float)
+        self.modes = np.array(modes, dtype=float)
+        n = len(self.frequencies)
+        if (self.frequencies.shape != (n,) or not np.all(np.isfinite(self.frequencies))
+                or np.any(self.frequencies <= 0) or not n):
+            raise ValueError("Expected positive normal mode frequencies in atomic units")
+        if self.modes.shape != (n, *self.origin.shape) or not np.isfinite(self.modes).all():
+            raise ValueError("Supply one Cartesian displacement per frequency")
+        self.labels = tuple(labels) if labels is not None else tuple(f"q{i}" for i in range(n))
+        if len(self.labels) != n or len(set(self.labels)) != n:
+            raise ValueError("Supply one unique label per normal mode")
+
+    @classmethod
+    def from_hessian(cls, hessian, targets=None, *, labels=None, **options):
+        omega, modes = hessian.normal_modes(targets, dimensionless=True, **options)
+        return cls(hessian.mol, omega, modes, labels=labels)
+
+    def indices(self, names):
+        if any(name not in self.labels for name in names):
+            raise ValueError("Unknown normal mode")
+        return [self.labels.index(name) for name in names]
+
+    def cartesian(self, q):
+        if isinstance(q, dict):
+            self.indices(q)
+            q = [q.get(name, 0.) for name in self.labels]
+        return self.origin + np.tensordot(q, self.modes, axes=1)
+
+    __call__ = cartesian
+
+    def dvr(self, domains, npts):
+        return DVR(domains, npts, mass=1/self.frequencies, names=self.labels, coord=self)
+
+    def on_grid(self, grid):
+        self.indices(grid.names)
+        return Coord(lambda q: self.cartesian(grid.values(q)), grid.domains, grid.periodic_axes)
+
+
+__all__ = ["Coord", "NormalModes"]

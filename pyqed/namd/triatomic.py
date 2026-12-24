@@ -1,3 +1,4 @@
+from pyqed.parallel import resolve_workers
 import string
 import functools
 import os
@@ -496,6 +497,7 @@ class Triatom(Molecule):
                  dvr_type: str = 'default',
                  driver=None,
                  coordinates: str = "valence",
+                 body_frame="bond",
                  J: int = 0,
                  Jz: int | None = None,
                  jacobi_atoms: tuple[int, int, int] | tuple[int, tuple[int, int]] | None = None):  # 新增 dvr_type 参数
@@ -507,6 +509,9 @@ class Triatom(Molecule):
             basis = getattr(driver_mol, "basis", basis)
         super().__init__(atom=atom, basis=basis, charge=charge, spin=spin, unit=unit)
 
+        if body_frame not in ("bond", "bisector"):
+            raise ValueError("Choose bond or bisector body_frame")
+        self.body_frame = body_frame
         self.driver = driver
         self.coordinates = self._normalize_coordinates(coordinates)
         self.nstates = nstates
@@ -2548,10 +2553,22 @@ class Triatom(Molecule):
         jacobi_atoms=None,
         dvrs,
         electronic=None,
+        ec=False,
+        ec_tol=1.e-4,
+        training=None,
         overlap="links",
         sparse_kinetic=True,
     ):
-        """Configure a nuclear representation and return its unified LDR solver."""
+        """Configure a nuclear representation and return its unified LDR solver.
+
+        With ec=True, train on sparse grid probes using a spin-adapted
+        CASCI or spatial SU(2) QCDMRG driver. This adapts Frame et al.
+        (doi:10.1103/PhysRevLett.121.032501) to projected orbitals.
+        ec_tol bounds sampled Ritz residuals in hartree only. The scan
+        retains the lowest energy-ordered roots at each geometry.
+        For QCDMRG, ec=True constructs explicit reduced states and exact links.
+        Supply training geometries in Cartesian bohr to replace adaptive sampling.
+        """
 
         coordinates = self._normalize_coordinates(coordinates)
         if coordinates == _JACOBI_COORDINATE:
@@ -2570,7 +2587,7 @@ class Triatom(Molecule):
         if electronic is None:
             raise ValueError("electronic must be configured, for example with mol.casci(...)")
         electronic_nstates = getattr(electronic, "nstates", None)
-        if electronic_nstates is not None and int(electronic_nstates) != self.nstates:
+        if not ec and electronic_nstates is not None and int(electronic_nstates) != self.nstates:
             raise ValueError(
                 f"electronic driver has {electronic_nstates} states; molecule has {self.nstates}"
             )
@@ -2602,7 +2619,7 @@ class Triatom(Molecule):
             kinetic=self.buildK(sparse=bool(sparse_kinetic)),
             average_paths=self.overlap_path_average,
             electronic=electronic,
-            scan_provider=self,
+            scan_provider=self, ec=ec, ec_tol=ec_tol, training=training,
             overlap_mode=overlap,
         )
 
@@ -3080,21 +3097,21 @@ class Triatom(Molecule):
         """
         if self.coordinates == _JACOBI_COORDINATE:
             return self._jacobi_to_xyz((q0, q1, q2), self.mass, self._jacobi_atoms)
+        return self._valence_xyz(q0, q1, q2, module=np)
 
+    def _valence_xyz(self, q0, q1, q2, *, module):
+        """Use the same body axes for electronic geometries and the AD metric."""
         if self.coordinates == "qs-qa-theta":
             qs, qa, theta = q0, q1, q2
             r1 = (qs + qa) / SQRT2
             r2 = (qs - qa) / SQRT2
-            B = np.array([0.0, 0.0, 0.0])
-            A = np.array([r1, 0.0, 0.0])
-            C = np.array([r2 * np.cos(theta), r2 * np.sin(theta), 0.0])
-            return np.array([A, B, C])
-
-        r1, r2, theta = q0, q1, q2
-        B = np.array([0.0, 0.0, 0.0])
-        A = np.array([r1, 0.0, 0.0])
-        C = np.array([r2 * np.cos(theta), r2 * np.sin(theta), 0.0])
-        return np.array([A, B, C])
+        else:
+            r1, r2, theta = q0, q1, q2
+        if self.body_frame == "bisector":
+            c, s = module.cos(theta/2), module.sin(theta/2)
+            return module.array([[r1*c, -r1*s, 0.], [0., 0., 0.], [r2*c, r2*s, 0.]])
+        return module.array([[r1, 0., 0.], [0., 0., 0.],
+                             [r2 * module.cos(theta), r2 * module.sin(theta), 0.]])
 
     def cartesian_grid(self, copy=True):
         """Cartesian atom coordinates on the current internal-coordinate grid.
@@ -3825,7 +3842,7 @@ class Triatom(Molecule):
         nelecas=6,
         overlap_method="linked",
         unitarize_overlap_links=False,
-        n_workers=1,
+        n_workers=None,
         worker_threads=1,
         electronic_method="casci",
         scan_roots=None,
@@ -3854,10 +3871,14 @@ class Triatom(Molecule):
         scanner_retry_diis=(True, False),
         scanner_retry_max_cycle=None,
         driver=None,
+        ec=False,
+        ec_tol=1.e-4,
+        training=None,
     ):
         """
         Scan the adiabatic PES over the DVR grid and compute the non-adiabatic
-        overlap matrix. Results are always saved to disk as three files:
+        overlap matrix. Automatic and prefit EC scans return in-memory
+        results. Other electronic scans can write the following files:
             apes.npz            -- adiabatic potential energy surfaces
             overlap_matrix.npz  -- LDR electronic overlap matrix, unless
                                    overlap_method='link-only'
@@ -3955,6 +3976,7 @@ class Triatom(Molecule):
             including AO density matrices, transition density matrices, and
             Cartesian geometries when the backend provides them.
         """
+        n_workers = resolve_workers(n_workers)
         if self.x is None:
             raise RuntimeError(
                 "No nuclear grid is configured. Scan through mol.ldr(...).scan()."
@@ -4000,6 +4022,73 @@ class Triatom(Molecule):
             raise ValueError(
                 "overlap_method must be 'linked', 'full', 'link-only', or 'none'."
             )
+        from pyqed.qchem.ec import EC
+        if not isinstance(ec, (bool, np.bool_)):
+            raise TypeError("ec must be a boolean")
+        if training is not None and (not ec or isinstance(driver, EC)):
+            raise ValueError("training requires ec=True and a CASCI or QCDMRG driver")
+        if ec or isinstance(driver, EC):
+            from pyqed.ldr.core import _fit_grid_ec
+            from pyqed.qchem._ec_molecular import validate_ec_template
+
+            xyz = self.cartesian_grid(copy=False)
+            info = None
+            if ec and not isinstance(driver, EC):
+                validate_ec_template(driver)
+                if not np.isfinite(ec_tol) or ec_tol <= 0:
+                    raise ValueError("ec_tol must be finite and positive")
+                driver, info = _fit_grid_ec(driver, nx, xyz.__getitem__, scan_roots,
+                                            ec_tol, training)
+            if driver.rank < scan_roots:
+                raise ValueError("Requested more roots than the EC model supplies")
+            frames = np.empty(nx, dtype=object)
+            indices = self._grid_indices()
+            if n_workers == 1:
+                for idx in indices:
+                    frames[idx] = driver.point(xyz[idx])
+            else:
+                from pyqed.ldr.core import _init_electronic_worker, _scan_electronic_worker
+                with ProcessPoolExecutor(max_workers=min(n_workers, len(indices)),
+                        initializer=_init_electronic_worker,
+                        initargs=(driver, scan_roots, worker_threads)) as pool:
+                    tasks = ([(idx, xyz[idx])] for idx in indices)
+                    for batch in pool.map(_scan_electronic_worker, tasks):
+                        for idx, frame, _ in batch:
+                            frames[idx] = frame
+            self.grid_mc_objects = frames
+            explicit = ec and driver.is_mps
+            if explicit:
+                frames = np.empty(nx, dtype=object)
+                for idx in indices:
+                    frames[idx] = driver.mps(self.grid_mc_objects[idx], range(nstates))
+
+            def selected_overlap(a, b):
+                if explicit:
+                    return a.overlap(b)
+                method = driver.overlap if overlap_method == "full" else driver.link
+                return method(a, b)[:nstates, :nstates]
+
+            self.apes = np.stack([p.energies[:nstates] for p in frames.flat]).reshape(*nx, nstates)
+            self.overlap_links = self.overlap_matrix = None
+            if overlap_method == "full":
+                self.overlap_matrix = self._build_full_overlap_matrix(
+                    frames, nstates, selected_overlap)
+            elif overlap_method != "none":
+                self.overlap_links = self._compute_overlap_links(
+                    frames, nstates, selected_overlap,
+                    unitarize=unitarize_overlap_links)
+                if overlap_method == "linked":
+                    self.overlap_matrix = self._build_linked_overlap_from_links(self.overlap_links, nstates)
+            self.electronic_data = dict(ec=driver, ec_info=info, coords=xyz,
+                                        nstates=nstates, electronic_method="ec")
+            if explicit:
+                self.electronic_data["mps_frames"] = frames
+            if driver._cas is not None:
+                ref = driver._cas.reference
+                self.electronic_data.update(ncas=ref.ncas, nelecas=self.nelec-2*ref.ncore)
+            overlaps = self.overlap_links if overlap_method == "link-only" else self.overlap_matrix
+            return self.apes, overlaps, self.electronic_data
+
         meta = dict(
             nx=nx,
             nstates=nstates,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pyqed.parallel import resolve_workers
+
 import copy
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
@@ -40,12 +42,45 @@ def _set_worker_thread_limits(worker_threads):
         os.environ[name] = value
 
 
+def _uses_point_driver(electronic):
+    return (not callable(getattr(electronic, "as_scanner", None))
+            and callable(getattr(electronic, "point", None))
+            and callable(getattr(electronic, "overlap", None)))
+
+
+def _fit_grid_ec(source, shape, geometry, nroots, tol, training=None):
+    from pyqed.qchem._ec_molecular import fit_ec_probes
+    from .ttfit import coordinate_fiber_points
+
+    if training is not None:
+        from pyqed.qchem.ec import EC
+
+        samples = tuple(training)
+        ec = EC(source).fit(samples, states=range(nroots))
+        if ec.rank < nroots:
+            raise ValueError("EC compression dropped a requested training root")
+        return ec, dict(nroots=nroots, rank=ec.rank, n_training=len(samples),
+                        training_indices=(), probe_residuals={}, max_residual=None,
+                        tol=None, adaptive=False)
+
+    indices = coordinate_fiber_points(shape, points_per_axis=2)
+    corners = ((0,) * len(shape), tuple(n - 1 for n in shape))
+    probes = {i: geometry(i) for i in dict.fromkeys(indices + corners)}
+    return fit_ec_probes(source, probes, nroots, tol)
+
+
+def _scanner_for(electronic, nroots):
+    if _uses_point_driver(electronic):
+        return electronic.point
+    return electronic.as_scanner(nstates=int(nroots))
+
+
 def _init_electronic_worker(electronic, nroots, worker_threads):
     global _LDR_ELECTRONIC_SCANNER
     _set_worker_thread_limits(worker_threads)
     if worker_threads is not None and hasattr(electronic, "direct_ci_workers"):
         electronic.direct_ci_workers = int(worker_threads)
-    _LDR_ELECTRONIC_SCANNER = electronic.as_scanner(nstates=int(nroots))
+    _LDR_ELECTRONIC_SCANNER = _scanner_for(electronic, nroots)
 
 
 def _scan_electronic_worker(tasks):
@@ -58,7 +93,7 @@ def _scan_electronic_worker(tasks):
         result = _LDR_ELECTRONIC_SCANNER(geometry)
         frame = getattr(result, "frame", None)
         frame = frame() if callable(frame) else result
-        energies = np.asarray(getattr(result, "e_tot", None), dtype=float)
+        energies = np.asarray(getattr(result, "e_tot", getattr(result, "energies", None)), dtype=float)
         output.append((index, frame, energies))
     return output
 
@@ -122,10 +157,24 @@ class LDR:
     product-coordinate KEO, while curvilinear calculations can supply
     :func:`pyqed.ldr.keo.podolsky`. Local electronic frames are represented by
     either full overlaps or links. An ab initio calculation can be attached as
-    ``LDR(mc, grid=grid, coord=Coord(to_cartesian=geometry, bounds=...),
-    states=(...))``;
-    calling ``build()`` scans its electronic frames and retains their
-    nearest-neighbor overlaps.
+    ``LDR(mc, grid=grid, states=(...))`` when the grid carries its chart.
+    For an independent grid supply ``coord=Coord(to_cartesian=geometry,
+    bounds=...)``. By default ``build()`` retains nearest-neighbor links.
+    Use ``overlap_mode="full"`` for direct pairwise overlaps, or
+    ``overlap_mode="none"`` to retain only the scan and root assignments.
+
+    With ``ec=True``, fit eigenvector continuation on the first scan using
+    spin-adapted CASCI or finite spatial SU(2) QCDMRG at fixed orbitals.
+    This adapts Frame et al., PRL 121, 032501 (2018),
+    doi:10.1103/PhysRevLett.121.032501, with projected RHF or ROHF (CASCI)
+    orbitals and greedy enrichment on sparse grid probes. ``ec_tol`` is
+    a probe residual tolerance in hartree, with no global error guarantee.
+    See ``ec_info`` for the training indices and final probe residuals.
+    For QCDMRG, ``ec=True`` reconstructs the retained QCDMRG Ritz states in
+    ``mps_frames`` before contracting exact physical overlaps.
+    Supply ``training`` with Cartesian geometries in bohr to fit only those
+    samples. The first sets the orbital reference. Omit it for adaptive probes.
+    With a fitted EC, omitted ``states`` inherit the ordered indices from fit().
     """
 
     def __init__(
@@ -136,6 +185,9 @@ class LDR:
         grid=None,
         coord=None,
         states=None,
+        ec=False,
+        ec_tol=1.e-4,
+        training=None,
         keo=None,
         kinetic=None,
         energies=None,
@@ -148,6 +200,34 @@ class LDR:
         overlap_mode="auto",
         kinetic_backend="auto",
     ):
+        ec_source = electronic if isinstance(source, DVR) and scan_provider is not None else source
+        self.mps_frames = None
+        self._explicit_mps = False
+        if not isinstance(ec, (bool, np.bool_)):
+            raise TypeError("ec must be a boolean")
+        if ec:
+            from pyqed.qchem.ec import EC
+            from pyqed.qchem.dmrg import QCDMRG
+            from pyqed.qchem._ec_molecular import validate_ec_template
+
+            if isinstance(ec_source, EC):
+                self._explicit_mps = ec_source.is_mps
+                ec = False
+            else:
+                validate_ec_template(ec_source)
+                self._explicit_mps = isinstance(ec_source, QCDMRG)
+            if not np.isfinite(ec_tol) or ec_tol <= 0:
+                raise ValueError("ec_tol must be finite and positive")
+        self._ec_source = ec_source if ec else None
+        if training is not None:
+            if self._ec_source is None:
+                raise ValueError("training requires ec=True and a CASCI or QCDMRG driver")
+            training = tuple(training)
+            if not training:
+                raise ValueError("training must contain at least one geometry")
+        self.training = training
+        self.ec_tol = ec_tol
+        self.ec_info = None
         if isinstance(source, DVR):
             if grid is not None or coord is not None or states is not None:
                 raise ValueError(
@@ -155,12 +235,11 @@ class LDR:
                     "argument is an electronic driver"
                 )
             dvr = source
-            coord = Coord(
-                bounds=tuple(
-                    (float(np.min(axis)), float(np.max(axis)))
-                    for axis in dvr.x
-                )
-            )
+            coord = getattr(dvr, "coord", None)
+            if coord is None:
+                coord = Coord(bounds=tuple(
+                    (float(np.min(axis)), float(np.max(axis))) for axis in dvr.x
+                ))
             if nstates is None:
                 raise TypeError("nstates is required with a precomputed DVR")
             state_indices = None
@@ -174,15 +253,18 @@ class LDR:
                 raise TypeError(
                     "do not pass nstates with an electronic driver; use states="
                 )
-            if not isinstance(coord, Coord):
-                raise TypeError("coord must be a pyqed.ldr.Coord")
-            if coord.to_cartesian is None:
-                raise ValueError("electronic LDR coordinates need to_cartesian")
             electronic = source
             if grid is None:
                 raise ValueError("an electronic LDR calculation requires grid")
+            if not isinstance(grid, DVR):
+                raise TypeError("grid must be a pyqed.dvr.DVR product grid")
             dvr = grid
-            coord.validate_grid(dvr)
+            if getattr(dvr, "coord", None) is not None:
+                if coord is not None:
+                    raise ValueError("grid already carries a coordinate chart. Omit coord")
+                coord = dvr.coord
+            if states is None:
+                states = getattr(electronic, "state_indices", None)
             if states is None:
                 electronic_nstates = getattr(electronic, "nstates", None)
                 if electronic_nstates is None:
@@ -196,6 +278,13 @@ class LDR:
                 raise ValueError("states must not contain duplicates")
             nstates = len(state_indices)
 
+        if callable(getattr(coord, "on_grid", None)):
+            coord = coord.on_grid(dvr)
+        if not isinstance(coord, Coord):
+            raise TypeError("coord must be a pyqed.ldr.Coord or NormalModes")
+        if not isinstance(source, DVR) and coord.to_cartesian is None:
+            raise ValueError("electronic LDR coordinates need to_cartesian")
+        coord.validate_grid(dvr)
         self.coord = coord
         self.dvr = dvr
         self.nstates = int(nstates)
@@ -366,27 +455,42 @@ class LDR:
         mol.build()
         return mol
 
+    def _needs_ec_fit(self, nroots):
+        return (self.ec_info is None or self.ec_info["nroots"] != nroots
+                or (self.training is None and self.ec_info["tol"] != self.ec_tol))
+
     def _scan_electronic(
         self,
         *,
         nroots=None,
-        n_workers=1,
+        n_workers=None,
         worker_threads=1,
         progress=False,
     ):
+        n_workers = resolve_workers(n_workers)
         n_workers = 1 if n_workers is None else int(n_workers)
         if n_workers < 1:
             raise ValueError("n_workers must be >= 1")
         _set_worker_thread_limits(worker_threads)
         requested = max(self.state_indices) + 1
-        existing_energies = getattr(self.electronic, "e_tot", None)
+        automatic = self._ec_source is not None
+        point_driver = automatic or _uses_point_driver(self.electronic)
+        if automatic:
+            existing_energies = None
+        elif point_driver:
+            reference = self.electronic.point(self.electronic.mol)
+            existing_energies = reference.energies
+        else:
+            existing_energies = getattr(self.electronic, "e_tot", None)
         available = (
             None
             if existing_energies is None
             else int(np.asarray(existing_energies).size)
         )
         if nroots is None:
-            nroots = getattr(self.electronic, "nstates", None) or available or requested
+            nroots = requested if automatic else (
+                getattr(self.electronic, "nstates", None) or available or requested
+            )
         nroots = int(nroots)
         if nroots < requested:
             raise ValueError(
@@ -394,16 +498,27 @@ class LDR:
                 f"{max(self.state_indices)}"
             )
 
-        if available is None or available < requested:
+        if automatic:
+            if self._needs_ec_fit(nroots):
+                self.electronic, self.ec_info = _fit_grid_ec(
+                    self._ec_source, self.shape, self._point_geometry, nroots, self.ec_tol,
+                    self.training
+                )
+            reference = self.electronic.point(self.electronic.mol)
+        elif point_driver:
+            if nroots > available:
+                raise ValueError("Requested more roots than the electronic model supplies")
+        elif available is None or available < requested:
             run = getattr(self.electronic, "run", None)
             if not callable(run):
                 raise TypeError("electronic driver must provide run() or a solved reference")
             run(nstates=nroots)
 
-        reference = self._electronic_frame(self.electronic)
-        as_scanner = getattr(self.electronic, "as_scanner", None)
-        if not callable(as_scanner):
-            raise TypeError("electronic driver must provide as_scanner()")
+        if not point_driver:
+            reference = self._electronic_frame(self.electronic)
+            if not callable(getattr(self.electronic, "as_scanner", None)):
+                raise TypeError("electronic driver must provide as_scanner()")
+        reference_overlap_fn = self.electronic.overlap if point_driver else self._frame_overlap
 
         frames = np.empty(self.shape, dtype=object)
         roots = np.empty((*self.shape, self.nstates), dtype=int)
@@ -411,12 +526,14 @@ class LDR:
         indices = tuple(np.ndindex(self.shape))
 
         def store(index, frame, point_energies, count):
-            reference_overlap = abs(self._frame_overlap(reference, frame))
+            reference_overlap = abs(reference_overlap_fn(reference, frame))
             if reference_overlap.ndim != 2 or reference_overlap.shape[0] < requested:
                 raise ValueError(
                     "reference overlap does not contain all requested states"
                 )
             weights = reference_overlap[np.asarray(self.state_indices)]
+            if point_driver:
+                weights = weights[:, :nroots]
             rows, columns = linear_sum_assignment(-weights)
             if rows.size != self.nstates:
                 raise RuntimeError("could not assign every requested electronic state")
@@ -435,9 +552,9 @@ class LDR:
         if n_workers == 1:
             if worker_threads is not None and hasattr(self.electronic, "direct_ci_workers"):
                 self.electronic.direct_ci_workers = int(worker_threads)
-            scanner = as_scanner(nstates=nroots)
+            scanner = _scanner_for(self.electronic, nroots)
             self._electronic_scanner = scanner
-            template_mol = getattr(self.electronic, "mol", None)
+            template_mol = None if point_driver else getattr(self.electronic, "mol", None)
             for count, index in enumerate(indices, 1):
                 result = scanner(
                     self._point_geometry(index, template_mol=template_mol)
@@ -445,7 +562,7 @@ class LDR:
                 store(
                     index,
                     self._electronic_frame(result),
-                    getattr(result, "e_tot", None),
+                    getattr(result, "e_tot", getattr(result, "energies", None)),
                     count,
                 )
         else:
@@ -481,6 +598,11 @@ class LDR:
                         store(index, frame, point_energies, count)
 
         anchor = tuple(np.argmin(abs(axis)) for axis in self.x)
+        if self._explicit_mps:
+            explicit = np.empty(self.shape, dtype=object)
+            for index in indices:
+                explicit[index] = self.electronic.mps(frames[index], roots[index])
+            self.mps_frames = explicit
         self.frames = frames
         self.root_indices = roots
         self.raw_energies = raw_energies
@@ -498,12 +620,13 @@ class LDR:
         self,
         *,
         nroots=None,
-        n_workers=1,
+        n_workers=None,
         worker_threads=1,
         progress=False,
     ):
         """Sample the configured electronic driver on this solver's DVR grid."""
 
+        n_workers = resolve_workers(n_workers)
         if self.electronic is None:
             raise RuntimeError("No electronic driver is attached.")
         if self.coord.to_cartesian is not None:
@@ -518,12 +641,35 @@ class LDR:
 
         mode = self.overlap_mode
         scan_mode = "link-only" if mode in {"auto", "links"} else mode
+        options = {}
+        driver = self.electronic
+        if self._ec_source is not None:
+            nroots = self.nstates if nroots is None else int(nroots)
+            if nroots < self.nstates:
+                raise ValueError("nroots must cover all retained states")
+            options.update(scan_roots=nroots, nstates=self.nstates)
+            if self._needs_ec_fit(nroots):
+                driver = self._ec_source
+                options.update(ec=True, ec_tol=self.ec_tol)
+                if self.training is not None:
+                    options["training"] = self.training
+        fitting = options.get("ec", False)
+        if self._explicit_mps:
+            options["ec"] = True
         energies, overlap_data, electronic_data = self.scan_provider._scan_ldr(
-            self.electronic,
+            driver,
             overlap_method=scan_mode,
             n_workers=n_workers,
             worker_threads=worker_threads,
+            **options,
         )
+        if self._explicit_mps:
+            self.mps_frames = electronic_data["mps_frames"]
+        if fitting:
+            self.electronic = electronic_data["ec"]
+            self.ec_info = electronic_data["ec_info"]
+        elif self.ec_info is not None:
+            electronic_data["ec_info"] = self.ec_info
 
         energies = np.asarray(energies)
         expected = (*self.shape, self.nstates)
@@ -552,32 +698,49 @@ class LDR:
 
     def build_links(self):
         """Build nearest-neighbor electronic links from scanned local frames."""
+        return self._build_overlaps("links")
 
-        if self.frames is None or self.root_indices is None:
-            raise RuntimeError("scan electronic frames before building links")
+    def _build_overlaps(self, mode):
+        if mode == "none":
+            return self.set_overlaps()
+        if self.mps_frames is None and (self.frames is None or self.root_indices is None):
+            raise RuntimeError("scan electronic frames before building overlaps")
+
+        overlap = self._frame_overlap
+        if _uses_point_driver(self.electronic):
+            overlap = self.electronic.overlap
+            if mode != "full":
+                overlap = getattr(self.electronic, "link", overlap)
 
         def selected_overlap(left, right):
-            value = self._frame_overlap(self.frames[left], self.frames[right])
+            if self._explicit_mps:
+                return self.mps_frames[left].overlap(self.mps_frames[right])
+            value = overlap(self.frames[left], self.frames[right])
             return value[np.ix_(self.root_indices[left], self.root_indices[right])]
 
+        if mode == "full":
+            # Keep the grid indices so each endpoint uses its own tracked roots.
+            indices = np.fromiter(np.ndindex(self.shape), dtype=object, count=self.ngrid)
+            blocks = overlap_tools.full(indices, selected_overlap, nstates=self.nstates)
+            return self.set_overlaps(overlaps=blocks)
         links = overlap_tools.nearest(
             self.shape,
             selected_overlap,
             periodic_axes=self.grid_periodic_axes,
         )
-        self.set_overlaps(links=links)
-        return self
+        return self.set_overlaps(links=links)
 
     def build(
         self,
         *,
         nroots=None,
-        n_workers=1,
+        n_workers=None,
         worker_threads=1,
         progress=False,
     ):
-        """Scan an electronic driver and build its nearest-neighbor LDR links."""
+        """Scan the electronic driver and build the requested overlap representation."""
 
+        n_workers = resolve_workers(n_workers)
         self._bind_keo()
         self.scan(
             nroots=nroots,
@@ -586,7 +749,7 @@ class LDR:
             progress=progress,
         )
         if self.coord.to_cartesian is not None:
-            self.build_links()
+            self._build_overlaps(self.overlap_mode)
         return self
 
     @classmethod

@@ -1,3 +1,4 @@
+import math
 import os
 import pickle
 import string
@@ -142,7 +143,7 @@ class OverlapBasis:
     residual: float = 0.0
 
     def __post_init__(self):
-        vectors = np.asarray(self.vectors, dtype=np.complex128)
+        vectors = np.asarray(self.vectors, dtype=complex if np.iscomplexobj(self.vectors) else float)
         eigenvalues = np.asarray(self.eigenvalues, dtype=float)
         if vectors.ndim != 3:
             raise ValueError("vectors must have shape (npoints, nstates, rank)")
@@ -219,6 +220,19 @@ class OverlapBasis:
             self.vectors,
             optimize=True,
         )
+
+    def apply_projected(self, action, coefficients):
+        """Apply a common-frame action between local frames with spectator legs.
+
+        For a nuclear kinetic action this contracts T[p,q] S[p,i,q,j]
+        directly. The callback accepts (point, feature, spectator) arrays
+        and can include secondary-coordinate operators or symmetry rotations.
+        """
+        x = np.asarray(coefficients)
+        if x.ndim != 3 or x.shape[:2] != self.vectors.shape[:2]:
+            raise ValueError("Expected coefficients[point, state, spectator].")
+        v = self.vectors
+        return v.conj() @ action(v.swapaxes(1, 2) @ x)
 
     def apply_kinetic(self, kinetic, coefficients):
         """Apply ``T[p,q] S[p,i,q,j]`` without forming that full matrix."""
@@ -1009,7 +1023,7 @@ class ElectronicPartition:
 
 @dataclass(frozen=True)
 class CGLDRElectronicData:
-    """Ab initio inputs required by :class:`CGLDR`.
+    """Electronic energies, overlaps, and expansion data for :class:`CGLDR`.
 
     Arrays use grid-first ordering. Energies have shape
     ``(*grid, nstates)`` and overlaps have shape
@@ -1017,6 +1031,12 @@ class CGLDRElectronicData:
     Hessians, expressed in the local adiabatic basis, have shapes
     ``(*grid, ncoarse, nstates, nstates)`` and
     ``(*grid, ncoarse, ncoarse, nstates, nstates)``.
+
+    ``diabatic_frames[..., i, a]`` optionally maps local electronic state a
+    into a common orthonormal diabatic state i. It is distinct from the
+    nonorthogonal compression transforms in ``basis_transforms``. Initial
+    reference packets may use named atomic-unit ``harmonic_frequencies``
+    and ``harmonic_centers`` dictionaries in metadata.
 
     ``separable_hamiltonian`` optionally supplies a low-rank coordinate
     expansion that replaces the single-center derivative expansion during
@@ -1030,9 +1050,44 @@ class CGLDRElectronicData:
     separable_hamiltonian: SeparableHamiltonian | None = None
     reactive_grids: tuple[np.ndarray, ...] | None = None
     expanded_grids: tuple[np.ndarray, ...] | None = None
+    diabatic_frames: np.ndarray | None = None
     basis_transforms: np.ndarray | None = None
     metric_eigenvalues: np.ndarray | None = None
     metadata: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_energy_derivatives(cls, *, energies, overlaps, gradients, hessians,
+                                reactive_grids=None, expanded_grids=None,
+                                metadata=None):
+        """Build a diagonal potential expansion from adiabatic energies.
+
+        Gradients have shape ``(*grid, ncoarse, nstates)`` and Hessians
+        ``(*grid, ncoarse, ncoarse, nstates)``. They are derivatives of
+        eigenvalues, including their curvature, not diagonals of the full
+        Hamiltonian derivative matrices. No off-diagonal potential terms
+        are included. Sampled-coordinate electronic overlaps are retained.
+        The frozen expanded-coordinate frame and quadratic truncation are
+        approximations; this does not reproduce full vibronic dynamics.
+        """
+        energies = np.asarray(energies)
+        gradients, hessians = np.asarray(gradients), np.asarray(hessians)
+        if gradients.ndim != energies.ndim + 1:
+            raise ValueError("energy gradients must have shape (*grid, ncoarse, nstates)")
+        ncoarse = gradients.shape[-2]
+        if (gradients.shape != (*energies.shape[:-1], ncoarse, energies.shape[-1])
+                or hessians.shape != (*energies.shape[:-1], ncoarse, ncoarse, energies.shape[-1])):
+            raise ValueError("energy derivative shapes do not match energies")
+        if any(not np.isrealobj(a) or not np.all(np.isfinite(a))
+               for a in (energies, gradients, hessians)):
+            raise ValueError("energy derivatives must be finite and real")
+        if not np.allclose(hessians, hessians.swapaxes(-3, -2), atol=1e-12):
+            raise ValueError("energy Hessians must be symmetric in coordinates")
+        identity = np.eye(energies.shape[-1])
+        return cls(energies=energies, overlaps=overlaps,
+                   hamiltonian_gradients=gradients[..., :, None]*identity,
+                   hamiltonian_hessians=hessians[..., :, None]*identity,
+                   reactive_grids=reactive_grids, expanded_grids=expanded_grids,
+                   metadata={**(metadata or {}), "potential_expansion": "adiabatic_energy_derivatives"})
 
     @classmethod
     def from_electronic_union(
@@ -1467,6 +1522,7 @@ class CGLDRElectronicData:
                 separable_hamiltonian=separable_hamiltonian,
                 reactive_grids=grids,
                 expanded_grids=expanded_grids,
+                diabatic_frames=(np.asarray(archive["diabatic_frames"]) if "diabatic_frames" in archive else None),
                 basis_transforms=basis_transforms,
                 metric_eigenvalues=metric_eigenvalues,
                 metadata=metadata,
@@ -1505,6 +1561,8 @@ class CGLDRElectronicData:
         if self.expanded_grids is not None:
             for axis, grid in enumerate(self.expanded_grids):
                 arrays[f"expanded_grid_{axis}"] = np.asarray(grid)
+        if self.diabatic_frames is not None:
+            arrays["diabatic_frames"] = np.asarray(self.diabatic_frames)
         if self.basis_transforms is not None:
             arrays["basis_transforms"] = np.asarray(self.basis_transforms)
         if self.metric_eigenvalues is not None:
@@ -1529,7 +1587,9 @@ def _as_numpy(value):
 
 def _decompose_dense(value, max_rank):
     array = _as_numpy(value)
-    rank = max(array.shape) if max_rank is None else max_rank
+    if array.ndim == 1:
+        return [array.reshape(1, array.size, 1).copy()]
+    rank = array.size if max_rank is None else max_rank
     return decompose(array, rank=rank)
 
 
@@ -1595,8 +1655,13 @@ def _diagonal_mpo(values, max_rank):
     return MPO(cores)
 
 
-def _local_matrix_mpo(values, max_rank):
-    """Factor a grid-local matrix field directly into an MPO."""
+def _local_matrix_mpo(values, max_rank, *, sampled_ndim=0, diagonal_storage=False, rtol=1e-12):
+    """Factor a grid-local matrix field directly into an MPO.
+
+    diagonal_storage keeps nuclear cores physically diagonal. Electronic
+    off-diagonals retain an explicit composite core, with canonical TT
+    rounding controlled by rtol before expanding the sampled-grid identity.
+    """
     values = _as_numpy(values)
     if values.ndim < 3 or values.shape[-1] != values.shape[-2]:
         raise ValueError(
@@ -1604,28 +1669,57 @@ def _local_matrix_mpo(values, max_rank):
         )
     grid_ndim = values.ndim - 2
     physical_dim = values.shape[-1]
+    if diagonal_storage:
+        diagonal = np.diagonal(values, axis1=-2, axis2=-1)
+        off_diagonal = values.copy()
+        indices = np.arange(physical_dim)
+        off_diagonal[..., indices, indices] = 0
+        if not np.any(off_diagonal):
+            from pyqed.mps.mps import _round_dense_tensor_train
+            field = np.moveaxis(diagonal, -1, 0)
+            dims = (physical_dim * int(np.prod(values.shape[:sampled_ndim])),
+                    *values.shape[sampled_ndim:grid_ndim])
+            field = field.reshape(dims)
+            factors = _decompose_dense(field, None)
+            cap = field.size if max_rank is None else max_rank
+            factors = _round_dense_tensor_train(factors, cap, rtol=rtol)
+            return MPO([core.transpose(0, 2, 1) for core in factors])
     coefficient_tensor = values.transpose(
         grid_ndim,
         grid_ndim + 1,
         *range(grid_ndim),
     ).reshape(physical_dim**2, *values.shape[:grid_ndim])
-    factors = _decompose_dense(coefficient_tensor, max_rank)
+    sampled_size = int(np.prod(values.shape[:sampled_ndim]))
+    coefficient_tensor = coefficient_tensor.reshape(
+        physical_dim**2 * sampled_size, *values.shape[sampled_ndim:grid_ndim]
+    )
+    factors = _decompose_dense(coefficient_tensor, None if diagonal_storage else max_rank)
+    if diagonal_storage:
+        from pyqed.mps.mps import _round_dense_tensor_train
+        cap = coefficient_tensor.size if max_rank is None else max_rank
+        factors = _round_dense_tensor_train(factors, cap, rtol=rtol)
 
     first = factors[0]
     electronic_core = first.reshape(
         first.shape[0],
         physical_dim,
         physical_dim,
+        sampled_size,
         first.shape[2],
-    ).transpose(0, 3, 1, 2)
+    ).transpose(0, 4, 1, 2, 3)
+    electronic_core = np.einsum(
+        "abijx,xy->abixjy", electronic_core, np.eye(sampled_size)
+    ).reshape(first.shape[0], first.shape[2],
+              physical_dim * sampled_size, physical_dim * sampled_size)
     cores = [electronic_core]
     for factor in factors[1:]:
-        cores.append(np.einsum(
-            "lpr,pq->lrpq",
-            factor,
-            np.eye(factor.shape[1], dtype=factor.dtype),
-        ))
-    return MPO(cores)
+        # Nuclear grid indices remain diagonal even for electronic couplings.
+        cores.append(factor.transpose(0, 2, 1) if diagonal_storage else np.einsum(
+            "lpr,pq->lrpq", factor, np.eye(factor.shape[1], dtype=factor.dtype)))
+    result = MPO(cores)
+    if diagonal_storage and sampled_size > 1:
+        result._sampled_diagonal_size = sampled_size
+    return result
 
 
 def _append_mpo_site(mpo, core):
@@ -1654,16 +1748,38 @@ def _mpo_norm(mpo):
     environment = np.ones((1, 1), dtype=np.complex128)
     for factor in mpo.factors:
         environment = np.einsum(
-            "ab,acij,bdij->cd",
-            environment,
-            factor.conj(),
-            factor,
-            optimize=True,
+            "ab,aci,bdi->cd" if factor.ndim == 3 else "ab,acij,bdij->cd",
+            environment, factor.conj(), factor, optimize=True,
         )
     return float(np.sqrt(np.abs(environment[0, 0])))
 
 
 def _matmul(left, right, max_rank):
+    if isinstance(right, MPS):
+        from pyqed.mps.mps import _round_dense_tensor_train
+        sampled = getattr(left, "_sampled_diagonal_size", None)
+        if sampled is None:
+            product = left.apply(right)
+            if max_rank is None:
+                return product
+            sites = product.sites
+            factors = [product._get_std_B(i) for i in range(product.L)]
+        else:
+            from pyqed.mps._dense_ops import apply_mpo_uncompressed
+            sites = left._output_sites_for(right)
+            state = [right._get_std_B(i) for i in range(right.L)]
+            op = np.asarray(left.factors[0])
+            e = op.shape[-1] // sampled
+            local = op.reshape(*op.shape[:2], e, sampled, e, sampled).diagonal(axis1=3, axis2=5)
+            first = state[0].reshape(state[0].shape[0], e, sampled, state[0].shape[-1])
+            # The potential mixes electronic states only at equal sampled coordinates.
+            value = np.einsum("abijx,kjxl->kaixlb", local, first)
+            factors = [value.reshape(first.shape[0]*op.shape[0], e*sampled, -1)]
+            if len(state) > 1:
+                factors.extend(apply_mpo_uncompressed(left.factors[1:], state[1:]))
+        if max_rank is not None:
+            factors = _round_dense_tensor_train(factors, max_rank, rtol=1e-12)
+        return MPS(factors, sites=sites)
     return left.compose(right, max_bond=max_rank)
 
 
@@ -1676,14 +1792,14 @@ def _mpo_exponential(mpo, constant, scale, order, max_rank):
     )
 
 
-def _cycle_step_counts(steps, output_every):
+def _cycle_step_counts(steps, interval):
     if steps < 0:
         raise ValueError("steps must be non-negative")
-    if output_every <= 0:
-        raise ValueError("output_every must be positive")
+    if interval <= 0:
+        raise ValueError("interval must be positive")
 
-    full_cycles, remainder = divmod(steps, output_every)
-    counts = [output_every] * full_cycles
+    full_cycles, remainder = divmod(steps, interval)
+    counts = [interval] * full_cycles
     if remainder:
         counts.append(remainder)
     return counts
@@ -1767,31 +1883,71 @@ def gen_einsum_string(D, keyword="kinetic", dr=None, dnr=None):
 class CGLDR:
     """
     Coarse-grained locally diabatic dynamics using matrix-product states.
+
+    ``site_layout="composite"`` algebraically groups electronics and sampled
+    coordinates, following Schollwoeck, Ann. Phys. 326, 96 (2011),
+    doi:10.1016/j.aop.2010.09.012. It preserves the CGLDR overlap model and
+    partition order. The optional ``reactive_kinetic="prefix-fft"`` uses linked products and
+    a Lanczos exponential action adapted from Saad, SIAM J. Numer. Anal. 29,
+    209 (1992), doi:10.1137/0729014. It supports separable split propagation;
+    linked products generally differ from distant direct overlaps.
+    Split-step MPS application uses canonical TT rounding before truncation,
+    adapting the MPS canonical/SVD construction in the reference above.
+    Electronic-diagonal potential fields preserve physical diagonal storage;
+    this changes contractions, not the energy-expansion approximation.
+
+    Aligned EC baths adapt Frame et al. (doi:10.1103/PhysRevLett.121.032501),
+    Schönemann (doi:10.1007/BF02289451) and the anchored mode expansion of
+    Rabitz and Alış (doi:10.1023/A:1019188517934) to local electronic matrices.
+    For real molecular CSFs with linear bath modes, projected RHF response
+    (doi:10.1002/9781119019572, doi:10.1021/acs.jctc.7b00128) includes the
+    physical orbital and alignment derivatives within the fixed EC space.
+    The expansion assumes isolated subspaces and bath-independent links,
+    and omits higher-mode residuals.
     """
 
     def __init__(
         self,
         dvr,
-        partition,
+        partition=None,
         *,
+        reaction_coords=None,
+        center=None,
         state_ids=(0, 1, 2),
         tt_options=None,
         solver=None,
         to_geometry=None,
         expansion_modes=None,
         electronic_cache=None,
-        derivative_frame="fixed",
+        derivative_frame="auto",
+        alignment_step=None,
+        anharmonic=(),
         nuclear_kinetic_mpo=None,
         kinetic_exponential_options=None,
         backend="numpy",
+        site_layout="separate",
+        reactive_kinetic="direct",
+        sampled_krylov_dim=32,
+        sampled_krylov_tol=1e-12,
+        potential_options=None,
+        bond_dim=None,
     ):
         """
         Initialize a coarse-grained LDR calculation.
 
         Parameters:
         ----------
+        reaction_coords : sequence of str or int, optional
+            Explicitly sampled coordinate names or indices. Remaining coordinates
+            are expanded in DVR order. Alternative to an ElectronicPartition.
+        center : sequence of float, optional
+            Bath expansion center for reaction_coords; defaults to zero.
+        bond_dim : int, optional
+            Maximum MPS bond dimension. Cannot be combined with
+            tt_options['max_rank']; the default remains 100.
         dvr : DVR
-            Complete named nuclear product grid.
+            Complete named nuclear product grid. A grid from NormalModes.dvr()
+            supplies geometry, bath directions and harmonic frequencies by label.
         partition : ElectronicPartition
             Assignment of DVR coordinates to explicitly sampled and locally
             expanded electronic-structure subspaces.
@@ -1801,7 +1957,15 @@ class CGLDR:
             still computes every root through state 2.
         tt_options : dict, optional
             Tensor-train controls. ``max_rank`` sets the maximum bond
-            dimension and defaults to 100.
+            dimension of the wavefunction and defaults to 100.
+        potential_options : dict, optional
+            Independent grid-local potential compression: ``max_rank=None``
+            by default, and ``rtol=1e-12`` for compact grid-local fields.
+            The relative singular-value cutoff is local, not a global error
+            bound. Real-time split propagation with a separable kinetic energy
+            keeps nuclear potential cores diagonal in both site layouts.
+            Electronic matrices remain explicit where needed; imaginary-time
+            composition retains explicit MPO cores.
         solver : electronic-structure solver, optional
             Configured solver used to generate the ab initio data. A
             :class:`~pyqed.qchem.mcscf.casci.CASCI` instance is accepted
@@ -1817,10 +1981,26 @@ class CGLDR:
             than already expressed in the expanded-coordinate basis.
         electronic_cache : path-like, optional
             Portable NPZ cache used by automatic electronic-data preparation.
-        derivative_frame : {"fixed", "relaxed"}, optional
-            Electronic derivative convention. ``relaxed`` explicitly selects
+        alignment_step : float, optional
+            Explicitly request central differences for aligned F/G with
+            this step in expanded coordinates. Omit for analytical EC
+            derivatives with expansion_modes and real CSFs or a matrix
+            provider supplying the requisite derivative matrices. Other aligned
+            models and geometry-only callbacks default to a step of 0.01.
+        anharmonic : sequence or bool, optional
+            Expanded names and pairs, e.g. ("x", ("y", "z")). Pairs include
+            both single cuts. True samples every single cut. Off by default.
+        derivative_frame : {"auto", "aligned", "fixed", "relaxed", "reference"}, optional
+            Auto selects aligned matrices for EC baths and fixed otherwise.
+            For aligned matrices, to_geometry must include all bath
+            coordinates unless expansion_modes supplies the displacements
+            in bohr per unit coordinate from the center geometry.
+            ``relaxed`` explicitly selects
             the effective moving-frame GW/BSE model; its transverse kinetic
             connections are neglected by the Q-independent-link expansion.
+            ``reference`` selects physical-overlap reference alignment of the
+            complete GW/TDA singles space, including both alignment derivatives;
+            each sampled point supplies its own fixed local reference frame.
         nuclear_kinetic_mpo : MPO, optional
             Nuclear kinetic-energy operator over the reordered DVR coordinates.
             When supplied, CGLDR uses the LDR overlap-projected kinetic
@@ -1834,11 +2014,34 @@ class CGLDR:
             does not require Torch; the Torch backend is reserved for explicit
             tensor/autodiff workflows.
 
+        site_layout : {"separate", "composite"}, optional
+            The optional ``composite`` combines ``(electronic, *sampled)``
+            into the first MPS site, followed by one site per expanded coordinate. Blocking
+            preserves the supplied coordinate order and electronic overlaps.
+            Split propagation applies separable kinetics as local gates.
+
+        reactive_kinetic : {"direct", "prefix-fft"}, optional
+            Use direct overlaps by default. Select prefix-fft for linked products. PrefixFFT needs composite
+            sites, separable kinetics,
+            sine/Toeplitz sampled DVRs, and split propagation. Prefix condition
+            numbers above 1e8 are rejected; links are never unitarized.
+        sampled_krylov_dim : int, optional
+            Maximum Lanczos basis size (default 32) before time subdivision.
+        sampled_krylov_tol : float, optional
+            Heuristic exponential-action tolerance (default 1e-12).
+
         Raises:
         -------
         ValueError
             If the DVR or electronic partition is invalid.
         """
+        self.basis = "frozen"
+        if bond_dim is not None:
+            if isinstance(bond_dim, (bool, np.bool_)) or not isinstance(bond_dim, (int, np.integer)) or bond_dim < 1:
+                raise ValueError("bond_dim must be a positive integer")
+            if tt_options is not None and "max_rank" in tt_options:
+                raise ValueError("Specify bond_dim or tt_options['max_rank'], not both")
+            tt_options = dict(tt_options or {}, max_rank=int(bond_dim))
         import time
 
         if tt_options is None:
@@ -1857,8 +2060,26 @@ class CGLDR:
                     "tt_options['max_rank'] must be a positive integer or None"
                 )
             tt_options["max_rank"] = int(max_rank)
+        self.bond_dim = max_rank
         if not isinstance(dvr, DVR):
             raise TypeError("dvr must be a pyqed.dvr.DVR")
+        if reaction_coords is not None:
+            if partition is not None:
+                raise ValueError("Specify partition or reaction_coords, not both")
+            if isinstance(reaction_coords, str):
+                raise ValueError("reaction_coords must be a sequence of coordinate names")
+            sampled = tuple(
+                dvr.names[dvr.axis(k)] if isinstance(k, (int, np.integer))
+                and not isinstance(k, (bool, np.bool_)) else k
+                for k in reaction_coords
+            )
+            if not sampled:
+                raise ValueError("reaction_coords must not be empty")
+            expanded = tuple(name for name in dvr.names if name not in sampled)
+            partition = ElectronicPartition(sampled=sampled, expanded=expanded,
+                center=(0.,)*len(expanded) if center is None else center)
+        elif center is not None:
+            raise ValueError("center requires reaction_coords; otherwise set partition.center")
         if not isinstance(partition, ElectronicPartition):
             raise TypeError("partition must be an ElectronicPartition")
         backend = str(backend).lower()
@@ -1894,6 +2115,17 @@ class CGLDR:
         self.expanded_axes = expanded_axes
         self.sampled_names = partition.sampled
         self.expanded_names = partition.expanded
+        self.coord = coord = dvr.coord
+        if coord is not None:
+            from .coord import NormalModes
+            if not isinstance(coord, NormalModes):
+                raise TypeError("CGLDR requires dvr.coord to be NormalModes or None")
+            if to_geometry is not None or expansion_modes is not None:
+                raise ValueError("dvr.coord supplies both to_geometry and expansion_modes")
+            coord.indices(dvr.names)
+            to_geometry = coord.cartesian
+            if self.nexpanded:
+                expansion_modes = coord.modes[coord.indices(self.expanded_names)]
         self.reorder_indices = list(sampled_axes + expanded_axes)
         self.inverse_reorder_indices = [0] * self.original_ndim
         for new_idx, original_idx in enumerate(self.reorder_indices):
@@ -1910,12 +2142,51 @@ class CGLDR:
         self.mass = tuple(dvr.mass[index] for index in self.reorder_indices)
         self.state_ids = state_ids
         self.nstates = len(state_ids)
-        self.nsite = self.dr + self.dnr + 1
+        if site_layout not in {"separate", "composite"}:
+            raise ValueError("site_layout must be 'separate' or 'composite'")
+        self.site_layout = site_layout
+        if reactive_kinetic not in {"direct", "prefix-fft"}:
+            raise ValueError("reactive_kinetic must be 'direct' or 'prefix-fft'")
+        if reactive_kinetic == "prefix-fft" and (site_layout != "composite" or not self.dr):
+            raise ValueError("PrefixFFT requires a composite site with sampled coordinates")
+        if int(sampled_krylov_dim) != sampled_krylov_dim or sampled_krylov_dim < 2:
+            raise ValueError("sampled_krylov_dim must be an integer >= 2")
+        if not np.isfinite(sampled_krylov_tol) or sampled_krylov_tol <= 0:
+            raise ValueError("sampled_krylov_tol must be finite and positive")
+        self.reactive_kinetic = reactive_kinetic
+        self.sampled_krylov_dim = int(sampled_krylov_dim)
+        self.sampled_krylov_tol = float(sampled_krylov_tol)
         self.tt_options = tt_options
+        self.potential_options = {"max_rank": None, "rtol": 1e-12}
+        self.potential_options.update({} if potential_options is None else potential_options)
+        if set(self.potential_options) != {"max_rank", "rtol"}:
+            raise ValueError("potential_options accepts max_rank and rtol")
+        cap = self.potential_options["max_rank"]
+        if cap is not None and (not isinstance(cap, (int, np.integer)) or cap < 1):
+            raise ValueError("potential max_rank must be a positive integer or None")
+        tol = self.potential_options["rtol"]
+        if not np.isfinite(tol) or tol < 0:
+            raise ValueError("potential rtol must be finite and nonnegative")
         self.backend = backend
         self.solver = solver
-        if derivative_frame not in ("fixed", "relaxed"):
-            raise ValueError("derivative_frame must be 'fixed' or 'relaxed'")
+        from ._aligned_bath import cut_axes
+        self.anharmonic = cut_axes(anharmonic, self.expanded_names)
+        if derivative_frame == "auto":
+            aligned = callable(getattr(solver, "aligned_hamiltonian", None))
+            derivative_frame = "aligned" if self.nexpanded and (aligned or self.anharmonic) else "fixed"
+        if derivative_frame not in ("fixed", "relaxed", "reference", "aligned"):
+            raise ValueError("Unknown CGLDR derivative_frame")
+        if self.anharmonic and derivative_frame != "aligned":
+            raise ValueError("Anharmonic sampling requires derivative_frame='aligned'")
+        if (alignment_step is None and derivative_frame == "aligned"
+                and solver is not None
+                and (expansion_modes is None or not getattr(solver, "supports_aligned_derivatives", False))):
+            alignment_step = 0.01
+        if alignment_step is not None:
+            if not np.isfinite(alignment_step) or alignment_step <= 0:
+                raise ValueError("alignment_step must be finite and positive")
+            alignment_step = float(alignment_step)
+        self.alignment_step = alignment_step
         self.derivative_frame = derivative_frame
         self.to_geometry = to_geometry
         self.expansion_modes = (
@@ -1981,13 +2252,20 @@ class CGLDR:
         self.coordinate_expectations = None
         self.coordinate_variances = None
         self.times = None
+        self.sample_steps = None
         self.steps = None
         self.initial_time = 0.0
         self.time_unit = "au"
 
         self.x = tuple(np.asarray(axis.x) for axis in self.axes)
         self.nx = tuple(len(x) for x in self.x)
-        self.dims = [self.nstates, *self.nx]
+        self.sampled_shape = (self.nstates, *self.nx[:self.dr])
+        self.sampled_site_dims = (
+            (int(np.prod(self.sampled_shape)),)
+            if site_layout == "composite" else self.sampled_shape
+        )
+        self.dims = [*self.sampled_site_dims, *self.nx[self.dr:]]
+        self.nsite = len(self.dims)
         self.dx = tuple(
             dvr.dx[index] for index in self.reorder_indices
         )
@@ -2005,6 +2283,9 @@ class CGLDR:
         self.hamiltonian_mpo = None
         self.kinetic_propagator = None
         self.half_kinetic_propagator = None
+        self.sampled_kinetic_operator = None
+        self.sampled_kinetic_propagator = None
+        self.half_sampled_kinetic_propagator = None
         self.e0 = None
         self.surface_propagator = None
         self.half_surface_propagator = None
@@ -2027,11 +2308,140 @@ class CGLDR:
         if nuclear_kinetic_mpo is not None:
             self.set_nuclear_kinetic_mpo(nuclear_kinetic_mpo)
 
+    def pack_sampled(self, state):
+        """Fuse electronic/sample sites exactly; retain the outgoing bath bond.
+
+        The first physical index is C-ordered ``(electronic, *sampled)``.
+        No SVD or truncation is performed. Uses algebraic MPS blocking as
+        reviewed by Schollwoeck, Ann. Phys. 326, 96 (2011),
+        doi:10.1016/j.aop.2010.09.012. Coordinate order is supplied by the
+        electronic partition, not selected by this operation.
+        """
+        if not isinstance(state, MPS) or state.bc != "finite":
+            raise TypeError("state must be a finite MPS")
+        composite_dims = [int(np.prod(self.sampled_shape)), *self.nx[self.dr:]]
+        if state.dims == composite_dims:
+            return state.to_order(MPS.STANDARD_LABELS)
+        if state.dims != [self.nstates, *self.nx]:
+            raise ValueError("state dimensions do not match the CGLDR coordinate grid")
+        packed = state.to_order(MPS.STANDARD_LABELS)
+        for _ in range(self.dr):
+            merged = np.asarray(packed.merge_bond(0))
+            left, first, second, right = merged.shape
+            packed = MPS([
+                merged.reshape(left, first * second, right),
+                *[core.copy() for core in packed.factors[2:]],
+            ])
+        return packed
+
+    def unpack_sampled(self, state):
+        """Unpack the first composite site by exact TT-SVD, preserving scale.
+
+        Only the first site is decomposed; expanded-mode cores are copied.
+        All singular values are retained (up to roundoff), following
+        Oseledets, SIAM J. Sci. Comput. 33, 2295 (2011), doi:10.1137/090752286.
+        """
+        if not isinstance(state, MPS) or state.bc != "finite":
+            raise TypeError("state must be a finite MPS")
+        if state.dims == [self.nstates, *self.nx]:
+            return state.to_order(MPS.STANDARD_LABELS)
+        composite_dims = [int(np.prod(self.sampled_shape)), *self.nx[self.dr:]]
+        if state.dims != composite_dims:
+            raise ValueError("state dimensions do not match the composite CGLDR grid")
+        state = state.to_order(MPS.STANDARD_LABELS)
+        first = np.asarray(state.factors[0])
+        block = first.reshape(*self.sampled_shape, first.shape[-1])
+        cores = decompose(block, rank=block.size)
+        last = np.tensordot(cores[-2], cores[-1], axes=(-1, 0))[..., 0]
+        return MPS([*cores[:-2], last, *[core.copy() for core in state.factors[1:]]])
+
+    @property
+    def _local_kinetic(self):
+        return self.site_layout == "composite" and self.nuclear_kinetic_mpo is None
+
+    def _build_sampled_prefix_fft(self):
+        """Use raw nearest-neighbor overlaps for axis-wise linked transport."""
+        from .kinetic import PrefixFFT, PrefixFFTND
+
+        shape = self.nx[:self.dr]
+        descriptors = []
+        for axis in self.axes[:self.dr]:
+            descriptor = getattr(axis, "kinetic_descriptor", None)
+            descriptor = descriptor or getattr(axis, "kinetic_toeplitz", None)
+            if descriptor is None:
+                raise ValueError("PrefixFFT requires a sine or Toeplitz sampled DVR")
+            descriptors.append(descriptor())
+        links = {}
+        for axis in range(self.dr):
+            for point in np.ndindex(*shape):
+                if point[axis] == shape[axis] - 1:
+                    continue
+                neighbor = list(point)
+                neighbor[axis] += 1
+                index = (slice(None), slice(None)) + tuple(
+                    value for pair in zip(point, neighbor) for value in pair
+                )
+                links[axis, point] = _as_numpy(self.A[index]).copy()
+        if self.dr == 1:
+            return PrefixFFT(descriptors[0], links, max_condition=1e8)
+        return PrefixFFTND(descriptors, shape, links, max_condition=1e8,
+                           non_toeplitz="error")
+
+    def apply_kinetic(self, state, *, half_step=False):
+        """Apply local kinetic evolution without a kinetic MPO.
+
+        ``prefix-fft`` uses raw linked products and a Lanczos exponential
+        action, adapted from Saad, SIAM J. Numer. Anal. 29, 209 (1992),
+        doi:10.1137/0729014. Its convergence estimate is heuristic. Linked
+        products need not equal direct overlaps in a truncated electronic
+        space. Bath-bond columns are evolved together without normalization.
+        """
+        if not self._local_kinetic:
+            raise ValueError("Local kinetic gates require the composite separable layout")
+        if self._propagator_time_step is None:
+            raise RuntimeError("Call build_propagator before applying kinetic gates")
+        if not isinstance(state, MPS) or state.dims != self.dims:
+            raise ValueError("state dimensions must match the composite layout")
+        first = np.asarray(state._get_std_B(0))
+        if self.reactive_kinetic == "prefix-fft":
+            from pyqed.mps.tdvp import _lanczos_expm_apply
+
+            values = np.moveaxis(first.reshape(*self.sampled_shape, first.shape[-1]), 0, self.dr)
+            dt = self._propagator_time_step * (0.5 if half_step else 1.0)
+            values = _lanczos_expm_apply(
+                values, values.shape, self.sampled_kinetic_operator.apply, dt,
+                krylov_dim=self.sampled_krylov_dim, tol=self.sampled_krylov_tol,
+            )
+            first = np.moveaxis(values, self.dr, 0).reshape(first.shape)
+        else:
+            gate = (self.half_sampled_kinetic_propagator if half_step
+                    else self.sampled_kinetic_propagator)
+            first = gate @ first
+        expanded = self.exp2T if half_step else self.expT
+        return MPS([first, *[
+            operator @ np.asarray(state._get_std_B(site))
+            for site, operator in enumerate(expanded, start=1)
+        ]])
+
+    def _composite_split_step(self, state, dt):
+        phases = np.exp(-0.5j * dt * _as_numpy(self.e0).reshape(-1))
+        factors = [np.asarray(state._get_std_B(i)).copy() for i in range(state.L)]
+        factors[0] = factors[0] * phases[None, :, None]
+        state = self.apply_kinetic(MPS(factors), half_step=True)
+        state = _matmul(self.coarse_hamiltonian_propagator, state,
+                        self.tt_options["max_rank"])
+        state = self.apply_kinetic(state, half_step=True)
+        state.factors[0] = np.asarray(state.factors[0]) * phases[None, :, None]
+        return state
+
     def _invalidate_propagators(self):
         self.coarse_hamiltonian_propagator = None
         self.hamiltonian_mpo = None
         self.kinetic_propagator = None
         self.half_kinetic_propagator = None
+        self.sampled_kinetic_operator = None
+        self.sampled_kinetic_propagator = None
+        self.half_sampled_kinetic_propagator = None
         self.surface_propagator = None
         self.half_surface_propagator = None
         self.expT = None
@@ -2045,6 +2455,8 @@ class CGLDR:
 
     def set_nuclear_kinetic_mpo(self, mpo):
         """Attach a nuclear kinetic-energy MPO over the reordered DVR axes."""
+        if self.reactive_kinetic == "prefix-fft":
+            raise ValueError("PrefixFFT requires separable nuclear kinetic energy")
         if not isinstance(mpo, MPO):
             raise TypeError("nuclear_kinetic_mpo must be a pyqed.mps.mps.MPO")
         dims = tuple(int(dim) for dim in mpo.dims)
@@ -2061,7 +2473,7 @@ class CGLDR:
         return self
 
     def prepare_electronic_data(self, *, force=False):
-        """Prepare analytic local derivatives in the selected electronic frame.
+        """Prepare local derivatives and optional aligned bath cuts.
 
         Default fixed-state data exclude orbital response. Explicit relaxed
         data use a moving effective electronic frame with Q-independent links.
@@ -2076,12 +2488,30 @@ class CGLDR:
                 source_path = self.electronic_cache
         if source_path is not None:
             data = CGLDRElectronicData.from_npz(source_path)
+            if self.coord is not None and data.metadata.get("normal_modes") != self._mode_settings():
+                raise ValueError("Cached normal modes differ. Regenerate with force=True")
+            cached = data.metadata.get("link_method", "exact")
+            if self.reactive_kinetic == "direct" and cached != "exact":
+                raise ValueError(
+                    "Direct CGLDR requires an exact link method. Supply an exact "
+                    "cache or regenerate with a solver and force=True."
+                )
+            if self.solver is not None and cached != self._link_method():
+                raise ValueError("Cached link method differs. Regenerate with force=True")
             if self.nexpanded and data.metadata.get("derivative_frame") != self.derivative_frame:
                 raise ValueError(
                     f"Automatic CGLDR caches require derivative_frame='{self.derivative_frame}'. "
                     "Regenerate with prepare_electronic_data(force=True); "
                     "old or unspecified derivative frames cannot be reused automatically."
                 )
+            if self.nexpanded and self.derivative_frame == "aligned":
+                expected = self._alignment_settings()
+                if self.solver is None and self.alignment_step is None:
+                    # A cache-only reader can use either source unless a step was requested.
+                    expected.pop("alignment_step")
+                    expected.pop("derivative_source")
+                if any(data.metadata.get(key) != value for key, value in expected.items()):
+                    raise ValueError("Cached aligned bath settings differ. Regenerate with force=True")
             return self.set_electronic_data(data)
 
         if self.solver is None:
@@ -2094,7 +2524,11 @@ class CGLDR:
                 "Automatic electronic calculations require "
                 "to_geometry(coordinates)."
             )
-        if self.nexpanded and self.expansion_modes is None:
+        aligned = self.nexpanded and self.derivative_frame == "aligned"
+        analytical = aligned and self.alignment_step is None
+        if aligned and not callable(getattr(self.solver, "aligned_hamiltonian", None)):
+            raise TypeError("Aligned CGLDR requires a solver providing aligned_hamiltonian()")
+        if self.nexpanded and not aligned and self.expansion_modes is None:
             raise NotImplementedError(
                 "Expanded internal coordinates are not supported. Provide "
                 "linear Cartesian expansion_modes, or attach precomputed "
@@ -2110,6 +2544,8 @@ class CGLDR:
 
         grid_shape = tuple(self.nx[:self.dr])
         reference_objects = np.empty(grid_shape, dtype=object)
+        residuals = {}
+        alignment = []
         energies = np.empty((*grid_shape, self.nstates), dtype=float)
         if self.dnr:
             gradients = np.empty(
@@ -2131,16 +2567,41 @@ class CGLDR:
                 self.x[axis][index[axis]] for axis in range(self.dr)
             ] + list(self.partition.center)
             original = self._reorder_coords_to_original(reordered)
-            point_energies, point_object = self._electronic_point(original)
+            center_geometry = self.to_geometry(self.dvr.values(original))
+            derivatives = None
+            if analytical:
+                point_object, f, g = solver.aligned_derivatives(
+                    center_geometry, self.expansion_modes, self.state_ids)
+                point_energies = point_object.energies[list(self.state_ids)]
+                derivatives = f, g
+            else:
+                point_energies, point_object = self._electronic_point(center_geometry)
             energies[index] = point_energies
             reference_objects[index] = point_object
-            if self.dnr:
+            if aligned:
+                from ._aligned_bath import aligned_bath
+                geometry = self._bath_geometry(original, center_geometry)
+                f, g, tables, diagnostics = aligned_bath(
+                    solver, point_object, point_energies, self.state_ids, geometry,
+                    self.q_diff, self.anharmonic, self.alignment_step, derivatives=derivatives)
+                gradients[index], hessians[index] = f, g
+                alignment.append(diagnostics)
+                for axes, table in tables.items():
+                    if axes not in residuals:
+                        residuals[axes] = np.empty((*grid_shape, *table.shape), complex)
+                    residuals[axes][index] = table
+            elif self.dnr:
                 gradient, hessian = self._electronic_derivatives(point_object)
                 gradients[index] = gradient
                 hessians[index] = hessian
 
         ngrid = int(np.prod(grid_shape))
         flat_objects = reference_objects.reshape(ngrid)
+        # Consecutive flat indices can straddle a row boundary.
+        neighbors = set()
+        if self._link_method() != "exact":
+            from .overlap import layout
+            neighbors = {(i, j) for _, _, i, j in layout(grid_shape)[2]}
         overlap_blocks = np.empty(
             (ngrid, self.nstates, ngrid, self.nstates),
             dtype=complex,
@@ -2151,6 +2612,7 @@ class CGLDR:
                 overlap = self._electronic_overlap(
                     flat_objects[bra],
                     flat_objects[ket],
+                    neighbor=(bra, ket) in neighbors,
                 )
                 overlap_blocks[bra, :, ket, :] = overlap
                 overlap_blocks[ket, :, bra, :] = overlap.conj().T
@@ -2161,23 +2623,26 @@ class CGLDR:
             self.nstates,
         )
 
-        if self.dnr:
-            data = CGLDRElectronicData(
-                energies=energies,
-                overlaps=overlaps,
-                hamiltonian_gradients=gradients,
-                hamiltonian_hessians=hessians,
-                reactive_grids=tuple(self.x[:self.dr]),
-                metadata=self._electronic_metadata(),
-            )
-        else:
-            data = CGLDRElectronicData(
-                energies=energies,
-                overlaps=overlaps,
-                reactive_grids=tuple(self.x[:self.dr]),
-                metadata=self._electronic_metadata(),
-            )
-
+        metadata = self._electronic_metadata()
+        if self.coord is not None:
+            metadata["normal_modes"] = self._mode_settings()
+            metadata["harmonic_frequencies"] = self._mode_frequencies()
+        potential = None
+        if aligned:
+            metadata.update(self._alignment_settings(), alignment=alignment)
+            if residuals:
+                from ._aligned_bath import corrected_potential
+                potential = corrected_potential(energies, gradients, hessians, self.q_diff, residuals)
+        data = CGLDRElectronicData(
+            energies=energies,
+            overlaps=overlaps,
+            hamiltonian_gradients=gradients if self.dnr else None,
+            hamiltonian_hessians=hessians if self.dnr else None,
+            reactive_grids=self.x[:self.dr],
+            expanded_grids=self.x[self.dr:] if aligned else None,
+            separable_hamiltonian=potential,
+            metadata=metadata,
+        )
         self.set_electronic_data(data)
         if self.electronic_cache is not None:
             self.electronic_cache.parent.mkdir(parents=True, exist_ok=True)
@@ -2190,9 +2655,58 @@ class CGLDR:
             raise RuntimeError("No electronic data have been prepared.")
         self.electronic_data.to_npz(filename)
 
+    def _link_method(self):
+        if self.reactive_kinetic == "prefix-fft" and callable(getattr(self.solver, "link", None)):
+            return getattr(self.solver, "link_method", "exact")
+        return "exact"
+
+    def _mode_frequencies(self):
+        indices = self.coord.indices(self.dvr.names)
+        return dict(zip(self.dvr.names, self.coord.frequencies[indices].tolist()))
+
+    def _mode_settings(self):
+        indices = self.coord.indices(self.dvr.names)
+        return dict(origin=self.coord.origin.tolist(), labels=list(self.dvr.names),
+                    modes=self.coord.modes[indices].tolist(),
+                    frequencies=self.coord.frequencies[indices].tolist())
+
+    def _alignment_settings(self):
+        settings = dict(alignment_step=self.alignment_step,
+                        derivative_source=("analytic_ec_response" if self.alignment_step is None
+                                           else "aligned_central_differences"),
+                        anharmonic=[list(group) for group in self.anharmonic],
+                        state_ids=list(self.state_ids), expansion_center=list(self.partition.center),
+                        sampled_coordinates=list(self.sampled_names),
+                        expanded_coordinates=list(self.expanded_names))
+        if self.solver is not None:
+            provider = getattr(self.solver, "method", None)
+            if self.alignment_step is None and hasattr(provider, "derivative_source"):
+                settings["derivative_source"] = provider.derivative_source
+                settings["operator_step"] = provider.step
+            settings["ec_model_id"] = getattr(self.solver, "_model_id", None)
+            settings["expansion_modes"] = (None if self.expansion_modes is None
+                                           else self.expansion_modes.tolist())
+        return settings
+
+    def _bath_geometry(self, center, xyz):
+        if self.expansion_modes is None:
+            def geometry(delta):
+                coords = np.array(center, dtype=float)
+                coords[list(self.expanded_axes)] += delta
+                return self.to_geometry(self.dvr.values(coords))
+            return geometry
+        if hasattr(xyz, "atom_coords"):
+            xyz = xyz.atom_coords()
+        xyz = np.asarray(xyz, dtype=float)
+        modes = self.expansion_modes.reshape(self.dnr, -1, 3)
+        if xyz.shape != modes.shape[1:]:
+            raise ValueError("Aligned expansion_modes require matching Cartesian coordinates in bohr")
+        return lambda delta: xyz + np.einsum("k,kij->ij", delta, modes)
+
     def _electronic_metadata(self):
         return {
             "solver": type(self.solver).__name__,
+            "link_method": self._link_method(),
             "sampled_coordinates": list(self.partition.sampled),
             "expanded_coordinates": list(self.partition.expanded),
             "expansion_center": list(self.partition.center),
@@ -2240,8 +2754,7 @@ class CGLDR:
             np.moveaxis(second, (-2, -1), (0, 1)),
         )
 
-    def _electronic_point(self, coordinates):
-        geometry = self.to_geometry(self.dvr.values(coordinates))
+    def _electronic_point(self, geometry):
         solver = self._active_electronic_solver
 
         if hasattr(solver, "point"):
@@ -2280,7 +2793,7 @@ class CGLDR:
             )
         return point_energies[np.asarray(self.state_ids)], point_object
 
-    def _electronic_overlap(self, left, right):
+    def _electronic_overlap(self, left, right, *, neighbor=False):
         solvers = (
             getattr(self, "_active_electronic_solver", None),
             self.solver,
@@ -2288,8 +2801,8 @@ class CGLDR:
         value = None
         for solver in solvers:
             if solver is not None:
-                overlap_method = getattr(solver, "overlap", None)
-                if overlap_method is not None:
+                overlap_method = getattr(solver, "link" if neighbor else "overlap", None)
+                if callable(overlap_method):
                     value = overlap_method(left, right)
                     break
         if value is None and hasattr(left, "wavefunction_overlap"):
@@ -2311,6 +2824,78 @@ class CGLDR:
                 f"Electronic overlap shape {value.shape} cannot supply {expected}"
             )
         return value[np.ix_(self.state_ids, self.state_ids)]
+
+    def initial_state(self, state=0, *, frame="adiabatic", vibration=0):
+        """Prepare a normalized reference harmonic-ground product packet.
+
+        state is a zero-based retained electronic index. frame='diabatic'
+        requires CGLDRElectronicData.diabatic_frames[..., diabatic, local], mapping local
+        electronic coefficients to a common diabatic frame. Only vibration=0
+        is supported. Hermite axes use their reference harmonic_state;
+        other axes use dvr.coord or named frequencies in data.metadata[
+        'harmonic_frequencies'] (atomic units), and use sampled Gaussians.
+        Optional named 'harmonic_centers' default to zero. This prepares a
+        reference product, not the interacting vibronic ground state.
+        Only the reaction/electronic tensor is materialized, never the bath
+        product. Returned sites follow the solver's coordinate order/layout.
+        """
+        if isinstance(state, (bool, np.bool_)) or not isinstance(state, (int, np.integer)) or not 0 <= state < self.nstates:
+            raise ValueError("state must index a retained electronic state")
+        if frame not in ("adiabatic", "diabatic"):
+            raise ValueError("frame must be 'adiabatic' or 'diabatic'")
+        if not isinstance(vibration, (int, np.integer)) or vibration != 0:
+            raise ValueError("Only vibration=0 (reference harmonic ground) is supported")
+        if frame == "diabatic" and getattr(self, "electronic_data", None) is None:
+            if self.electronic_cache is None:
+                raise ValueError("Diabatic preparation requires data.diabatic_frames")
+            self.prepare_electronic_data()
+        packets = self._harmonic_packets()
+        shape = tuple(self.nx[:self.dr])
+        if frame == "diabatic":
+            frames = self.electronic_data.diabatic_frames
+            if frames is None:
+                raise ValueError("Diabatic preparation requires data.diabatic_frames")
+            head = np.moveaxis(np.asarray(frames, dtype=complex)[..., state, :].conj(), -1, 0).copy()
+        else:
+            head = np.zeros((self.nstates, *shape), complex)
+            head[state] = 1.
+        for k, packet in enumerate(packets[:self.dr]):
+            broadcast = [1]*(self.dr+1)
+            broadcast[k+1] = len(packet)
+            head *= packet.reshape(broadcast)
+        if self.site_layout == "composite":
+            cores = [head.reshape(1, -1, 1)]
+        else:
+            cores = list(decompose(head, rank=head.size))
+        cores.extend(packet[None, :, None] for packet in packets[self.dr:])
+        return MPS(cores)
+
+    def _harmonic_packets(self):
+        from pyqed.mps.mps import gaussian_state
+        data = getattr(self, "electronic_data", None)
+        if data is None and self.coord is None:
+            raise ValueError("Attach electronic data before preparing an initial state")
+        metadata = {} if data is None else data.metadata
+        frequencies = (self._mode_frequencies() if self.coord is not None
+                       else metadata.get("harmonic_frequencies", {}))
+        centers = metadata.get("harmonic_centers", {})
+        packets = []
+        for name, axis in zip(self.coordinate_names, self.axes):
+            if hasattr(axis, "harmonic_state"):
+                if name in centers and centers[name] != axis.center:
+                    raise ValueError("Hermite harmonic center must match the primitive reference")
+                if name in frequencies and not np.isclose(frequencies[name], axis.omega, rtol=1e-12, atol=0):
+                    raise ValueError("Hermite harmonic frequency must match the primitive reference")
+                packets.append(np.asarray(axis.harmonic_state(0), dtype=complex))
+            else:
+                omega = frequencies.get(name)
+                if omega is None or not np.isfinite(omega) or omega <= 0:
+                    raise ValueError(f"Provide a positive harmonic_frequencies entry for {name}")
+                width = 1 / np.sqrt(axis.mass * omega)
+                packet = gaussian_state([axis.x], state=0, nstates=1,
+                    width=width, center=centers.get(name, 0.))
+                packets.append(packet.factors[1][0, :, 0])
+        return packets
 
     def set_electronic_data(self, data, *, tolerance=1e-7):
         """Attach validated ab initio energies, overlaps, and derivatives.
@@ -2335,6 +2920,15 @@ class CGLDR:
         grid_shape = tuple(self.nx[:self.dr])
         energies = np.asarray(data.energies)
         expected_energies = (*grid_shape, self.nstates)
+        if data.diabatic_frames is not None:
+            frames = np.asarray(data.diabatic_frames)
+            if (frames.shape != (*grid_shape, self.nstates, self.nstates)
+                    or not np.isfinite(frames).all()):
+                raise ValueError("diabatic_frames must have shape (*grid, nstates, nstates) and be finite")
+            gram = np.einsum('...ia,...ib->...ab', frames.conj(), frames)
+            if not np.allclose(gram, np.eye(self.nstates), atol=tolerance, rtol=0):
+                raise ValueError("diabatic_frames must be unitary")
+
         if energies.shape != expected_energies:
             raise ValueError(
                 f"energies shape {energies.shape} != {expected_energies}"
@@ -2614,10 +3208,9 @@ class CGLDR:
                         )
                     )
         else:
-            for term in range(separable_operators.shape[-3]):
-                expansion.append(self._local_grid_operator(
-                    separable_operators[..., term, :, :]
-                ))
+            # Store one block per reaction point, avoiding a dense grid
+            # identity for every coefficient of every anharmonic cut.
+            expansion = list(np.moveaxis(separable_operators, -3, 0))
 
         overlap_permutation = [self.dr, 2 * self.dr + 1]
         for axis in range(self.dr):
@@ -2918,7 +3511,7 @@ class CGLDR:
         sampled_shape = tuple(self.npts[:self.dr])
         sampled_size = int(np.prod(sampled_shape))
         identities = [np.eye(size) for size in sampled_shape]
-        sampled_kinetic = np.zeros(
+        reactive_kinetic = np.zeros(
             (sampled_size, sampled_size),
             dtype=np.complex128,
         )
@@ -2931,7 +3524,7 @@ class CGLDR:
             term = factors[0]
             for factor in factors[1:]:
                 term = np.kron(term, factor)
-            sampled_kinetic += term
+            reactive_kinetic += term
 
         overlap = _as_numpy(self.A)
         grouped_order = [
@@ -2941,7 +3534,7 @@ class CGLDR:
             *(3 + 2 * axis for axis in range(self.dr)),
         ]
         overlap = overlap.transpose(grouped_order)
-        projected = overlap * sampled_kinetic.reshape(
+        projected = overlap * reactive_kinetic.reshape(
             (*sampled_shape, *sampled_shape)
         )[None, None, ...]
 
@@ -2964,25 +3557,9 @@ class CGLDR:
         from scipy.linalg import expm
 
         projected, reactive_dims = self._sampled_kinetic_hamiltonian()
-        nsites = len(reactive_dims)
         reactive_propagator = expm(-1j * dt * projected)
-
-        operator_tensor = reactive_propagator.reshape(
-            *reactive_dims,
-            *reactive_dims,
-        )
-        paired_order = [
-            index
-            for site in range(nsites)
-            for index in (site, nsites + site)
-        ]
-        fused_operator = operator_tensor.transpose(paired_order).reshape(
-            *(dim**2 for dim in reactive_dims)
-        )
-        mpo = _dense_to_mpo(
-            fused_operator,
-            reactive_dims,
-            self.tt_options["max_rank"],
+        mpo = _dense_matrix_to_mpo(
+            reactive_propagator, self.sampled_site_dims, self.tt_options["max_rank"]
         )
 
         for i in range(self.dnr):
@@ -3001,7 +3578,7 @@ class CGLDR:
             return self._build_projected_nuclear_kinetic_mpo()
 
         projected, reactive_dims = self._sampled_kinetic_hamiltonian()
-        kinetic = _dense_matrix_to_mpo(projected, reactive_dims, max_rank)
+        kinetic = _dense_matrix_to_mpo(projected, self.sampled_site_dims, max_rank)
         for npoints in self.npts[self.dr:]:
             kinetic = _append_mpo_site(
                 kinetic,
@@ -3010,21 +3587,22 @@ class CGLDR:
                 ),
             )
 
-        for axis in range(self.dnr):
-            factors = [
-                np.eye(dim, dtype=np.complex128).reshape(1, 1, dim, dim)
-                for dim in self.dims
-            ]
-            site = 1 + self.dr + axis
-            npoints = self.npts[self.dr + axis]
-            factors[site] = np.asarray(
-                self.axes[self.dr + axis].t(),
-                dtype=np.complex128,
-            ).reshape(1, 1, npoints, npoints)
-            kinetic = kinetic + MPO(factors)
+        if self.dnr:
+            kinetic = kinetic + self._build_transverse_kinetic_mpo()
+        return kinetic
 
-        if max_rank is not None and max(_mpo_ranks(kinetic)) > max_rank:
-            kinetic = kinetic.compress(max_rank)
+    def _build_transverse_kinetic_mpo(self):
+        """Exact bond-two bare local kinetic sum, with spectator identities."""
+        from pyqed.mps.mpo import local_sum_mpo
+
+        kinetic = local_sum_mpo([
+            np.asarray(axis.t(), dtype=np.complex128)
+            for axis in self.axes[self.dr:]
+        ])
+        for dim in reversed(self.sampled_site_dims):
+            kinetic = _prepend_mpo_site(
+                kinetic, np.eye(dim).reshape(1, 1, dim, dim)
+            )
         return kinetic
 
     def _build_overlap_projection_mpo(self):
@@ -3045,18 +3623,34 @@ class CGLDR:
             raise ValueError(
                 f"electronic overlap tensor shape {overlap.shape} != {expected}"
             )
-        fused = overlap.reshape(
-            self.nstates**2,
-            *(size**2 for size in self.nx[:self.dr]),
-        )
+        order = [0, *(2 + 2 * axis for axis in range(self.dr)),
+                 1, *(3 + 2 * axis for axis in range(self.dr))]
+        size = int(np.prod(self.sampled_shape))
+        matrix = overlap.transpose(order).reshape(size, size)
+        projection = _dense_matrix_to_mpo(matrix, self.sampled_site_dims, max_rank)
         for size in self.nx[self.dr:]:
-            fused = fused[..., None] * np.ones(size**2, dtype=np.complex128)
-        return _dense_to_mpo(fused, self.dims, max_rank)
+            projection = _append_mpo_site(
+                projection,
+                np.ones((1, 1, size, size), dtype=np.complex128),
+            )
+        return projection
 
     def _build_projected_nuclear_kinetic_mpo(self):
         """Build ``T_ab <phi_i(a_s)|phi_j(b_s)>`` as an MPO."""
         if self.nuclear_kinetic_mpo is None:
             raise RuntimeError("No nuclear kinetic MPO has been attached.")
+        if self.site_layout == "composite" and self.dr:
+            from pyqed.ldr.kinetic import blocked_reactive_mpo
+
+            order = [*(2 + 2 * axis for axis in range(self.dr)),
+                     *(3 + 2 * axis for axis in range(self.dr)), 0, 1]
+            size = int(np.prod(self.nx[:self.dr]))
+            overlaps = _as_numpy(self.A).transpose(order).reshape(
+                size, size, self.nstates, self.nstates
+            )
+            return blocked_reactive_mpo(
+                self.nuclear_kinetic_mpo, overlaps, nreactive=self.dr
+            )
         if self.overlap_projection_mpo is None:
             self.overlap_projection_mpo = self._build_overlap_projection_mpo()
 
@@ -3173,12 +3767,12 @@ class CGLDR:
             self.tt_options["max_rank"],
         )
 
-    def _build_kinetic_matrices(self, dt=1):
+    def _build_kinetic_matrices(self, dt=1, *, expanded_only=False):
         """Build kinetic energy propagators"""
         T = []
 
-        for d in range(self.ndim):
-            axis = self.axes[d]
+        axes = self.axes[self.dr:] if expanded_only else self.axes
+        for axis in axes:
             if hasattr(axis, "expT"):
                 T_d = np.asarray(axis.expT(dt))
             else:
@@ -3193,17 +3787,17 @@ class CGLDR:
 
     def _reactive_matrix_mpo(self, matrix):
         """Factor an electronic/sample-grid operator into an MPO."""
-        permute_order = [0, 1]
-        for axis in range(self.dr):
-            permute_order.extend((2 + axis, 2 + self.dr + axis))
-        reshaped = _as_numpy(matrix).transpose(permute_order).reshape(
-            self.nstates**2,
-            *(self.npts[axis] ** 2 for axis in range(self.dr)),
-        )
-        return _dense_to_mpo(
-            reshaped,
-            [self.nstates, *self.npts[:self.dr]],
-            self.tt_options["max_rank"],
+        if self.dr and matrix.ndim == self.dr + 2:
+            return _local_matrix_mpo(
+                matrix, self.tt_options["max_rank"],
+                sampled_ndim=self.dr if self.site_layout == "composite" else 0,
+            )
+        order = [0, *range(2, 2 + self.dr),
+                 1, *range(2 + self.dr, 2 + 2 * self.dr)]
+        size = int(np.prod(self.sampled_shape))
+        return _dense_matrix_to_mpo(
+            _as_numpy(matrix).transpose(order).reshape(size, size),
+            self.sampled_site_dims, self.tt_options["max_rank"],
         )
 
     def _embed_reactive_term(self, reactive, coordinate_factors):
@@ -3301,13 +3895,29 @@ class CGLDR:
 
     def build_hamiltonian(self):
         """Build and cache the full Hermitian CGLDR Hamiltonian MPO."""
+        if self.reactive_kinetic == "prefix-fft":
+            raise ValueError("PrefixFFT currently supports split propagation only")
         if self.H_matrices is None:
             self.prepare_electronic_data()
         if self.hamiltonian_mpo is not None:
             return self.hamiltonian_mpo
 
         max_rank = self.tt_options["max_rank"]
-        surface = _diagonal_mpo(_as_numpy(self.e0), max_rank)
+        hamiltonian = self._build_kinetic_hamiltonian_mpo()
+        hamiltonian = hamiltonian + self._build_potential_hamiltonian_mpo()
+        if max_rank is not None and max(_mpo_ranks(hamiltonian)) > max_rank:
+            hamiltonian = hamiltonian.compress(max_rank)
+        self.hamiltonian_mpo = hamiltonian
+        return hamiltonian
+
+    def _build_potential_hamiltonian_mpo(self):
+        """Surface plus coarse potential, without constructing kinetic energy."""
+        if self.H_matrices is None:
+            self.prepare_electronic_data()
+        max_rank = self.tt_options["max_rank"]
+        surface = _diagonal_mpo(
+            _as_numpy(self.e0).reshape(self.sampled_site_dims), max_rank
+        )
         for npoints in self.npts[self.dr:]:
             surface = _append_mpo_site(
                 surface,
@@ -3315,13 +3925,7 @@ class CGLDR:
                     1, 1, npoints, npoints
                 ),
             )
-        hamiltonian = self._build_kinetic_hamiltonian_mpo()
-        hamiltonian = hamiltonian + surface
-        hamiltonian = hamiltonian + self._build_coarse_hamiltonian_mpo()
-        if max_rank is not None and max(_mpo_ranks(hamiltonian)) > max_rank:
-            hamiltonian = hamiltonian.compress(max_rank)
-        self.hamiltonian_mpo = hamiltonian
-        return hamiltonian
+        return surface + self._build_coarse_hamiltonian_mpo()
 
     def _build_coarse_hamiltonian_propagator(self, dt):
         """Build a Strang-split coarse Born-Oppenheimer propagator."""
@@ -3341,7 +3945,7 @@ class CGLDR:
                     f"Expected {nterms} separable operators; "
                     f"got {len(self.H_matrices)}"
                 )
-            local_elements = self.nstates**2 * int(np.prod(self.npts))
+            local_elements = self.nstates**2 * math.prod(map(int, self.npts))
             if local_elements <= 2_000_000:
                 sampled_shape = tuple(self.npts[:self.dr])
                 field = np.zeros(
@@ -3388,29 +3992,16 @@ class CGLDR:
                     eigenvectors.conj(),
                     optimize=True,
                 )
-                result = _local_matrix_mpo(propagator, max_rank)
+                result = _local_matrix_mpo(
+                    propagator, self.potential_options["max_rank"],
+                    sampled_ndim=self.dr if self.site_layout == "composite" else 0,
+                    diagonal_storage=self.nuclear_kinetic_mpo is None and np.isreal(dt),
+                    rtol=self.potential_options["rtol"],
+                )
                 print(f'Shape of HBO MPO: {_tensor_train_shapes(result)}')
                 return result
 
-            matrices = []
-            for matrix in self.H_matrices:
-                permute_order = [0, 1]
-                for axis in range(self.dr):
-                    permute_order.extend(
-                        (2 + axis, 2 + self.dr + axis)
-                    )
-                reshaped = _as_numpy(matrix).transpose(permute_order).reshape(
-                    self.nstates**2,
-                    *[
-                        self.npts[axis] ** 2
-                        for axis in range(self.dr)
-                    ],
-                )
-                matrices.append(_dense_to_mpo(
-                    reshaped,
-                    [self.nstates, *self.npts[:self.dr]],
-                    max_rank,
-                ))
+            matrices = [self._reactive_matrix_mpo(matrix) for matrix in self.H_matrices]
 
             hamiltonian = None
             for term, matrix in enumerate(matrices):
@@ -3454,7 +4045,7 @@ class CGLDR:
                 f'expected total ({ntotal}).')
 
         local_elements = (
-            self.nstates**2 * int(np.prod(self.npts))
+            self.nstates**2 * math.prod(map(int, self.npts))
         )
         if (
             self.dnr
@@ -3518,31 +4109,19 @@ class CGLDR:
                 eigenvectors.conj(),
                 optimize=True,
             )
-            result = _local_matrix_mpo(propagator, max_rank)
+            result = _local_matrix_mpo(
+                propagator, self.potential_options["max_rank"],
+                sampled_ndim=self.dr if self.site_layout == "composite" else 0,
+                diagonal_storage=self.nuclear_kinetic_mpo is None and np.isreal(dt),
+                rtol=self.potential_options["rtol"],
+            )
             print(f'Shape of HBO MPO: {_tensor_train_shapes(result)}')
             return result
 
         coarse_terms = []
         with _optional_torch_no_grad():
             if self.H_matrices:
-                matrices = []
-                for matrix in self.H_matrices:
-                    HBO0 = _as_numpy(matrix)
-
-                    permute_order = [0, 1]
-                    for d in range(self.dr):
-                        permute_order.append(2 + d)
-                        permute_order.append(2 + self.dr + d)
-
-                    HBO0 = HBO0.transpose(permute_order)
-                    HBO_reshaped = HBO0.reshape(self.nstates * self.nstates,
-                                                *[self.npts[i] * self.npts[i] for i in range(
-                                                    self.dr)])
-                    matrices.append(_dense_to_mpo(
-                        HBO_reshaped,
-                        [self.nstates, *self.npts[:self.dr]],
-                        max_rank,
-                    ))
+                matrices = [self._reactive_matrix_mpo(matrix) for matrix in self.H_matrices]
 
             for i in range(self.dnr):
                 nq = self.npts[self.dr + i]
@@ -3591,12 +4170,12 @@ class CGLDR:
                     order=10,
                     max_rank=max_rank,
                 )
-                reactive_cores = propagator.factors[:self.dr + 1]
+                reactive_cores = propagator.factors[:len(self.sampled_site_dims)]
                 full_chain_cores = list(reactive_cores)
 
                 if kind == "single":
                     coordinate = coordinates
-                    q_core = propagator.factors[self.dr + 1]
+                    q_core = propagator.factors[len(self.sampled_site_dims)]
                     connecting_rank = _mpo_ranks(propagator)[-2]
                     for k in range(self.dnr):
                         if k == coordinate:
@@ -3611,11 +4190,11 @@ class CGLDR:
                             ))
                 else:
                     a, b = coordinates
-                    q_a_core = propagator.factors[self.dr + 1]
-                    q_b_core = propagator.factors[self.dr + 2]
+                    q_a_core = propagator.factors[len(self.sampled_site_dims)]
+                    q_b_core = propagator.factors[len(self.sampled_site_dims) + 1]
                     ranks = _mpo_ranks(propagator)
-                    rank_before_a = ranks[self.dr + 1]
-                    rank_before_b = ranks[self.dr + 2]
+                    rank_before_a = ranks[len(self.sampled_site_dims)]
+                    rank_before_b = ranks[len(self.sampled_site_dims) + 1]
                     for k in range(self.dnr):
                         if k == a:
                             full_chain_cores.append(q_a_core)
@@ -3636,7 +4215,7 @@ class CGLDR:
                             ))
                 return MPO(full_chain_cores)
 
-            HBO = _identity_mpo([self.nstates, *self.npts])
+            HBO = _identity_mpo(self.dims)
             if coarse_terms:
                 half_steps = [
                     exponentiate_and_embed(term, 0.5 * dt)
@@ -3669,16 +4248,36 @@ class CGLDR:
         if self.coarse_hamiltonian_propagator is None:
             print('Building coarse Hamiltonian MPO...')
             self.surface_propagator = _diagonal_mpo(
-                np.exp(-1j * dt * _as_numpy(self.e0)),
+                np.exp(-1j * dt * _as_numpy(self.e0)).reshape(self.sampled_site_dims),
                 max_rank,
             )
             self.half_surface_propagator = _diagonal_mpo(
-                np.exp(-0.5j * dt * _as_numpy(self.e0)),
+                np.exp(-0.5j * dt * _as_numpy(self.e0)).reshape(self.sampled_site_dims),
                 max_rank,
             )
+            for npoints in self.npts[self.dr:]:
+                identity = np.eye(npoints).reshape(1, 1, npoints, npoints)
+                self.surface_propagator = _append_mpo_site(self.surface_propagator, identity)
+                self.half_surface_propagator = _append_mpo_site(self.half_surface_propagator, identity)
             self.coarse_hamiltonian_propagator = (
                 self._build_coarse_hamiltonian_propagator(dt)
             )
+
+        if self._local_kinetic:
+            if self.reactive_kinetic == "prefix-fft":
+                if self.sampled_kinetic_operator is None:
+                    self.sampled_kinetic_operator = self._build_sampled_prefix_fft()
+            elif self.sampled_kinetic_propagator is None:
+                from scipy.linalg import expm
+
+                kinetic, _ = self._sampled_kinetic_hamiltonian()
+                self.sampled_kinetic_propagator = expm(-1j * dt * kinetic)
+                self.half_sampled_kinetic_propagator = expm(-0.5j * dt * kinetic)
+            if self.expT is None:
+                self.expT = self._build_kinetic_matrices(dt, expanded_only=True)
+                self.exp2T = self._build_kinetic_matrices(0.5 * dt, expanded_only=True)
+            self._propagator_time_step = dt
+            return
 
         if self.nuclear_kinetic_mpo is None:
             if self.expT is None:
@@ -3723,14 +4322,22 @@ class CGLDR:
 
     def thermal_doubling(self, *, time_step=0.5, squarings=10):
         """Build an imaginary-time propagator and repeatedly square it."""
+        if self.reactive_kinetic == "prefix-fft":
+            raise ValueError("Thermal doubling requires explicit kinetic gates")
         if squarings < 0:
             raise ValueError("squarings must be non-negative")
 
         self.build_propagator(1j * time_step)
+        half_kinetic = self.half_kinetic_propagator
+        if self._local_kinetic:
+            half_kinetic = MPO([
+                gate.reshape(1, 1, len(gate), len(gate))
+                for gate in [self.half_sampled_kinetic_propagator, *self.exp2T]
+            ])
         max_rank = self.tt_options["max_rank"]
         propagator = _matmul(
             self.half_surface_propagator,
-            self.half_kinetic_propagator,
+            half_kinetic,
             max_rank,
         )
         propagator = _matmul(
@@ -3745,7 +4352,7 @@ class CGLDR:
         )
         propagator = _matmul(
             propagator,
-            self.half_kinetic_propagator,
+            half_kinetic,
             max_rank,
         )
 
@@ -3769,7 +4376,7 @@ class CGLDR:
         steps=6000,
         output_every=40,
         save_data=True,
-        integrator="hybrid",
+        integrator=None,
         tdvp_options=None,
         tdvp_warmup_steps=5,
     ):
@@ -3779,7 +4386,9 @@ class CGLDR:
         Parameters
         ----------
         initial_state : MPS
-            Initial wavefunction
+            Initial wavefunction. The composite layout accepts either separate
+            electronic/coordinate sites or an already packed first site.
+            Recorded states retain the selected layout.
         time_step : float
             Time step
         steps : int
@@ -3788,9 +4397,11 @@ class CGLDR:
             Output frequency
         save_data : bool
             Whether to save intermediate data
-        integrator : {"split", "tdvp", "tdvp2", "hybrid"}
-            Strang-split MPO propagation, one-/two-site TDVP, or two-site
-            bond growth followed by one-site TDVP.
+        integrator : {"split", "tdvp", "tdvp2", "hybrid"}, optional
+            Defaults to hybrid for direct overlaps and split for prefix-fft.
+            Symmetric split propagation, one-/two-site TDVP, or two-site
+            bond growth followed by one-site TDVP. The composite separable
+            split path uses local kinetic gates and a potential MPO.
         tdvp_options : dict, optional
             Extra :class:`pyqed.mps.tdvp.TDVPEngine` options. The CGLDR
             ``max_rank`` is always used as the maximum MPS bond dimension.
@@ -3802,8 +4413,15 @@ class CGLDR:
         CGLDR
             This solver with the recorded states attached.
         """
+        dt, interval = time_step, output_every
         if not isinstance(initial_state, MPS):
             raise TypeError("initial_state must be a pyqed.mps.mps.MPS")
+        if self.site_layout == "composite":
+            initial_state = self.pack_sampled(initial_state)
+        elif initial_state.dims != self.dims:
+            raise ValueError("initial_state dimensions do not match CGLDR sites")
+        if integrator is None:
+            integrator = "split" if self.reactive_kinetic == "prefix-fft" else "hybrid"
         integrator_key = str(integrator).lower().replace("_", "-")
         aliases = {
             "split": "split",
@@ -3821,6 +4439,8 @@ class CGLDR:
                 "integrator must be 'split', 'tdvp', 'tdvp2', or 'hybrid'"
             )
         integrator_key = aliases[integrator_key]
+        if self.reactive_kinetic == "prefix-fft" and integrator_key != "split":
+            raise ValueError("PrefixFFT currently supports split propagation only")
         if tdvp_warmup_steps < 0:
             raise ValueError("tdvp_warmup_steps must be non-negative")
         self.integrator = integrator_key
@@ -3828,26 +4448,35 @@ class CGLDR:
         tdvp_engines = {}
         if integrator_key == "split":
             print('Building propagator...')
-            self.build_propagator(time_step)
-            self.split_step_left = _matmul(
-                self.half_surface_propagator,
-                self.half_kinetic_propagator,
-                max_rank,
-            )
-            self.split_step_right = _matmul(
-                self.half_kinetic_propagator,
-                self.half_surface_propagator,
-                max_rank,
-            )
-            output_files = {
-                "coarse_hamiltonian_propagator.pkl": (
-                    self.coarse_hamiltonian_propagator
-                ),
-                "kinetic_propagator.pkl": self.kinetic_propagator,
-                "half_kinetic_propagator.pkl": self.half_kinetic_propagator,
-                "split_step_left.pkl": self.split_step_left,
-                "split_step_right.pkl": self.split_step_right,
-            }
+            self.build_propagator(dt)
+            if self._local_kinetic:
+                output_files = {
+                    "coarse_hamiltonian_propagator.pkl": self.coarse_hamiltonian_propagator,
+                    "sampled_kinetic_operator.pkl": self.sampled_kinetic_operator,
+                    "sampled_kinetic_propagator.pkl": self.sampled_kinetic_propagator,
+                    "half_sampled_kinetic_propagator.pkl": self.half_sampled_kinetic_propagator,
+                    "expanded_kinetic_propagators.pkl": (self.expT, self.exp2T),
+                }
+            else:
+                self.split_step_left = _matmul(
+                    self.half_surface_propagator,
+                    self.half_kinetic_propagator,
+                    max_rank,
+                )
+                self.split_step_right = _matmul(
+                    self.half_kinetic_propagator,
+                    self.half_surface_propagator,
+                    max_rank,
+                )
+                output_files = {
+                    "coarse_hamiltonian_propagator.pkl": (
+                        self.coarse_hamiltonian_propagator
+                    ),
+                    "kinetic_propagator.pkl": self.kinetic_propagator,
+                    "half_kinetic_propagator.pkl": self.half_kinetic_propagator,
+                    "split_step_left.pkl": self.split_step_left,
+                    "split_step_right.pkl": self.split_step_right,
+                }
         else:
             from pyqed.mps.tdvp import TDVPEngine
 
@@ -3880,7 +4509,7 @@ class CGLDR:
 
 
         print('Starting time evolution...')
-        self.time_step = time_step
+        self.time_step = dt
         self.steps = steps
         clear_memory()
 
@@ -3891,7 +4520,7 @@ class CGLDR:
 
         # Check for checkpoint file
         checkpoint_file = os.path.join(self.output_folder, 'evolution_checkpoint.pkl')
-        cycle_step_counts = _cycle_step_counts(steps, output_every)
+        cycle_step_counts = _cycle_step_counts(steps, interval)
         total_cycles = len(cycle_step_counts)
 
         if save_data and os.path.exists(checkpoint_file):
@@ -3902,6 +4531,10 @@ class CGLDR:
                 raise ValueError(
                     "Checkpoint integrator does not match this run"
                 )
+            if checkpoint.get("site_layout", "separate") != self.site_layout:
+                raise ValueError("Checkpoint site layout does not match this run")
+            if checkpoint.get("reactive_kinetic", "direct") != self.reactive_kinetic:
+                raise ValueError("Checkpoint sampled kinetic model does not match this run")
             states = checkpoint["states"]
             state = checkpoint["state"]
             start_cycle = checkpoint["cycle"]
@@ -3929,17 +4562,20 @@ class CGLDR:
                 for local_step in range(steps_this_cycle):
                     if integrator_key == "split":
                         step_integrator = "split"
-                        state = _matmul(
-                            self.split_step_right, state, max_rank
-                        )
-                        state = _matmul(
-                            self.coarse_hamiltonian_propagator,
-                            state,
-                            max_rank,
-                        )
-                        state = _matmul(
-                            self.split_step_left, state, max_rank
-                        )
+                        if self._local_kinetic:
+                            state = self._composite_split_step(state, dt)
+                        else:
+                            state = _matmul(
+                                self.split_step_right, state, max_rank
+                            )
+                            state = _matmul(
+                                self.coarse_hamiltonian_propagator,
+                                state,
+                                max_rank,
+                            )
+                            state = _matmul(
+                                self.split_step_left, state, max_rank
+                            )
                         tdvp_truncation_errors.append(0.0)
                     else:
                         step_integrator = integrator_key
@@ -3951,7 +4587,7 @@ class CGLDR:
                             )
                         state, info = tdvp_engines[step_integrator].step(
                             state,
-                            time_step,
+                            dt,
                             normalize=True,
                             return_info=True,
                         )
@@ -3962,7 +4598,7 @@ class CGLDR:
 
                     # Log progress
                     if local_step == 0 or local_step == steps_this_cycle - 1:
-                        step_num = cycle * output_every + local_step
+                        step_num = cycle * interval + local_step
                         print(
                             f"Step {step_num}, tensor shapes: "
                             f"{_tensor_train_shapes(state)}"
@@ -3979,6 +4615,8 @@ class CGLDR:
                             "state": state.copy(),
                             "cycle": cycle + 1,
                             "integrator": integrator_key,
+                            "site_layout": self.site_layout,
+                            "reactive_kinetic": self.reactive_kinetic,
                             "tdvp_truncation_errors": tdvp_truncation_errors,
                             "integrator_history": integrator_history,
                             "bond_dimensions": bond_dimensions,
@@ -3987,7 +4625,8 @@ class CGLDR:
                             pickle.dump(checkpoint, f)
                         print(f"Checkpoint saved at cycle {cycle}")
 
-                clear_memory()
+            # Arrays are reference counted; per-output forced GC adds a pause
+            # without releasing the deliberately retained trajectory states.
 
             # Final state
             if total_cycles:
@@ -4002,7 +4641,7 @@ class CGLDR:
 
         # Save final results
         if save_data:
-            final_time = time_step * steps
+            final_time = dt * steps
             with open(
                 os.path.join(self.output_folder, f"state_time_{final_time}.pkl"),
                 "wb",
@@ -4012,15 +4651,26 @@ class CGLDR:
                 pickle.dump(states, f)
 
         self.states = states
+        self.sample_steps = np.concatenate(([0], np.cumsum(cycle_step_counts, dtype=int)))
         self.tdvp_truncation_errors = np.asarray(
             tdvp_truncation_errors, dtype=float
         )
-        self.integrator_history = np.asarray(integrator_history, dtype="U5")
+        self.integrator_history = np.asarray(integrator_history, dtype="U16")
         self.bond_dimensions = np.asarray(bond_dimensions, dtype=int)
 
 
         print('Time evolution complete')
         return self
+
+    def sample_times(self, *, femtoseconds=False):
+        """Return actual saved-state times, including a final partial cycle."""
+        sample_steps = getattr(self, "sample_steps", None)
+        if sample_steps is None:
+            if self.states is None or len(self.states) != 1:
+                raise RuntimeError("Run the dynamics before requesting sample times.")
+            sample_steps = np.array([0])
+        scale = au2fs if femtoseconds else 1.0
+        return (self.initial_time + self.time_step * sample_steps) * scale
 
     def compute_populations(self, *, plot=False, femtoseconds=True):
         """Compute electronic-state populations from the recorded MPS states."""
@@ -4030,7 +4680,10 @@ class CGLDR:
         populations = np.zeros((len(self.states), self.nstates))
         for sample, state in enumerate(self.states):
             canonical = state.copy().right_canonicalize()
-            electronic_core = canonical.factors[0]
+            electronic_core = np.asarray(canonical._get_std_B(0))
+            electronic_core = electronic_core.reshape(
+                electronic_core.shape[0], self.nstates, -1
+            )
             total_norm = np.linalg.norm(electronic_core) ** 2
             for electronic_state in range(self.nstates):
                 state_norm = np.linalg.norm(
@@ -4038,48 +4691,18 @@ class CGLDR:
                 ) ** 2
                 populations[sample, electronic_state] = state_norm / total_norm
 
-        time_scale = au2fs if femtoseconds else 1.0
         self.populations = populations
-        self.times = np.linspace(
-            self.initial_time,
-            self.initial_time + self.time_step * self.steps,
-            len(self.states),
-        ) * time_scale
+        self.times = self.sample_times(femtoseconds=femtoseconds)
         self.time_unit = "fs" if femtoseconds else "au"
 
         if plot:
             self.plot_populations()
         return populations
 
-    @staticmethod
-    def _dense_state_array(state):
-        """Contract a dense finite MPS to an array over its physical sites."""
-        if not isinstance(state, MPS):
-            raise TypeError("state must be a pyqed.mps.mps.MPS")
-        first = state._get_std_B(0)
-        if hasattr(first, "qns"):
-            raise NotImplementedError(
-                "Coordinate expectations are currently implemented for dense "
-                "MPS tensors."
-            )
-        dense = np.asarray(first)[0]
-        for site in range(1, state.L):
-            tensor = state._get_std_B(site)
-            if hasattr(tensor, "qns"):
-                raise NotImplementedError(
-                    "Coordinate expectations are currently implemented for "
-                    "dense MPS tensors."
-                )
-            dense = np.tensordot(
-                dense,
-                np.asarray(tensor),
-                axes=([-1], [0]),
-            )
-        return np.asarray(dense[..., 0])
-
     def compute_coordinate_expectations(self, *, femtoseconds=True):
         """Compute nuclear-coordinate means and variances from recorded states.
 
+        Uses bond-one observable MPOs without expanding the MPS wavefunction.
         The returned arrays have shape ``(nsamples, ndim)`` in the solver's
         reordered coordinate order, i.e. ``self.coordinate_names``.
         """
@@ -4088,30 +4711,36 @@ class CGLDR:
 
         means = np.zeros((len(self.states), self.ndim), dtype=float)
         variances = np.zeros_like(means)
-        axes_to_sum = tuple(range(self.ndim + 1))
         for sample, state in enumerate(self.states):
-            amplitude = self._dense_state_array(state)
-            probability = np.abs(amplitude) ** 2
-            norm = float(np.sum(probability))
-            if norm <= 0.0:
-                raise ValueError("Cannot compute expectations for a zero state.")
+            norm = float(np.real(state.norm_squared()))
+            if not np.isfinite(norm) or norm <= 0.0:
+                raise ValueError("Cannot compute expectations for a zero or nonfinite state.")
             for axis, grid in enumerate(self.x):
-                marginal = np.sum(
-                    probability,
-                    axis=tuple(a for a in axes_to_sum if a != axis + 1),
+                operator = _identity_mpo(state.dims)
+                site = axis + 1
+                if getattr(self, "site_layout", "separate") == "composite":
+                    if axis < self.dr:
+                        shape = [1] * len(self.sampled_shape)
+                        shape[axis + 1] = len(grid)
+                        grid = np.broadcast_to(
+                            grid.reshape(shape), self.sampled_shape
+                        ).reshape(-1)
+                        site = 0
+                    else:
+                        site = 1 + axis - self.dr
+                operator.factors[site] = np.diag(grid).reshape(
+                    1, 1, len(grid), len(grid)
                 )
-                mean = float(np.sum(marginal * grid) / norm)
+                mean = float(np.real(state.expectation(operator)) / norm)
                 means[sample, axis] = mean
+                operator.factors[site] = np.diag((grid - mean) ** 2).reshape(
+                    1, 1, len(grid), len(grid)
+                )
                 variances[sample, axis] = float(
-                    np.sum(marginal * (grid - mean) ** 2) / norm
+                    np.real(state.expectation(operator)) / norm
                 )
 
-        time_scale = au2fs if femtoseconds else 1.0
-        self.times = np.linspace(
-            self.initial_time,
-            self.initial_time + self.time_step * self.steps,
-            len(self.states),
-        ) * time_scale
+        self.times = self.sample_times(femtoseconds=femtoseconds)
         self.time_unit = "fs" if femtoseconds else "au"
         self.coordinate_expectations = means
         self.coordinate_variances = variances

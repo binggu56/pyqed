@@ -12,6 +12,68 @@ from pyqed.mps.mps import MPO
 from . import overlap as overlap_tools
 
 
+def blocked_reactive_mpo(nuclear, overlaps, *, nreactive=2,
+                         max_block_bytes=256 * 1024**2):
+    """Dress a nuclear MPO and fuse its leading reactive axes with electronics.
+
+    ``overlaps[a,b,i,j]`` is the raw electronic overlap between reactive grid
+    points a and b (C-order flattened), independent of transverse coordinates.
+    The first output site is ordered ``(electronic, *reactive)``. Remaining
+    sites retain their order. This is exact finite-basis CGLDR projection,
+    T[a,q;b,r] S[a,b,i,j], without unitary replacement or rank truncation.
+    Nuclear metric/connection and pseudopotential approximations are inherited
+    from ``nuclear``; no new coordinate model is derived here.
+
+    Algebraic blocking follows the MPO representation reviewed by Schollwoeck,
+    Ann. Phys. 326, 96 (2011), doi:10.1016/j.aop.2010.09.012. The overlap
+    projection is the same as CGLDR._build_projected_nuclear_kinetic_mpo, but
+    avoids constructing a separate full-chain overlap MPO. Dense blocked
+    cores are supported, not implicit local actions. The byte limit bounds
+    each core allocation, not total peak memory. This routine does not select
+    a physical vibrational ordering; the caller must establish that ordering.
+    """
+    from pyqed.mps.mps import MPO
+
+    if not isinstance(nuclear, MPO):
+        raise TypeError('nuclear must be an MPO')
+    if not isinstance(nreactive, (int, np.integer)) or not 1 <= nreactive <= nuclear.nsites:
+        raise ValueError('nreactive must select leading nuclear sites')
+    cores = [np.asarray(core) for core in nuclear.factors]
+    if any(c.ndim != 4 or c.shape[2] != c.shape[3] for c in cores):
+        raise ValueError('square rank-four nuclear cores are required')
+    if cores[0].shape[0] != 1 or cores[-1].shape[1] != 1 or any(
+            a.shape[1] != b.shape[0] for a, b in zip(cores, cores[1:])):
+        raise ValueError('invalid nuclear MPO boundary or bond dimensions')
+    size = int(np.prod([c.shape[2] for c in cores[:nreactive]]))
+    overlap = np.asarray(overlaps)
+    if (overlap.ndim != 4 or overlap.shape[:2] != (size, size)
+            or overlap.shape[2] != overlap.shape[3] or overlap.shape[2] < 1):
+        raise ValueError('overlaps must have shape (nreactive_points, nreactive_points, nstates, nstates)')
+    if not np.isfinite(overlap).all():
+        raise ValueError('overlaps must be finite')
+    if not np.allclose(overlap, overlap.transpose(1, 0, 3, 2).conj(), atol=1e-10, rtol=1e-10):
+        raise ValueError('overlaps must obey reverse-link adjoint symmetry')
+    if not np.allclose(overlap[np.arange(size), np.arange(size)],
+                       np.eye(overlap.shape[2]), atol=1e-10, rtol=1e-10):
+        raise ValueError('same-point electronic overlaps must be identity')
+    dtype = np.result_type(overlap, *cores)
+    def check(elements):
+        if elements * np.dtype(dtype).itemsize > max_block_bytes:
+            raise MemoryError('blocked reactive core exceeds max_block_bytes')
+    nstates = overlap.shape[2]
+    check(cores[nreactive-1].shape[1] * (size * nstates)**2)
+    block = cores[0]
+    for core in cores[1:nreactive]:
+        left, _, out, inp = block.shape
+        right, dim = core.shape[1:3]
+        check(left * right * out * inp * dim**2)
+        block = np.einsum('lxab,xrcd->lracbd', block, core).reshape(
+            left, right, out*dim, inp*dim)
+    dressed = np.einsum('lrab,abij->lriajb', block, overlap).reshape(
+        1, block.shape[1], nstates*size, nstates*size)
+    return MPO([dressed, *[c.copy() for c in cores[nreactive:]]])
+
+
 def _entries(kinetic, threshold):
     if threshold < 0.0:
         raise ValueError("threshold must be non-negative")

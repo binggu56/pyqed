@@ -10,6 +10,61 @@ import numpy as np
 from . import _kernels as kernels
 
 
+def continuation_basis(gram, *, tol=1.e-10):
+    """Canonical orthogonalizer for one or more EC snapshot spaces.
+
+    Adapt Frame et al., Phys. Rev. Lett. 121, 032501 (2018),
+    doi:10.1103/PhysRevLett.121.032501. Remove directions below a
+    relative Gram eigenvalue threshold. A batch must have uniform
+    retained rank. The cutoff does not control training-space error.
+    """
+    gram = np.asarray(gram)
+    if (not 0 < tol < 1 or gram.ndim < 2 or gram.shape[-1] != gram.shape[-2]
+            or not gram.size or not np.isfinite(gram).all()
+            or not np.allclose(gram, gram.conj().swapaxes(-1, -2), atol=1.e-9, rtol=0)):
+        raise ValueError("Need finite Hermitian metrics and a relative cutoff in (0,1)")
+    w, v = np.linalg.eigh(gram)
+    cut = tol*w[..., -1:]
+    ranks = (w > cut).sum(axis=-1)
+    rank = int(ranks.flat[0])
+    if np.any(w < -cut) or not rank or np.any(ranks != rank):
+        raise ValueError("Local metrics must be positive semidefinite with equal nonzero rank")
+    return v[..., -rank:] / np.sqrt(w[..., None, -rank:])
+
+
+def check_active_space(reference, current, *, orbital_floor=0.8, state_floor=0.8):
+    """Gate local derivative reuse using raw orbital and selected-state overlaps.
+
+    Frames must describe the same atom ordering and body-frame convention.
+    Thresholds are heuristic sampling guards, not dynamical leakage bounds.
+    A rejection calls for closer geometry sampling or active-space review;
+    neither rotating selected states nor unitarizing links repairs it.
+    The first anchor must be validated separately by the caller.
+    """
+    if not (0 < orbital_floor <= 1 and 0 < state_floor <= 1):
+        raise ValueError('Overlap floors must lie in (0, 1]')
+    if (reference.ncore, reference.ncas) != (current.ncore, current.ncas):
+        raise ValueError('Active-space partitions differ')
+    n, a = reference.ncore, reference.ncas
+    s = reference.mo_coeff.conj().T @ reference.mol.overlap(current.mol) @ current.mo_coeff
+    singular = lambda block: np.linalg.svd(block, compute_uv=False)
+    core = singular(s[:n, :n])
+    active = singular(s[n:n+a, n:n+a])
+    states = singular(reference.overlap(current))
+    values = dict(inactive=core, active=active, states=states,
+                  inactive_active=singular(s[:n, n:n+a]),
+                  active_inactive=singular(s[n:n+a, :n]))
+    failed = [key for key, floor in [('inactive', orbital_floor),
+              ('active', orbital_floor), ('states', state_floor)]
+              if not np.all(np.isfinite(values[key])) or
+              (values[key].size and np.min(values[key]) < floor)]
+    if not active.size or not states.size:
+        raise ValueError('Empty active or selected-state space')
+    return dict(accepted=not failed, failed=failed,
+                singular={key: value.tolist() for key, value in values.items()},
+                orbital_floor=orbital_floor, state_floor=state_floor)
+
+
 def _periodic_axes(periodic_axes, ndim):
     axes = tuple(sorted(set(int(axis) for axis in periodic_axes)))
     if any(axis < 0 or axis >= int(ndim) for axis in axes):
@@ -102,6 +157,12 @@ def procrustes(value):
     For a square overlap matrix ``S``, the returned matrices satisfy
     ``S = U @ P``. ``U`` minimizes ``||S - U||_F`` and ``P`` is positive
     semidefinite. Leading batch dimensions are supported.
+
+    For overlap with one fixed reference frame, use ``U.conj().T`` as
+    the local basis rotation. This gauge is independent of any transport
+    path when the overlap is nonsingular (the polar factor is unique).
+    Products of local polar factors instead define a different, generally
+    path-dependent transport gauge. This function does not replace raw links.
     """
 
     value = np.asarray(value, dtype=complex)
@@ -118,6 +179,89 @@ def procrustes(value):
     )
     positive = 0.5 * (positive + positive.swapaxes(-1, -2).conj())
     return rotation, positive, singular_values
+
+
+def _aligned_block(energies, overlap):
+    rotation, _, spectrum = procrustes(overlap)
+    if np.min(spectrum) < 1e-8:
+        raise ValueError("Reference overlap is singular. Choose another anchor or state space.")
+    return (rotation * energies[None, :]) @ rotation.conj().T, spectrum
+
+
+def aligned_derivatives(point, reference, axes, step=1e-3):
+    """Return H0, full matrix F/G in the supplied axis order and diagnostics.
+
+    Fixed-anchor polar alignment after Schönemann (1966),
+    doi:10.1007/BF02289451. Central differences require a smooth isolated
+    group. The polar map cannot restore excluded states.
+    point(q) returns (energies, orthonormal frame in a common Hilbert basis).
+    For molecular wavefunctions replace frame overlaps by cross-geometry
+    wavefunction overlaps, including their changing AO basis.
+    """
+    reference = np.asarray(reference, dtype=float)
+    axes = tuple(axes)
+    if reference.ndim != 1 or not np.isfinite(reference).all():
+        raise ValueError("Supply a finite coordinate vector")
+    if not axes or step <= 0 or not np.isfinite(step):
+        raise ValueError("Supply axes and a positive finite step")
+    if (any(not isinstance(a, (int, np.integer)) or isinstance(a, bool)
+            or not 0 <= a < len(reference) for a in axes) or len(set(axes)) != len(axes)):
+        raise ValueError("axes must be distinct coordinate indices")
+    energy, anchor = point(reference)
+    cache = {tuple(np.zeros(len(axes))): np.diag(energy).astype(complex)}
+    singular = []
+
+    def matrix(displacement):
+        key = tuple(displacement)
+        if key not in cache:
+            q = reference.copy()
+            q[list(axes)] += displacement
+            values, frame = point(q)
+            cache[key], spectrum = _aligned_block(values, anchor.conj().T @ frame)
+            singular.append(spectrum)
+        return cache[key]
+
+    h0, f, g = _matrix_derivatives(matrix, len(axes), step)
+    error = max(np.max(abs(t-t.swapaxes(-1, -2).conj())) for t in (f, g))
+    return h0, f, g, dict(evaluations=len(cache), minimum_overlap_singular_value=float(np.min(singular)),
+                          hermiticity_error=float(error))
+
+
+def _matrix_derivatives(matrix, n, step):
+    """Central first and mixed second derivatives around zero displacement."""
+    directions = step*np.eye(n)
+    h0 = matrix(np.zeros(n))
+    f = np.empty((n, *h0.shape), complex)
+    g = np.empty((n, n, *h0.shape), complex)
+    for a, da in enumerate(directions):
+        plus, minus = matrix(da), matrix(-da)
+        f[a] = (plus-minus)/(2*step)
+        g[a, a] = (plus-2*h0+minus)/step**2
+        for b in range(a):
+            db = directions[b]
+            g[a, b] = g[b, a] = (matrix(da+db)-matrix(da-db)-matrix(-da+db)+matrix(-da-db))/(4*step**2)
+    return h0, f, g
+
+
+def transport_gauge(value, parent):
+    """Return a child's Procrustes gauge and the raw local overlap spectrum.
+
+    This is the local tree-transport step used by ``synchronize_link_gauge``.
+    Only the endpoint gauge is unitary; callers retain the complete raw link.
+    It is a path-dependent alignment, not a globally flat diabatic basis or
+    a state-subspace completeness certificate. See the LDR formulation of
+    Gu, JCTC (2023), doi:10.1021/acs.jctc.3c00560; tree gauge selection here
+    is an implementation choice, not an exact reproduction of that work.
+    """
+    value, parent = np.asarray(value, complex), np.asarray(parent, complex)
+    if value.ndim != 2 or value.shape[0] != value.shape[1] or parent.shape != value.shape:
+        raise ValueError("Require matching square overlap and parent gauge")
+    if not np.all(np.isfinite(value)) or not np.all(np.isfinite(parent)):
+        raise ValueError("Overlap and gauge must be finite")
+    if not np.allclose(parent.conj().T @ parent, np.eye(len(parent)), atol=1e-10, rtol=0):
+        raise ValueError("Parent gauge must be unitary")
+    rotation, _, singular = procrustes(parent.conj().T @ value)
+    return rotation.conj().T, singular
 
 
 def nearest(shape, overlap, *, unitarize=False, periodic_axes=()):

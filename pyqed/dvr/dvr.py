@@ -24,6 +24,7 @@ class DVR:
         mass=None,
         *,
         names=None,
+        coord=None,
     ):
         domains = tuple(tuple(domain) for domain in domains)
         npts = tuple(npts)
@@ -61,6 +62,7 @@ class DVR:
                 masses,
             )
         )
+        self.coord = coord
         self._initialize(
             axes,
             names=names,
@@ -69,9 +71,10 @@ class DVR:
         )
 
     @classmethod
-    def from_axes(cls, axes, *, names=None):
+    def from_axes(cls, axes, *, names=None, coord=None):
         """Build a product representation from existing 1D DVR objects."""
         instance = cls.__new__(cls)
+        instance.coord = coord
         instance._initialize(tuple(axes), names=names)
         return instance
 

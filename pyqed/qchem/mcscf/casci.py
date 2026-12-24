@@ -23,8 +23,7 @@ from opt_einsum import contract
 from pyqed import tensor
 from itertools import combinations
 import itertools
-import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numba import njit
 
 from pyqed.qchem.ci.fci import (
@@ -84,6 +83,22 @@ class _AOBasisFrame:
     _bas_cart: object
     _ao_cart2sph: object
 
+    @classmethod
+    def from_molecule(cls, mol):
+        return cls(
+            _bas=(None if getattr(mol, "_bas", None) is None else copy.deepcopy(mol._bas)),
+            _bas_cart=(
+                None
+                if getattr(mol, "_bas_cart", None) is None
+                else copy.deepcopy(mol._bas_cart)
+            ),
+            _ao_cart2sph=(
+                None
+                if getattr(mol, "_ao_cart2sph", None) is None
+                else np.array(mol._ao_cart2sph, copy=True)
+            ),
+        )
+
     def _cart_basis(self):
         basis = self._bas_cart if self._bas_cart is not None else self._bas
         if basis is None:
@@ -103,35 +118,32 @@ class CASCIFrame:
     mol: _AOBasisFrame
     mo_coeff: np.ndarray
     ci: tuple
-    binary: np.ndarray | FCIStringBasis
+    binary: np.ndarray | FCIStringBasis | None
     ncore: int
     ncas: int
+
+    csf_paths: tuple | None = None
+    multiplicity: int | None = None
+    nelecas_spin: tuple | None = None
+    csf_overlap_memory_mb: float | None = 2048
+
+    @property
+    def ci_basis(self):
+        return "csf" if self.csf_paths is not None else "determinant"
 
     @classmethod
     def from_casci(cls, mc):
         mol = mc.mol
-        basis = _AOBasisFrame(
-            _bas=(None if getattr(mol, "_bas", None) is None else copy.deepcopy(mol._bas)),
-            _bas_cart=(
-                None
-                if getattr(mol, "_bas_cart", None) is None
-                else copy.deepcopy(mol._bas_cart)
-            ),
-            _ao_cart2sph=(
-                None
-                if getattr(mol, "_ao_cart2sph", None) is None
-                else np.array(mol._ao_cart2sph, copy=True)
-            ),
-        )
+        basis = _AOBasisFrame.from_molecule(mol)
         return cls(
             mol=basis,
             mo_coeff=np.array(mc.mo_coeff, copy=True),
             ci=tuple(np.array(state, copy=True) for state in mc.ci),
-            binary=(
-                mc.binary.copy()
-                if isinstance(mc.binary, FCIStringBasis)
-                else np.array(mc.binary, copy=True)
-            ),
+            binary=None if mc.binary is None else mc.binary.copy(),
+            csf_paths=getattr(mc, "csf_paths", None),
+            csf_overlap_memory_mb=getattr(mc, "csf_overlap_memory_mb", 2048),
+            multiplicity=getattr(mc, "multiplicity", None),
+            nelecas_spin=getattr(mc, "nelecas_spin", None),
             ncore=int(mc.ncore),
             ncas=int(mc.ncas),
         )
@@ -141,24 +153,29 @@ class CASCIFrame:
 
     def project_orbitals(self, molecule):
         """Project a restart into new AOs, preserving core/active/virtual blocks."""
-        metric = np.asarray(molecule.overlap)
-        cross = _cross_ao_overlap_matrix(molecule, self.mol)
-        projected = np.linalg.solve(metric, cross @ self.mo_coeff)
-        blocks = []
-        for start, stop in ((0, self.ncore), (self.ncore, self.ncore+self.ncas),
-                            (self.ncore+self.ncas, projected.shape[1])):
-            if start == stop:
-                continue
-            block = projected[:, start:stop].copy()
-            if blocks:
-                previous = np.concatenate(blocks, axis=1)
-                block -= previous @ (previous.conj().T @ metric @ block)
-            gram = block.conj().T @ metric @ block
-            values, vectors = np.linalg.eigh((gram+gram.conj().T)/2)
-            if np.min(values) <= 1e-12:
-                raise ValueError('Nearby orbital projection lost block rank')
-            blocks.append(block @ ((vectors/np.sqrt(values)) @ vectors.conj().T))
-        return np.concatenate(blocks, axis=1)
+        return _project_restart_orbitals(self, molecule)
+
+
+def _project_restart_orbitals(previous, molecule):
+    """Project from a converged solver or saved frame, preserving each orbital block."""
+    metric = np.asarray(molecule.overlap)
+    cross = _cross_ao_overlap_matrix(molecule, previous.mol)
+    projected = np.linalg.solve(metric, cross @ previous.mo_coeff)
+    blocks = []
+    for start, stop in ((0, previous.ncore), (previous.ncore, previous.ncore+previous.ncas),
+                        (previous.ncore+previous.ncas, projected.shape[1])):
+        if start == stop:
+            continue
+        block = projected[:, start:stop].copy()
+        if blocks:
+            preceding = np.concatenate(blocks, axis=1)
+            block -= preceding @ (preceding.conj().T @ metric @ block)
+        gram = block.conj().T @ metric @ block
+        values, vectors = np.linalg.eigh((gram+gram.conj().T)/2)
+        if np.min(values) <= 1e-12:
+            raise ValueError('Nearby orbital projection lost block rank')
+        blocks.append(block @ ((vectors/np.sqrt(values)) @ vectors.conj().T))
+    return np.concatenate(blocks, axis=1)
 
 
 def _cpp_attr(*names):
@@ -392,6 +409,9 @@ def _transform_1e_operator_ao_to_mo(h1e, mo_coeff):
 
 
 def _get_mf_cholesky_factors(mf):
+    thc = getattr(mf, 'thc', None)
+    if thc is not None:
+        return thc.packed_factors()
     eri_factors = getattr(mf, 'eri_factors', None)
     if eri_factors is not None:
         return eri_factors
@@ -803,6 +823,8 @@ class CASCI:
         ms2=None,
         multiplicity=None,
         verbose=0,
+        *,
+        method="direct_ci",
     ):
         r"""
         Exact diagonalization (FCI) on the complete active space (CAS) by FCI or
@@ -820,9 +842,14 @@ class CASCI:
         Parameters
         ----------
         mf : TYPE
-            A DFT/HF object.
-        nstates : TYPE, optional
-            number of excited states. The default is 3.
+            A molecular DFT/HF object or a converged native EwaldRHF
+            reference at Gamma using Ewald ERIs, periodic GDF, or the
+            two-dimensional slab kernel. The
+            periodic path uses real orbitals and omits the SCF-only
+            Madelung exchange shift from the correlated Hamiltonian.
+        method : str, optional
+            Default CI method for solves and geometry scans. Use "csf" with
+            a multiplicity for a spin-adapted basis. Defaults to "direct_ci".
         ncas : TYPE, optional
             DESCRIPTION. The default is None.
         nelecas : TYPE, optional
@@ -867,11 +894,8 @@ class CASCI:
 
         self.ncore = ncore
 
-        if ncas > 10:
-            warnings.warn('Active space with {} orbitals is probably too big.'.format(ncas))
-
         self.nstates = None
-        self.scan_method = 'direct_ci'
+        self.method = method
         self.scan_run_kwargs = {}
         self._direct_solver = None
         self.direct_ci_dense_fallback_ndets = 256
@@ -917,7 +941,9 @@ class CASCI:
         ###
         self.e_tot = None
         self.e_core = None # core energy
-        self.ci = None # CI coefficients
+        self.ci = None  # One coefficient vector per root in ci_basis.
+        self.csf_paths = self._csf_hamiltonian = None
+        self.csf_overlap_memory_mb = 2048
         self.H = None
 
 
@@ -946,6 +972,27 @@ class CASCI:
         # effective CAS Hamiltonian
         self.h1e = None
         self.h2e = None
+
+    @property
+    def ci_basis(self):
+        """Basis indexing each root in ci: 'csf', 'determinant', or None before a solve."""
+        if getattr(self, "ci", None) is None:
+            return None
+        return "csf" if getattr(self, "csf_paths", None) is not None else "determinant"
+
+    def _clear_csf_state(self):
+        if getattr(self, "csf_paths", None) is not None:
+            self._property_operator_cache.clear()
+            self.ci = self.csf_paths = self._csf_hamiltonian = None
+
+    def csf_sigma(self, coefficients):
+        """Apply the electronic Hamiltonian in the CSF basis of the last solve."""
+        if getattr(self, "_csf_hamiltonian", None) is None:
+            raise RuntimeError("Run CASCI with method='csf' before requesting a CSF action")
+        c = np.asarray(coefficients)
+        if c.shape != (len(self.csf_paths),):
+            raise ValueError("Expected one coefficient per CSF")
+        return self._csf_hamiltonian.apply(c)
 
     def _clear_symmetry_metadata(self):
         self.active_symmetry = None
@@ -1128,8 +1175,8 @@ class CASCI:
         nstates=None,
         method=None,
         run_kwargs=None,
-        reuse_ci=False,
-        root_homing=False,
+        reuse_ci=True,
+        root_homing=True,
         root_homing_cushion=2,
         **kwargs,
     ):
@@ -1138,12 +1185,20 @@ class CASCI:
         The scanner reuses the underlying mean-field scanner, then runs a fresh
         CASCI calculation at each geometry. It returns the computed CASCI object
         so downstream LDR code can use energies, overlaps, and density matrices
-        from the same electronic calculation.
+        from the same electronic calculation. By default, subsequent steps use
+        the previous CI roots as guesses and track their order and phases by
+        overlap. Set ``reuse_ci=False`` to disable CI guess reuse or
+        ``root_homing=False`` to keep energy order. Davidson receives projected
+        guesses for the tracked states and any extra candidates from the last
+        solve. SD projection uses exact determinant overlaps (Löwdin,
+        doi:10.1103/PhysRev.97.1474). CSF transport uses adjacent spin-coupled
+        rotations (adapted from Malmqvist, doi:10.1002/qua.560300404).
         """
+        if getattr(self.mol, 'lattice_vectors', None) is not None:
+            raise NotImplementedError("Periodic CASCI geometry scanners are unavailable.")
         options = dict(self.scan_run_kwargs)
         options.update(run_kwargs or {})
         options.update(kwargs)
-        method = self.scan_method if method is None else method
         return CASCIScanner(
             self,
             nstates=nstates,
@@ -1620,7 +1675,7 @@ class CASCI:
         self,
         nstates=1,
         mo_coeff=None,
-        method='direct_ci',
+        method=None,
         ci0=None,
         use_cholesky=None,
         solvent_response=None,
@@ -1628,6 +1683,8 @@ class CASCI:
         spin_root_cushion=None,
         spin_selection_tol=None,
         wfnsym=None,
+        workers=None,
+        csf_action="factorized",
     ):
         """
         Solve the full CI in the active space.
@@ -1649,9 +1706,18 @@ class CASCI:
         method : TYPE, optional
             choose which solver to use.
             'direct_ci' is the default matrix-free direct-CI backend.
+            'csf' targets a total-spin multiplicity using direct CSF generators.
+            It uses deterministic unitary-group products on Shavitt paths
+            (Dobrautz et al., JCP 151, 094104, doi:10.1063/1.5108908). Real
+            restricted orbitals. A finite Abelian wfnsym restricts Davidson
+            vectors and retains all allowed intermediate irreps. csf_action="direct"
+            preassembles generator products for up to 2048 target CSFs. The
+            default "factorized" applies the two generators during iteration.
+            Read the coefficients as ``ci[root]`` in
+            ``csf_paths`` order.
             'ci' is the standard dense CI solver.
             'jw' is the exact diagonalizaion by Jordan-Wigner transformation.
-            The default is 'direct_ci'.
+            Defaults to the method configured on this CASCI object.
 
         TODO: spin
 
@@ -1666,6 +1732,16 @@ class CASCI:
         # print('------------------------------')
         # print("             CASCI              ")
         # print('------------------------------\n')
+        method = self.method if method is None else method
+        if workers is not None:
+            from pyqed.parallel import resolve_workers
+            self.direct_ci_workers = resolve_workers(workers)
+        if str(method).lower() == "csf":
+            from .csf import solve
+            return solve(self, nstates, mo_coeff, ci0, use_cholesky, wfnsym, solvent_response, csf_action)
+        if csf_action != "factorized":
+            raise ValueError("csf_action requires method='csf'")
+        self._clear_csf_state()
         symmetry_info = getattr(self.mol, "symmetry_info", None)
         if (symmetry_info is not None and not symmetry_info.group.abelian
                 and wfnsym is not None):
@@ -1934,6 +2010,35 @@ class CASCI:
     #     raise ValueError("There is no {} solver for CASCI. Use 'ci' or 'jw'".format(method))
         return E, X
 
+    def _active_tdm(self, bra, ket, rank):
+        right = self.ci[ket]
+        left = right if bra == ket else self.ci[bra]
+        return self._transition_density(left, right, rank)
+
+    def _csf_densities(self, left, right, rank):
+        from .csf import density_operators, transition_rdms, two_electron_pairs
+        pair = two_electron_pairs(self.csf_paths, self.ncas, (left, right))
+        if pair is not None:
+            a, b = pair
+            return a.conj() @ b.T, np.einsum('pr,qs->pqrs', a.conj(), b) if rank == 2 else None
+        operators = self._property_operator_cache.get("density_operators")
+        if operators is None:
+            operators = density_operators(self.csf_paths, self.ncas)
+            self._property_operator_cache["density_operators"] = operators
+        return transition_rdms(operators, self.ncas, left, right, rank)
+
+    def _transition_density(self, left, right, rank):
+        if self.ci_basis == "csf":
+            return self._csf_densities(left, right, rank)[rank-1]
+        if rank == 1:
+            return make_tdm1(left, right, self.binary, self.SC1)
+        return make_tdm2(left, right, self.binary, self.SC1, self.SC2)
+
+    def _contract_csf_one_body(self, bra, ket, operators):
+        if np.array_equal(*operators):
+            return np.sum(operators[0] * self._active_tdm(bra, ket, 1))
+        return sum(np.sum(h * d) for h, d in zip(operators, self.make_tdm1s(bra, ket)))
+
     def make_rdm1_contract(self, state_id, h1e=None, representation='ao'):
         r"""
         spin-traced 1e reduced density matrix
@@ -1966,7 +2071,10 @@ class CASCI:
             h1b[ncore:ncas+ncore, ncore:ncas+ncore],
         )
 
-        c_cas = contract_with_rdm1(ci, self.binary, self.SC1, h1e=h1e)
+        if self.ci_basis == "csf":
+            c_cas = self._contract_csf_one_body(state_id, state_id, h1e)
+        else:
+            c_cas = contract_with_rdm1(ci, self.binary, self.SC1, h1e=h1e)
 
         return c_core + c_cas
 
@@ -2005,7 +2113,7 @@ class CASCI:
 
         """
 
-        ci = self.ci[state_id]
+        active = self._active_tdm(state_id, state_id, 1)
         # if representation.lower() == 'ao':
         #     C = self.mf.mo_coeff
         #     h1e = ao2mo(h1e, C)
@@ -2027,12 +2135,12 @@ class CASCI:
         if with_core and not with_vir:
 
             norb = ncas + ncore
-            D = np.zeros((norb, norb), dtype=float)
+            D = np.zeros((norb, norb), dtype=active.dtype)
 
             if ncore > 0: 
                 for i in range(ncore): 
                     D[i, i] = 2
-            D[ncore:ncore+ncas, ncore:ncore+ncas] = make_rdm1(ci, self.binary, self.SC1)
+            D[ncore:ncore+ncas, ncore:ncore+ncas] = active
 
             if representation == "ao":
                 C = np.asarray(self.mf.mo_coeff)[:, :norb]
@@ -2041,18 +2149,18 @@ class CASCI:
 
         if with_core and with_vir:
 
-            D = np.zeros((nmo, nmo), dtype=float)
+            D = np.zeros((nmo, nmo), dtype=active.dtype)
             if ncore > 0: 
                 for i in range(ncore): 
                     D[i, i] = 2
-            D[ncore:ncore+ncas, ncore:ncore+ncas] = make_rdm1(ci, self.binary, self.SC1)
+            D[ncore:ncore+ncas, ncore:ncore+ncas] = active
 
             if representation == "ao":
                 C = np.asarray(self.mf.mo_coeff)
                 return C @ D @ C.conj().T
             return D
         else:
-            D = make_rdm1(ci, self.binary, self.SC1)
+            D = active
             if representation == "ao":
                 C = np.asarray(self.mf.mo_coeff)[:, ncore:ncore+ncas]
                 return C @ D @ C.conj().T
@@ -2073,8 +2181,7 @@ class CASCI:
 
         """
 
-        ci = self.ci[state_id]
-        return make_rdm1s(ci, self.binary, self.SC1)
+        return self.make_tdm1s(state_id, state_id)
 
     def make_rdm2(self, state_id=0, with_core=False, with_vir=False):
         r"""
@@ -2094,10 +2201,10 @@ class CASCI:
         None.
 
         """
-        ci = self.ci[state_id]
+        active = self._active_tdm(state_id, state_id, 2)
 
 
-        if with_core: # we probably never need this!
+        if with_core and self.ncore:
 
             ncore = self.ncore
             ncas = self.ncas
@@ -2105,8 +2212,6 @@ class CASCI:
             nmo = ncore + ncas
 
             D = np.zeros((nmo, nmo, nmo, nmo))
-
-            assert ncore > 0
 
             # cccc block
             I = np.eye(ncore)
@@ -2122,17 +2227,21 @@ class CASCI:
                 D[ncore:ncore+ncas, i, ncore:ncore+ncas, i] = -dm1
 
             D[ncore:ncore+ncas, ncore:ncore+ncas, ncore:ncore+ncas, ncore:ncore+ncas]=\
-                make_rdm2(ci, self.binary, self.SC1, self.SC2)
+                active
 
             return D
 
         else: #active space DM
 
-            return make_rdm2(ci, self.binary, self.SC1, self.SC2)
+            return active
 
 
     def contract_with_rdm2(self, h2e, state_id=0):
 
+        if self.ci_basis == "csf":
+            if h2e.ndim == 4:
+                return .5 * np.sum(h2e * self.make_rdm2(state_id))
+            raise NotImplementedError("Spin-dependent two-body contractions require determinant CI.")
         if h2e.ndim == 4: # spin-free operator
             h2e = np.einsum('IJ, pqrs -> IJpqrs', np.ones((2,2)), h2e)
 
@@ -2170,6 +2279,9 @@ class CASCI:
         Reuse the solver's spin-operator action instead of constructing full
         RDMs. Detached or replaced CI data keep the general RDM reference path.
         """
+        if getattr(self, "_csf_hamiltonian", None) is not None:
+            c = self.ci[state_id]
+            return float(self.target_s2 * np.vdot(c, c).real)
         solver = self._direct_solver
         if (solver is not None and self.ci is solver.ci
                 and self.binary is solver.binary):
@@ -2238,7 +2350,10 @@ class CASCI:
             h1a[ncore:ncas+ncore, ncore:ncas+ncore],
             h1b[ncore:ncas+ncore, ncore:ncas+ncore],
         )
-        c_cas = contract_with_tdm1(self.ci[bra_id], self.ci[ket_id], self.binary, self.SC1, h1e_cas)
+        if self.ci_basis == "csf":
+            c_cas = self._contract_csf_one_body(bra_id, ket_id, h1e_cas)
+        else:
+            c_cas = contract_with_tdm1(self.ci[bra_id], self.ci[ket_id], self.binary, self.SC1, h1e_cas)
 
         return c_cas + c_core
 
@@ -2317,12 +2432,7 @@ class CASCI:
         def contract_one(bra):
             bra = int(bra)
             ket = int(ket_id)
-            tdm1a, tdm1b = make_tdm1s(
-                self.ci[bra],
-                self.ci[ket],
-                self.binary,
-                self.SC1,
-            )
+            tdm1a, tdm1b = self.make_tdm1s(bra, ket)
             value = (
                 np.einsum("xpq,pq->x", dipole_a[:, active, active], tdm1a, optimize=True)
                 + np.einsum("xpq,pq->x", dipole_b[:, active, active], tdm1b, optimize=True)
@@ -2384,9 +2494,7 @@ class CASCI:
                 representation=representation,
             )
 
-        cibra = self.ci[bra_id]
-        ciket = self.ci[ket_id]
-        D_active = make_tdm1(cibra, ciket, self.binary, self.SC1)
+        D_active = self._active_tdm(bra_id, ket_id, 1)
 
         if not with_core and not with_vir:
             if representation == "ao":
@@ -2530,10 +2638,9 @@ class CASCI:
         """
         Spin-resolved one-particle transition density matrices in MO basis.
         """
-        cibra = self.ci[bra_id]
-        ciket = self.ci[ket_id]
-
-        return make_tdm1s(cibra, ciket, self.binary, self.SC1)
+        from .csf import _determinant_reference
+        mc = _determinant_reference(self)
+        return make_tdm1s(mc.ci[bra_id], mc.ci[ket_id], mc.binary, mc.SC1)
 
     def make_tdm1_spin_orbital(self, bra_id, ket_id=0, other=None, order='grouped'):
         """
@@ -2550,14 +2657,12 @@ class CASCI:
         order : {'grouped', 'interleaved'}
             Spin-orbital ordering of the returned matrix.
         """
-        if other is None:
-            other = self
-        _validate_matching_active_spaces(self, other)
+        from .csf import _determinant_reference
+        bra = _determinant_reference(self)
+        ket = bra if other is None or other is self else _determinant_reference(other)
+        _validate_matching_active_spaces(bra, ket)
         return make_tdm1_spin_orbital(
-            self.ci[bra_id],
-            other.ci[ket_id],
-            self.binary,
-            other.binary,
+            bra.ci[bra_id], ket.ci[ket_id], bra.binary, ket.binary,
             order=order,
         )
 
@@ -2647,9 +2752,7 @@ class CASCI:
               p^\dagger_\sigma r^\dagger_\tau s_\tau q_\sigma
               |\Psi_\alpha>
         """
-        cibra = self.ci[bra_id]
-        ciket = self.ci[ket_id]
-        return make_tdm2(cibra, ciket, self.binary, self.SC1, self.SC2)
+        return self._active_tdm(bra_id, ket_id, 2)
 
 
 # def get_SO_matrix(mo_coeff, eri, spin_flip=False, H1=None, H2=None):
@@ -3609,6 +3712,8 @@ def canonicalize(mc, root=0):
     """
     from math import comb
 
+    if getattr(mc, 'ci_basis', None) == 'csf':
+        raise NotImplementedError('Orbital canonicalization requires determinant CI.')
     if getattr(mc, 'ci', None) is None or getattr(mc, 'mo_coeff', None) is None:
         raise ValueError('Run CASCI/CASSCF before canonicalization.')
     if _is_uhf_reference(mc.mo_coeff) or np.iscomplexobj(mc.mo_coeff):
@@ -3662,6 +3767,44 @@ def _string_transform_matrix(orbital_transform, occ_strings, dtype):
     """Induced determinant-space transform for an active-orbital rotation."""
     occ_lists = _occupation_lists(occ_strings)
     return _string_overlap_matrix(orbital_transform, occ_lists, occ_lists, dtype)
+
+
+def _project_sd_roots(frame, spatial, target):
+    """Project CI rows using the alpha and beta exterior powers of the MO map."""
+    dtype = np.result_type(spatial, frame.ci[0])
+    def spin_metric(s):
+        return _spin_active_overlap(s, frame.ncore, frame.ncore, frame.ncas, frame.ncas, dtype)
+    try:
+        if spatial.ndim == 2:
+            da, active_a = spin_metric(spatial)
+            db, active_b = da, active_a
+        else:
+            da, active_a = spin_metric(spatial[0])
+            db, active_b = spin_metric(spatial[1])
+    except np.linalg.LinAlgError:
+        return None  # Full core-inclusive overlaps remain available for homing.
+    alpha, beta = _basis_spin_strings(frame.binary)
+    ta, tb = _basis_spin_strings(target)
+    # Avoid a large dense string product for sparse selected determinant spaces.
+    entries = (len(ta)*len(alpha) + len(tb)*len(beta) + len(ta)*len(beta)
+               + len(alpha)*len(beta) + len(ta)*len(tb) + len(frame.ci)*len(target))
+    limit = frame.csf_overlap_memory_mb
+    if limit is not None and entries*dtype.itemsize > limit*1024**2:
+        return None
+    wa = _string_overlap_matrix(active_a, _occupation_lists(ta), _occupation_lists(alpha), dtype)
+    shared = active_b is active_a and np.array_equal(ta, tb) and np.array_equal(alpha, beta)
+    wb = wa if shared else _string_overlap_matrix(
+        active_b, _occupation_lists(tb), _occupation_lists(beta), dtype)
+    indices = None
+    if not isinstance(target, FCIStringBasis):
+        _, _, ia, ib = _cached_spin_string_basis(target.shape, np.ascontiguousarray(target, dtype=np.int8).tobytes())
+        indices = ia, ib
+    projected = np.empty((len(frame.ci), len(target)), dtype=dtype)
+    for i, row in enumerate(frame.ci):
+        _, _, matrix = _ci_to_spin_string_matrix(row, frame.binary)
+        rotated = (wa @ matrix) @ wb.T
+        projected[i] = (da * db) * (rotated.ravel() if indices is None else rotated[indices])
+    return projected
 
 
 def _biorthogonalize_active_overlap(saa_eff):
@@ -3771,7 +3914,7 @@ def _prepare_biorthogonal_overlap(s, ncore_bra, ncore_ket, ncas_bra, ncas_ket, d
     )
 
 
-def _effective_active_overlap(
+def _spin_active_overlap(
     s,
     ncore_bra,
     ncore_ket,
@@ -3790,7 +3933,89 @@ def _effective_active_overlap(
     _, _, _, inverse = _svd_inverse(scc)
     effective = saa - s[bra_active, :ncore_ket] @ inverse @ s[:ncore_bra, ket_active]
     determinant = scc.item() if scc.shape == (1, 1) else np.linalg.det(scc)
+    return determinant, effective
+
+
+def _effective_active_overlap(s, ncore_bra, ncore_ket, ncas_bra, ncas_ket, dtype):
+    determinant, effective = _spin_active_overlap(s, ncore_bra, ncore_ket, ncas_bra, ncas_ket, dtype)
     return determinant**2, effective
+
+
+def _active_link(bra, ket, s=None):
+    """Factor a finite link with matching partitions and a stable closed core."""
+    nc, n = bra.ncore, bra.ncas
+    if (nc, n) != (ket.ncore, ket.ncas):
+        raise ValueError("Matching core and active sizes required")
+    spatial = np.asarray(mo_overlap(bra, ket, s=s))
+    if spatial.ndim != 2 or min(spatial.shape) < nc+n or not np.all(np.isfinite(spatial)):
+        raise ValueError("Expected a finite restricted MO overlap covering core and active orbitals")
+    if nc and np.linalg.svd(spatial[:nc, :nc], compute_uv=False)[-1] < 1e-9:
+        raise ValueError("Nearly singular core overlap. Use an exact overlap")
+    return _effective_active_overlap(spatial, nc, nc, n, n, np.result_type(spatial, float))
+
+
+def _contract_transition_rdms(d1, d2, one, two):
+    """Contract spin-free transition densities, including the two-body half factor."""
+    return (d1.reshape(*d1.shape[:-2], -1) @ one.ravel()
+            + .5 * (d2.reshape(*d2.shape[:-4], -1) @ two.ravel()))
+
+
+def _second_order_overlap(bra, ket, s=None, *, packed=None):
+    """Expand active minors after exact elimination of the closed core.
+
+    Adapted from the determinant formula of Plasser et al., JCTC 12, 1207
+    (2016), doi:10.1021/acs.jctc.5b01148. The finite active map is I+D.
+    Discard terms with three or more D factors. In the common orthonormal
+    EC frame, packed supplies lower-triangle transition densities and indices.
+    Otherwise the zeroth-order coefficient is the cross-CI inner product.
+    """
+    core, active = _active_link(bra, ket, s)
+    n = bra.ncas
+    d = active - np.eye(n)
+    if packed is not None:
+        d1, d2, triangle, rank = packed
+        terms = np.empty((rank, rank), dtype=np.result_type(d1, d2, d))
+        terms[triangle] = _contract_transition_rdms(d1, d2, d, np.outer(d, d))
+        # A directed link is not Hermitian. Reverse the orbital map as well.
+        rev = d.conj().T
+        terms[triangle[::-1]] = _contract_transition_rdms(d1, d2, rev, np.outer(rev, rev)).conj()
+        return core * (np.eye(rank) + terms)
+
+    csf = getattr(bra, "ci_basis", None) == "csf"
+    if csf != (getattr(ket, "ci_basis", None) == "csf"):
+        raise ValueError("Second-order overlap requires the same CI representation")
+    if csf:
+        from .csf import density_operators, transition_rdms
+        if (bra.nelecas_spin, bra.multiplicity) != (ket.nelecas_spin, ket.multiplicity):
+            return np.zeros((len(bra.ci), len(ket.ci)), dtype=active.dtype)
+        if bra.csf_paths != ket.csf_paths:
+            raise ValueError("Second-order overlap requires matching CSF paths")
+        operators = density_operators(bra.csf_paths, n)
+        size = len(bra.csf_paths)
+    else:
+        a, b = bra.binary, ket.binary
+        if isinstance(a, FCIStringBasis) and isinstance(b, FCIStringBasis):
+            same = all(np.array_equal(x, y) for x, y in zip(_basis_spin_strings(a), _basis_spin_strings(b)))
+        else:
+            same = isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and np.array_equal(a, b)
+        if not same:
+            raise ValueError("Second-order overlap requires matching determinant order")
+        size = len(a)
+    left = _as_state_ci_matrix(bra.ci, size)
+    right = _as_state_ci_matrix(ket.ci, size)
+    if not np.isfinite(left).all() or not np.isfinite(right).all():
+        raise ValueError("CI coefficients must be finite")
+    result = (left.conj() @ right.T).astype(np.result_type(left, right, d), copy=False)
+    dd = np.outer(d, d)
+    for i, x in enumerate(left):
+        for j, y in enumerate(right):
+            if csf:
+                d1, d2 = transition_rdms(operators, n, x, y, 2)
+            else:
+                d1 = make_tdm1(x, y, a, None)
+                d2 = make_tdm2(x, y, a, None, None)
+            result[i, j] += _contract_transition_rdms(d1, d2, d, dd)
+    return core * result
 
 
 def _overlap_slow_from_mo_overlap(
@@ -3896,7 +4121,15 @@ def _factorized_ci_overlap(
 
 
 def overlap(cibra, ciket, s=None, *, method="auto", workers=None):
-    """Exact restricted CASCI electronic overlap matrix between all CI roots.
+    """Restricted CASCI electronic overlap matrix between all CI roots.
+
+    The opt-in method="second_order" truncates the active determinant
+    expansion at quadratic order after exact closed-core elimination.
+    This adapts Plasser et al., JCTC 12, 1207 (2016),
+    doi:10.1021/acs.jctc.5b01148. It requires matching configuration order
+    and aligned active orbitals with effective overlap near identity.
+    It is exact through two active electrons. Check longer links with auto.
+    The remaining methods below evaluate exact overlaps.
 
     ``s``, if supplied, is the cross-geometry spatial MO overlap; otherwise
     native AO cross overlaps and the stored MO coefficients build it. Inactive
@@ -3907,13 +4140,13 @@ def overlap(cibra, ciket, s=None, *, method="auto", workers=None):
     spin metrics across roots without a full determinant-pair metric or
     determinant-space inverse transformations. Singular active blocks are
     supported; singular inactive cores use full core-plus-active minors.
-    Non-product determinant lists use the explicit determinant reference.
+    Non-product determinant lists contract unique spin-string minors in tiles.
 
     ``method='plasser'`` adapts the unique-spin-factor and one-level LU/cofactor
     algorithm of Plasser et al., JCTC 12, 1207–1219 (2016),
     doi:10.1021/acs.jctc.5b01148. It shares the exact core treatment and CI
     tensor contraction above; its group cost rule and batching are adaptations.
-    Non-product determinant lists retain the explicit determinant reference.
+    Non-product determinant lists apply these minors in tiles.
     No optional truncation or orthogonalization from that paper is applied.
 
     ``method='auto'`` (default) uses Malmqvist when supported and falls back
@@ -3927,6 +4160,13 @@ def overlap(cibra, ciket, s=None, *, method="auto", workers=None):
     See :func:`pyqed.qchem.mcscf.biorthogonal_ci.counter_transform_ci` for the
     Malmqvist (1986) formulation, references and implementation restrictions.
 
+    Two CSF references use the orbital SVD and adjacent spin-coupled rotations
+    for auto/malmqvist, including singular and rectangular maps (adapted
+    from Malmqvist, 1986, doi:10.1002/qua.560300404). Mixed representations
+    and explicit determinant-minor methods uncouple CSFs at the stored projection.
+    csf_overlap_memory_mb on each CSF reference bounds the estimated transport
+    workspace before path enumeration (default 2048 MiB, None to disable).
+
     Exact algebraic adaptation of P.-O. Lowdin, Phys. Rev. 97, 1474-1489
     (1955), doi:10.1103/PhysRev.97.1474. This evaluates represented CI states
     without screening, orbital-space truncation, or a small-displacement
@@ -3934,6 +4174,23 @@ def overlap(cibra, ciket, s=None, *, method="auto", workers=None):
     882-891 (2019), doi:10.1021/acs.jctc.8b01049. Reduced tensor-network
     biorthogonal transformations remain separate.
     """
+    from .csf import _determinant_reference
+    if method not in ("auto", "malmqvist", "plasser", "direct", "second_order"):
+        raise ValueError("overlap method must be 'auto', 'direct', 'plasser', 'second_order' or 'malmqvist'.")
+    cibra = getattr(cibra, "casci", cibra)
+    ciket = getattr(ciket, "casci", ciket)
+    if getattr(cibra, "ci", None) is None or getattr(ciket, "ci", None) is None:
+        raise ValueError("Overlap requires saved CI roots at both geometries")
+    if method == "second_order":
+        return _second_order_overlap(cibra, ciket, s)
+    if (method in ("auto", "malmqvist") and getattr(cibra, "ci_basis", None) == "csf"
+            and getattr(ciket, "ci_basis", None) == "csf"):
+        from .csf_overlap import cas_overlap
+        from pyqed.parallel import resolve_workers
+        return cas_overlap(cibra, ciket, mo_overlap(cibra, ciket, s=s), resolve_workers(workers))
+    same = cibra is ciket
+    cibra = _determinant_reference(cibra)
+    ciket = cibra if same else _determinant_reference(ciket)
     if method == "auto":
         from .biorthogonal_ci import malmqvist_overlap, UnsupportedMalmqvistError
         from pyqed.parallel import resolve_workers
@@ -3951,13 +4208,58 @@ def overlap(cibra, ciket, s=None, *, method="auto", workers=None):
     if method == "plasser":
         from .string_minors import plasser_minor_matrix
         return _factorized_ci_overlap(cibra, ciket, s=s, minor_matrix=plasser_minor_matrix)
-    if method != "direct":
-        raise ValueError("overlap method must be 'auto', 'direct', 'plasser' or 'malmqvist'.")
     return _factorized_ci_overlap(
         cibra,
         ciket,
         s=s,
     )
+
+
+def _scanner_sd_basis(mc, mo, wfnsym):
+    target = mc.binary
+    if target is None:
+        target = get_fci_string_basis(_reference_active_occupations(mc.nelecas_spin, mc.ncas))
+    if wfnsym is not None:
+        symmetry = getattr(mc.mol, "symmetry_info", None)
+        if symmetry is None or not symmetry.group.abelian:
+            return None
+        # Filtering updates metadata, so keep the new solver's unfiltered input.
+        probe = copy.copy(mc)
+        probe.mo_coeff = mo
+        target = probe._filter_binary_by_irrep(target, wfnsym)
+    return target
+
+
+def _sd_sector_size(binary, mc):
+    """Count copies of the target spin within a spin-complete Abelian sector."""
+    if mc.multiplicity is None or isinstance(binary, FCIStringBasis) or mc.binary is not None:
+        return len(binary)
+    from math import comb
+    # Every spatial occupation in this sector contains every allowed spin assignment.
+    unpaired = np.count_nonzero(binary[:, 0] != binary[:, 1], axis=1)
+    size = 0
+    for k, count in enumerate(np.bincount(unpaired)):
+        if count and k >= mc.multiplicity - 1:
+            assignments = comb(k, (k + abs(mc.ms2)) // 2)
+            n_up = (k + mc.multiplicity - 1) // 2
+            spin_copies = comb(k, n_up) - comb(k, n_up + 1)
+            size += (int(count) // assignments) * spin_copies
+    return size
+
+
+def _project_scanner_roots(mc, frame, mo, target):
+    size = mc.ncore + mc.ncas
+    cross = _cross_ao_overlap_matrix(mc.mol, frame.mol)
+    new = np.asarray(mo)[..., :size]
+    old = frame.mo_coeff[..., :size]
+    spatial = new.conj().swapaxes(-1, -2) @ cross @ old
+    if frame.ci_basis == "csf":
+        from .csf_overlap import project_roots
+        return project_roots(frame, spatial)
+
+    if target is None:
+        return None
+    return _project_sd_roots(frame, spatial, target)
 
 
 class CASCIScanner:
@@ -3972,23 +4274,24 @@ class CASCIScanner:
         self,
         mc,
         nstates=None,
-        method='direct_ci',
+        method=None,
         run_kwargs=None,
-        reuse_ci=False,
-        root_homing=False,
+        reuse_ci=True,
+        root_homing=True,
         root_homing_cushion=2,
     ):
         self.template = mc
         self.mf = mc.mf
         self.mol = mc.mol
         self.nstates = int(nstates if nstates is not None else (mc.nstates or 1))
-        self.method = method
+        self.method = mc.method if method is None else method
         self.run_kwargs = dict(run_kwargs or {})
         self.reuse_ci = bool(reuse_ci)
         self.root_homing = bool(root_homing)
         self.root_homing_cushion = max(0, int(root_homing_cushion))
         self.last_result = None
         self.last_frame = None
+        self._extra_ci = ()
         self.guess_frame = None
         self.root_tracking_overlaps = None
         self.root_tracking_permutation = None
@@ -4021,6 +4324,7 @@ class CASCIScanner:
             multiplicity=self.template.multiplicity,
             verbose=self.template.verbose,
         )
+        scanner_mc.csf_overlap_memory_mb = self.template.csf_overlap_memory_mb
         scanner_mc.binary = self.template.binary
         scanner_mc.spin_purification = self.template.spin_purification
         scanner_mc.ss = self.template.ss
@@ -4035,20 +4339,48 @@ class CASCIScanner:
         if self.guess_frame is not None:
             options['mo_coeff'] = self.guess_frame.project_orbitals(mf.mol)
         method = options.pop("method", self.method)
+        scanner_mc.method = method
         ci0 = options.pop("ci0", None)
-        if ci0 is None and self.reuse_ci and self.last_result is not None:
-            ci0 = getattr(self.last_result, "ci", None)
+        ci_basis = "csf" if str(method).lower() == "csf" else "determinant"
+        mo = options.get("mo_coeff")
+        if mo is None:
+            mo = mf.mo_coeff
+        target = None
+        if ci_basis == "determinant" and self.last_frame is not None and (
+                self.root_homing or (self.reuse_ci and ci0 is None)):
+            target = _scanner_sd_basis(scanner_mc, mo, options.get("wfnsym"))
+        projected = None
+        if (ci0 is None and self.reuse_ci and self.last_result is not None
+                and self.last_result.ci_basis == ci_basis):
+            frame = self.last_frame
+            if self.root_homing and self._extra_ci:
+                frame = replace(frame, ci=frame.ci + self._extra_ci)
+            projected = _project_scanner_roots(scanner_mc, frame, mo, target)
+            if projected is not None:
+                norms = np.linalg.norm(projected, axis=1)
+                keep = norms > 1e-12
+                if keep.any():
+                    guesses = projected[keep] / norms[keep, None]
+                    ci0 = guesses if ci_basis == "csf" else list(guesses)
         solve_nstates = self.nstates
         if self.root_homing and self.last_frame is not None:
-            basis = scanner_mc.binary
-            ndet = (
-                basis.shape[0]
-                if isinstance(basis, FCIStringBasis)
-                else size_of_cas(scanner_mc.ncas, scanner_mc.nelecas_spin)
-                if basis is None
-                else np.asarray(basis).shape[0]
-            )
-            solve_nstates = min(ndet, self.nstates + self.root_homing_cushion)
+            if scanner_mc.multiplicity is not None:
+                from .csf import _dimension
+                dimension = _dimension(scanner_mc.ncas, scanner_mc.nelecas_total,
+                                       scanner_mc.multiplicity - 1)
+            else:
+                dimension = size_of_cas(scanner_mc.ncas, scanner_mc.nelecas_spin)
+            if ci_basis == "csf" and options.get("wfnsym") is not None:
+                from .csf import _symmetry_target
+                from .csf_sector import sector_paths
+                scanner_mc.mo_coeff = options.get("mo_coeff", mf.mo_coeff)
+                info, target, table = _symmetry_target(scanner_mc, options["wfnsym"])
+                _, _, _, labels = sector_paths(scanner_mc.ncas, scanner_mc.nelecas_total,
+                    scanner_mc.multiplicity-1, tuple(info.orbital_ids), tuple(map(tuple, table)))
+                dimension = np.count_nonzero(labels == target)
+            elif target is not None:
+                dimension = min(dimension, _sd_sector_size(target, scanner_mc))
+            solve_nstates = min(dimension, self.nstates + self.root_homing_cushion)
         scanner_mc.run(
             nstates=solve_nstates,
             method=method,
@@ -4056,9 +4388,13 @@ class CASCIScanner:
             **options,
         )
 
+        extra_ci = ()
         if self.root_homing and self.last_frame is not None:
-            current_frame = CASCIFrame.from_casci(scanner_mc)
-            state_overlap = np.asarray(overlap(self.last_frame, current_frame))
+            if projected is None:
+                current_frame = CASCIFrame.from_casci(scanner_mc)
+                state_overlap = np.asarray(overlap(self.last_frame, current_frame))
+            else:
+                state_overlap = projected[:len(self.last_frame.ci)].conj() @ np.asarray(scanner_mc.ci).T
             ntrack = min(self.nstates, state_overlap.shape[0], state_overlap.shape[1])
             rows, cols = linear_sum_assignment(-np.abs(state_overlap[:ntrack]))
             assigned = {int(row): int(col) for row, col in zip(rows, cols)}
@@ -4068,6 +4404,8 @@ class CASCIScanner:
                 for idx in np.argsort(np.real(scanner_mc.e_tot))
                 if int(idx) not in order
             )
+            if self.reuse_ci and self.run_kwargs.get("ci0") is None:
+                extra_ci = tuple(np.array(scanner_mc.ci[i], copy=True) for i in order[self.nstates:])
             order = order[:self.nstates]
             tracked_ci = []
             tracked_overlap = []
@@ -4080,8 +4418,10 @@ class CASCIScanner:
                 tracked_ci.append(state)
                 tracked_overlap.append(abs(value))
             scanner_mc.e_tot = np.asarray(scanner_mc.e_tot)[order]
-            scanner_mc.ci = tracked_ci
+            scanner_mc.ci = np.asarray(tracked_ci) if ci_basis == "csf" else tracked_ci
             scanner_mc.nstates = self.nstates
+            if getattr(scanner_mc, "state_irreps", None) is not None:
+                scanner_mc.state_irreps = tuple(scanner_mc.state_irreps[i] for i in order)
             scanner_mc.root_tracking_overlaps = np.asarray(tracked_overlap)
             scanner_mc.root_tracking_permutation = np.asarray(order, dtype=int)
             self.root_tracking_overlaps = scanner_mc.root_tracking_overlaps
@@ -4089,6 +4429,7 @@ class CASCIScanner:
 
         self.mf = mf
         self.mol = mf.mol
+        self._extra_ci = extra_ci
         self.last_result = scanner_mc
         self.last_frame = CASCIFrame.from_casci(scanner_mc)
         return scanner_mc

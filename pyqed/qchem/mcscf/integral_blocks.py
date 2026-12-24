@@ -5,6 +5,16 @@ from functools import cached_property
 import numpy as np
 
 
+def occupied_orbital_response(ppoo, popo, kappa, nocc):
+    """Exact (pi|jk) orbital response, with i,j,k in core+active space."""
+    k = np.asarray(kappa)
+    o = k[:, :nocc]
+    ket = np.einsum('aj,piak->pijk', o, popo, optimize=True)
+    return (np.einsum('ap,aijk->pijk', k, ppoo[:, :nocc], optimize=True)
+            + np.einsum('ai,pajk->pijk', o, ppoo, optimize=True)
+            + ket + ket.swapaxes(2,3))
+
+
 class IntegralBlocks:
     """Store (pq|ij) and (pi|qj), with i,j in core+active orbitals.
 
@@ -81,6 +91,10 @@ class IntegralBlocks:
     @property
     def pooo(self):
         return self.ppoo[:, :self.nocc]
+
+    def orbital_derivative(self, kappa):
+        """Exact first orbital derivative (pi|jk), i,j,k in core+active."""
+        return occupied_orbital_response(self.ppoo,self.popo,kappa,self.nocc)
 
     def transform(self, *coefficients):
         if any(np.any(c[self.nocc:]) for c in coefficients):

@@ -31,6 +31,7 @@ __all__ = [
     "core",
     "solver",
     "CGLDR",
+    "NormalModes",
     "CGLDRElectronicData",
     "DiagonalElectronicContinuum",
     "ElectronicPartition",
@@ -128,11 +129,11 @@ def __getattr__(name):
 
         globals()[name] = LDR
         return LDR
-    if name == "Coord":
-        from .coord import Coord
+    if name in {"Coord", "NormalModes"}:
+        from . import coord
 
-        globals()[name] = Coord
-        return Coord
+        globals()[name] = getattr(coord, name)
+        return globals()[name]
     if name in {
         "DiagonalElectronicContinuum",
         "FeshbachEmbedding",
