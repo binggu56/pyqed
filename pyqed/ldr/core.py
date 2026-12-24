@@ -48,6 +48,27 @@ def _uses_point_driver(electronic):
             and callable(getattr(electronic, "overlap", None)))
 
 
+def _ec_training(source, ec, tol, training):
+    """Validate driver-based training once, including single-use geometry iterators."""
+    if not isinstance(ec, (bool, np.bool_)):
+        raise TypeError("ec must be a boolean")
+    if not ec:
+        if training is not None:
+            raise ValueError("training requires ec=True and a CASCI or QCDMRG driver")
+        return None, None
+
+    from pyqed.qchem._ec_molecular import validate_ec_template
+
+    validate_ec_template(source)
+    if not np.isfinite(tol) or tol <= 0:
+        raise ValueError("ec_tol must be finite and positive")
+    if training is not None:
+        training = tuple(training)
+        if not training:
+            raise ValueError("training must contain at least one geometry")
+    return source, training
+
+
 def _fit_grid_ec(source, shape, geometry, nroots, tol, training=None):
     from pyqed.qchem._ec_molecular import fit_ec_probes
     from .ttfit import coordinate_fiber_points
@@ -63,7 +84,7 @@ def _fit_grid_ec(source, shape, geometry, nroots, tol, training=None):
                         training_indices=(), probe_residuals={}, max_residual=None,
                         tol=None, adaptive=False)
 
-    indices = coordinate_fiber_points(shape, points_per_axis=2)
+    indices = coordinate_fiber_points(shape, points_per_axis=2) if shape else ((),)
     corners = ((0,) * len(shape), tuple(n - 1 for n in shape))
     probes = {i: geometry(i) for i in dict.fromkeys(indices + corners)}
     return fit_ec_probes(source, probes, nroots, tol)
@@ -202,22 +223,7 @@ class LDR:
     ):
         ec_source = electronic if isinstance(source, DVR) and scan_provider is not None else source
         self.mps_frames = None
-        if not isinstance(ec, (bool, np.bool_)):
-            raise TypeError("ec must be a boolean")
-        if ec:
-            from pyqed.qchem._ec_molecular import validate_ec_template
-
-            validate_ec_template(ec_source)
-            if not np.isfinite(ec_tol) or ec_tol <= 0:
-                raise ValueError("ec_tol must be finite and positive")
-        self._ec_source = ec_source if ec else None
-        if training is not None:
-            if self._ec_source is None:
-                raise ValueError("training requires ec=True and a CASCI or QCDMRG driver")
-            training = tuple(training)
-            if not training:
-                raise ValueError("training must contain at least one geometry")
-        self.training = training
+        self._ec_source, self.training = _ec_training(ec_source, ec, ec_tol, training)
         self.ec_tol = ec_tol
         self.ec_info = None
         if isinstance(source, DVR):

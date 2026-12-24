@@ -289,6 +289,46 @@ def test_physical_alignment(pair):
     np.testing.assert_allclose(p.energies[0], right.e_tot[0], atol=1e-10, rtol=0)
 
 
+def test_cgldr_driver_first(pair, tmp_path):
+    from pyqed.ldr import CGLDR, NormalModes
+    from pyqed.qchem.dmrg import QCDMRG
+
+    dmrg = QCDMRG(pair[0].mf, 2, 2, D=8)
+    samples = [mc.mol for mc in pair]
+    modes = np.zeros((2, 2, 3))
+    modes[0, 1, 0], modes[1, 1, 2] = .04, .08
+    chart = NormalModes(samples[0], (.004, .006), modes, labels=("x", "R"))
+    grid = chart.dvr([(-2, 2)] * 2, (3, 3))
+    options = dict(grid=grid, reaction_coords=("R",), center=(.2,))
+    ec = EC(dmrg).fit(samples, states=(1, 0))
+    cache = tmp_path / "mps.npz"
+    dyn = CGLDR(ec, **options, electronic_cache=cache).build()
+    with pytest.raises(ValueError, match="state selection"):
+        CGLDR(ec, **options, states=(0, 1), electronic_cache=cache).build()
+    assert dyn.electronic is ec and dyn.ec_info is None
+    assert dyn.state_ids == (1, 0)
+    assert dyn.electronic_data.metadata["derivative_source"] == "analytic_ec_response"
+    assert dyn.electronic_data.metadata["link_method"] == "exact"
+    for i, r in enumerate(dyn.x[0]):
+        point = ec.point(chart([.2, r]))
+        np.testing.assert_allclose(dyn.mps_frames[i].energies, point.energies[[1, 0]])
+    np.testing.assert_allclose(dyn.electronic_data.overlaps[0, :, 1, :],
+                               dyn.mps_frames[0].overlap(dyn.mps_frames[1]))
+    fixed = CGLDR(dmrg, **options, ec=True, states=(1, 0), training=iter(samples)).build()
+    assert fixed.ec_info["n_training"] == 2
+    np.testing.assert_allclose(fixed.electronic_data.energies, dyn.electronic_data.energies)
+    auto = CGLDR(dmrg, **options, ec=True, states=(0,)).build()
+    assert auto.ec_info["max_residual"] <= auto.ec_tol
+    assert auto.mps_frames.shape == (3,)
+    fitted = auto.electronic
+    assert auto.build().electronic is fitted
+    assert CGLDR(ec, **options, states=(0,)).state_ids == (0,)
+    with pytest.raises(ValueError, match="training requires"):
+        CGLDR(ec, **options, training=samples)
+    with pytest.raises(ValueError, match="states"):
+        CGLDR(dmrg, **options, ec=True)
+
+
 def test_cgldr_sampling(pair):
     pytest.importorskip("torch")
     from pyqed.dvr import DVR

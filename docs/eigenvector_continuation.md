@@ -226,7 +226,7 @@ the scan retains the tracked roots without storing overlaps. Call
 `build_links()` later to construct edges from the saved frames.
 
 Automatic CGLDR sampling
-with `site_layout="composite", reactive_kinetic="prefix-fft"` uses the same link default for adjacent
+with `site_layout="composite", reactive_kinetic="prefix-fft"` uses exact DMRG overlaps and the CSF link default for adjacent
 points. Its current dense storage still computes nonadjacent pairs exactly.
 Direct CGLDR uses exact overlaps for all pairs and rejects automatic caches
 marked as containing second-order links. Regenerate a cached grid
@@ -272,14 +272,35 @@ coord = NormalModes(
            [[0., 0., 0.], [0.04, 0., 0.]]],
 )
 grid = coord.dvr(domains=((-2, 2), (-2, 2)), npts=(3, 3))
-dyn = CGLDR(grid, solver=ec, reaction_coords=("R",),
-            state_ids=(0, 1), anharmonic=True, bond_dim=8)
+dyn = CGLDR(ec, grid=grid, reaction_coords=("R",), anharmonic=True, bond_dim=8)
 psi0 = dyn.initial_state(state=1)
 dyn.run(psi0, time_step=0.001, steps=3, output_every=2, integrator="split", save_data=False)
 data = dyn.electronic_data
 F, G = data.hamiltonian_gradients, data.hamiltonian_hessians
 print(dyn.sample_times(), data.metadata["derivative_source"])
 ```
+
+CGLDR inherits the ordered roots from `EC.fit`. Pass `states=` to override
+them for this calculation. Use `build()` to inspect the electronic data
+before propagation, or let `run()` prepare them. For a configured DMRG
+driver, the following calls illustrate the two training options.
+
+```python
+ec = EC(dmrg).fit(geometries, states=(0, 1))
+dyn = CGLDR(ec, grid=grid, reaction_coords=("R",)).build()
+
+dyn = CGLDR(dmrg, grid=grid, reaction_coords=("R",),
+            states=(0, 1), ec=True).build()
+```
+
+Automatic EC uses the LDR residual probes on the sampled coordinates at
+the specified bath center. It does not test off-center bath displacements.
+Supply `training=geometries` with `ec=True` to replace the probes.
+The fitted model is available as `dyn.electronic`. For DMRG fits, a fresh
+scan stores selected states in `dyn.mps_frames` and computes exact overlaps
+between those states. Bath derivatives still use the aligned EC matrices.
+Electronic data caches contain the numerical matrices only. To reconstruct
+the states from a fit, call `prepare_electronic_data(force=True)`.
 
 Each row of `modes` gives a Cartesian displacement in bohr per unit
 dimensionless coordinate. Frequencies are in atomic units. The sine DVR

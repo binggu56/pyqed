@@ -1908,12 +1908,17 @@ class CGLDR:
 
     def __init__(
         self,
-        dvr,
+        source,
         partition=None,
         *,
+        grid=None,
+        states=None,
+        ec=False,
+        ec_tol=1.e-4,
+        training=None,
         reaction_coords=None,
         center=None,
-        state_ids=(0, 1, 2),
+        state_ids=None,
         tt_options=None,
         solver=None,
         to_geometry=None,
@@ -1945,7 +1950,20 @@ class CGLDR:
         bond_dim : int, optional
             Maximum MPS bond dimension. Cannot be combined with
             tt_options['max_rank']; the default remains 100.
-        dvr : DVR
+        source : electronic driver, fitted EC or DVR
+            Pass a driver with grid=, or a DVR for precomputed data.
+        states : sequence of int, optional
+            Ordered roots. Defaults to the selection in EC.fit().
+        ec : bool, optional
+            Train EC on the sampled grid at the bath center using the
+            LDR adaptation of Frame et al., PRL 121, 032501 (2018),
+            doi:10.1103/PhysRevLett.121.032501. DMRG fits reconstruct
+            explicit MPSs for overlaps and use EC for bath derivatives.
+        ec_tol : float, optional
+            Ritz residual tolerance in hartree on probes only.
+        training : sequence, optional
+            Fixed training geometries in bohr instead of adaptive probes.
+        grid : DVR
             Complete named nuclear product grid. A grid from NormalModes.dvr()
             supplies geometry, bath directions and harmonic frequencies by label.
         partition : ElectronicPartition
@@ -2061,8 +2079,30 @@ class CGLDR:
                 )
             tt_options["max_rank"] = int(max_rank)
         self.bond_dim = max_rank
+        if isinstance(source, DVR):
+            if grid is not None:
+                raise ValueError("Provide the DVR only once")
+            dvr = source
+        else:
+            if solver is not None:
+                raise ValueError("Provide the electronic driver only once")
+            solver, dvr = source, grid
         if not isinstance(dvr, DVR):
-            raise TypeError("dvr must be a pyqed.dvr.DVR")
+            raise TypeError("grid must be a pyqed.dvr.DVR")
+        from .core import _ec_training
+        self._ec_source, self.training = _ec_training(solver, ec, ec_tol, training)
+        self.ec_tol = ec_tol
+        self.ec_info = self.mps_frames = None
+        if states is not None:
+            if state_ids is not None:
+                raise ValueError("Specify states only once")
+            state_ids = states
+        if state_ids is None:
+            state_ids = getattr(solver, "state_indices", None)
+            if state_ids is None:
+                if not isinstance(source, DVR) or ec:
+                    raise ValueError("Specify states or select them in EC.fit()")
+                state_ids = (0, 1, 2)
         if reaction_coords is not None:
             if partition is not None:
                 raise ValueError("Specify partition or reaction_coords, not both")
@@ -2172,14 +2212,14 @@ class CGLDR:
         from ._aligned_bath import cut_axes
         self.anharmonic = cut_axes(anharmonic, self.expanded_names)
         if derivative_frame == "auto":
-            aligned = callable(getattr(solver, "aligned_hamiltonian", None))
+            aligned = ec or callable(getattr(solver, "aligned_hamiltonian", None))
             derivative_frame = "aligned" if self.nexpanded and (aligned or self.anharmonic) else "fixed"
         if derivative_frame not in ("fixed", "relaxed", "reference", "aligned"):
             raise ValueError("Unknown CGLDR derivative_frame")
         if self.anharmonic and derivative_frame != "aligned":
             raise ValueError("Anharmonic sampling requires derivative_frame='aligned'")
         if (alignment_step is None and derivative_frame == "aligned"
-                and solver is not None
+                and solver is not None and not ec
                 and (expansion_modes is None or not getattr(solver, "supports_aligned_derivatives", False))):
             alignment_step = 0.01
         if alignment_step is not None:
@@ -2472,6 +2512,20 @@ class CGLDR:
         self._invalidate_propagators()
         return self
 
+    @property
+    def electronic(self):
+        """Electronic driver or fitted EC model used for this grid."""
+        return self.solver
+
+    def _sample_center(self, index):
+        sampled = [self.x[axis][i] for axis, i in enumerate(index)]
+        q = self._reorder_coords_to_original(sampled + list(self.partition.center))
+        return q, self.to_geometry(self.dvr.values(q))
+
+    def build(self):
+        """Prepare sampled electronic states, overlaps and bath derivatives."""
+        return self.prepare_electronic_data()
+
     def prepare_electronic_data(self, *, force=False):
         """Prepare local derivatives and optional aligned bath cuts.
 
@@ -2482,6 +2536,17 @@ class CGLDR:
         if self.H_matrices is not None and not force:
             return self
 
+        if self._ec_source is not None and self.ec_info is None:
+            from .core import _fit_grid_ec
+            if not callable(self.to_geometry):
+                raise ValueError("EC training requires a normal-mode grid or to_geometry")
+            self.solver, self.ec_info = _fit_grid_ec(
+                self._ec_source, tuple(self.nx[:self.dr]), lambda i: self._sample_center(i)[1],
+                max(self.state_ids) + 1, self.ec_tol, self.training)
+            if (self.derivative_frame == "aligned" and self.alignment_step is None
+                    and (self.expansion_modes is None or not self.solver.supports_aligned_derivatives)):
+                self.alignment_step = 0.01
+
         source_path = None
         if self.electronic_cache is not None:
             if self.electronic_cache.exists() and not force:
@@ -2490,6 +2555,8 @@ class CGLDR:
             data = CGLDRElectronicData.from_npz(source_path)
             if self.coord is not None and data.metadata.get("normal_modes") != self._mode_settings():
                 raise ValueError("Cached normal modes differ. Regenerate with force=True")
+            if data.metadata.get("state_ids") != list(self.state_ids):
+                raise ValueError("Cached state selection differs. Regenerate with force=True")
             cached = data.metadata.get("link_method", "exact")
             if self.reactive_kinetic == "direct" and cached != "exact":
                 raise ValueError(
@@ -2543,6 +2610,7 @@ class CGLDR:
         self._active_electronic_solver = solver
 
         grid_shape = tuple(self.nx[:self.dr])
+        explicit = getattr(solver, "is_mps", False)
         reference_objects = np.empty(grid_shape, dtype=object)
         residuals = {}
         alignment = []
@@ -2563,11 +2631,7 @@ class CGLDR:
                 dtype=complex,
             )
         for index in np.ndindex(*grid_shape):
-            reordered = [
-                self.x[axis][index[axis]] for axis in range(self.dr)
-            ] + list(self.partition.center)
-            original = self._reorder_coords_to_original(reordered)
-            center_geometry = self.to_geometry(self.dvr.values(original))
+            original, center_geometry = self._sample_center(index)
             derivatives = None
             if analytical:
                 point_object, f, g = solver.aligned_derivatives(
@@ -2577,7 +2641,9 @@ class CGLDR:
             else:
                 point_energies, point_object = self._electronic_point(center_geometry)
             energies[index] = point_energies
-            reference_objects[index] = point_object
+            reference_objects[index] = (
+                solver.mps(point_object, self.state_ids) if explicit else point_object
+            )
             if aligned:
                 from ._aligned_bath import aligned_bath
                 geometry = self._bath_geometry(original, center_geometry)
@@ -2609,11 +2675,11 @@ class CGLDR:
         for bra in range(ngrid):
             overlap_blocks[bra, :, bra, :] = np.eye(self.nstates)
             for ket in range(bra + 1, ngrid):
-                overlap = self._electronic_overlap(
-                    flat_objects[bra],
-                    flat_objects[ket],
-                    neighbor=(bra, ket) in neighbors,
-                )
+                left, right = flat_objects[bra], flat_objects[ket]
+                if explicit:
+                    overlap = left.overlap(right)
+                else:
+                    overlap = self._electronic_overlap(left, right, neighbor=(bra, ket) in neighbors)
                 overlap_blocks[bra, :, ket, :] = overlap
                 overlap_blocks[ket, :, bra, :] = overlap.conj().T
         overlaps = overlap_blocks.reshape(
@@ -2644,6 +2710,7 @@ class CGLDR:
             metadata=metadata,
         )
         self.set_electronic_data(data)
+        self.mps_frames = reference_objects if explicit else None
         if self.electronic_cache is not None:
             self.electronic_cache.parent.mkdir(parents=True, exist_ok=True)
             data.to_npz(self.electronic_cache)
@@ -2656,6 +2723,8 @@ class CGLDR:
         self.electronic_data.to_npz(filename)
 
     def _link_method(self):
+        if getattr(self.solver, "is_mps", False):
+            return "exact"
         if self.reactive_kinetic == "prefix-fft" and callable(getattr(self.solver, "link", None)):
             return getattr(self.solver, "link_method", "exact")
         return "exact"
