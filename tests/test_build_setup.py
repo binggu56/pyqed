@@ -155,6 +155,24 @@ def test_openmp_can_be_disabled(monkeypatch):
     assert namespace["_mps_openmp_flags"]() == ([], [])
 
 
+@pytest.mark.parametrize("archflags,intel", [
+    ("", True),
+    ("-arch x86_64", True),
+    ("-arch arm64", False),
+])
+def test_su2_compile_flags_follow_macos_target(monkeypatch, archflags, intel):
+    namespace = _setup_namespace(monkeypatch)
+    monkeypatch.setenv("PYQED_BUILD_EXTENSIONS", "1")
+    monkeypatch.setenv("PYQED_EXTENSION_GROUPS", "mps")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(namespace["sysconfig"], "get_platform", lambda: "macosx-10.13-universal2")
+    monkeypatch.setenv("ARCHFLAGS", archflags)
+    kernel = next(ext for ext in namespace["_extensions_to_build"]()
+                  if ext.name == "pyqed.mps.nonabelian._su2_kernel")
+    assert ("-O3" in kernel.extra_compile_args) is not intel
+    assert ("-g0" in kernel.extra_compile_args) is intel
+
+
 def test_qchem_extensions_are_required_by_default(monkeypatch):
     namespace = _setup_namespace(monkeypatch)
     monkeypatch.delenv("PYQED_BUILD_EXTENSIONS")

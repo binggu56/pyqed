@@ -6,10 +6,10 @@
 import glob
 import importlib.util
 import os
-import platform
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 
 from setuptools import Extension, setup
 from setuptools.archive_util import unpack_archive
@@ -360,8 +360,9 @@ def _extensions_to_build():
                 optional=True,
             ))
         su2_compile_args = cpp_compile_args
-        if sys.platform == "darwin" and platform.machine() == "x86_64":
-            # Apple Clang 17 crashes on the large generated Cython unit at -O3.
+        target = os.environ.get("ARCHFLAGS") or sysconfig.get_platform()
+        if sys.platform == "darwin" and ("x86_64" in target or "universal2" in target):
+            # Apple Clang can crash on the Intel slice of the generated Cython unit at -O3.
             su2_compile_args = ["-std=c++17", "-O2", "-g0"]
         extensions.append(
             Extension(
