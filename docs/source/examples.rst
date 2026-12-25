@@ -14,6 +14,9 @@ commit and a :doc:`benchmarks` manifest.
 Quantum Chemistry
 -----------------
 
+* ``examples/qchem/h2o_normal_modes_viewer.py`` displays RHF normal modes.
+  Use ``--no-browser`` to validate the scene without opening the viewer.
+* ``examples/qchem/dmrg.py`` runs reduced SU(2) DMRG on a four-site chain.
 * ``examples/qchem/sa_casscf_factor.py``: native factorized,
   state-averaged CASSCF on a small H4 model.
 * ``examples/qchem/gw_qsgw.py``: native H2 RHF followed by small GW-family

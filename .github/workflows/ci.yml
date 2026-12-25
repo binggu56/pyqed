@@ -21,7 +21,34 @@ env:
   MPLBACKEND: Agg
 
 jobs:
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/dependency-review-action@v5
+        with:
+          fail-on-severity: high
+
+  hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Reject unresolved merge markers
+        run: |
+          if git grep -nE '^(<<<<<<< |>>>>>>> )' -- '*.py' '*.pyx' '*.rst' '*.md' '*.toml' '*.yml' '*.yaml'; then
+            echo "Unresolved merge-conflict markers found."
+            exit 1
+          fi
+
   core:
+    needs: hygiene
     name: Core / Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
@@ -112,6 +139,21 @@ jobs:
             tests/test_multiplet_dmrg.py::test_multiplet_dmrg_rdms_match_ci \
             tests/test_hubbard_su2_dmrg.py::test_owned_reduced_sweeps_match_ed_and_export_current_state \
             tests/test_qchem_su2_dmrgscf.py::test_dmrgscf_defaults_to_fully_reduced_su2
+
+  heom-extra:
+    name: HEOM optional dependencies
+    needs: hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Verify the HEOM extra without compiling extensions
+        run: |
+          PYQED_BUILD_EXTENSIONS=0 python -m pip install -e ".[heom]"
+          python -c 'from pyqed.heom import HEOM, HighTemperatureHEOM; assert callable(HEOM) and callable(HighTemperatureHEOM)'
 
   distribution:
     name: Wheel and source distribution

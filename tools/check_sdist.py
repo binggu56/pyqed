@@ -11,6 +11,9 @@ def check(archive):
     root = f"pyqed-{version}"
     with tarfile.open(archive) as tar:
         paths = {PurePosixPath(name).relative_to(root) for name in tar.getnames()}
+        for member in tar.getmembers():
+            if member.isfile() and member.name.endswith(".py"):
+                compile(tar.extractfile(member).read(), member.name, "exec")
     required = {PurePosixPath("examples/quickstart.py"), PurePosixPath("pyqed/_version.py")}
     for pattern in (
         "qchem/mp/__init__.py", "mps/autompo/__init__.py", "qchem/*.cpp", "qchem/*.pyx", "qchem/*.hpp", "qchem/mcscf/schur_gpu.cu",

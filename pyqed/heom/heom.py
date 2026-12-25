@@ -13,7 +13,7 @@ From Qutip
 #
 
 import numpy as np
-from pyqed import au2k, au2wavenumber, Mol, pauli
+from pyqed import au2k, au2wavenumber, pauli
 from pyqed.superoperator import left, right
 
 # from numba import jit, njit
@@ -34,7 +34,6 @@ from pyqed import commutator, anticommutator, comm, anticomm, dag, ket2dm, \
 # from lime.superoperator import lindblad_dissipator
 from pyqed.superoperator import op2sop, dm2vec, obs, left, right, operator_to_superoperator
 from pyqed.liouville import sort
-from pyqed import Mol, Result
 
 
 def state_number_enumerate(dims, excitations=None, state=None, idx=0):
@@ -414,6 +413,7 @@ def _heom_propagator(H, c_ops, e_ops, temperature, cutoff, reorganization,\
 
 
 def heom_multiexp():
+    from pyqed import Mol
     # TODO
 
     N_c = 4

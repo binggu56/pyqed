@@ -57,6 +57,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+heom = ["sympy>=1.12", "tqdm>=4.66"]
 symbolic = ["sympy>=1.11"]
 analysis = [
     "matplotlib>=3.8",
@@ -100,7 +101,7 @@ docs = [
 test = [
     "build>=1.2",
     "matplotlib>=3.8",
-    "pyscf>=2.5",
+    "setuptools>=77",
     "psutil>=5.9",
     "pytest>=8",
     "twine>=5",

@@ -1,248 +1,120 @@
-import os
+"""Nonadiabatic dynamics with lazy optional-feature imports."""
+
+from importlib import import_module
 
 
-if os.environ.get("PYQED_LIGHTWEIGHT_IMPORTS") != "1":
-    from .bh import BornHuang2, BornHuang
-    from .ehrenfest import (
-        AbInitioEhrenfest,
-        CoupledOscillatorModel,
-        Ehrenfest,
-        EhrenfestTrajectory,
-        GeometricEhrenfest,
-        TDDFTDriver,
-        TDDFTEhrenfest,
-        TDDFTTrajectory,
-    )
-    from .ldrfg import (
-        AbInitioLDRFGAdapter,
-        LDRFG,
-        LDRFGRHS,
-        grad_overlap_from_derivative_couplings,
-    )
-    from .psgldr import PSGLDR, PSGLDRRHS
-    from .tdscf import TDSCF, TDSCFTrajectory
-    from .rtldr import (
-        RTLDR,
-        RTLDRTrajectory,
-        RTTDHFFrame,
-        RetainedStateRTLDR,
-        RetainedStateTrajectory,
-        det_overlap,
-        frames_from_overlap,
-    )
-    from .liquid_ldr import (
-        LiquidAvoidedCrossingLDRModel,
-        EmbeddedLDRFGTDVPModel,
-        MethanolFGCoordinateFrame,
-        PhaseGaugedLiquidLDRModel,
-        SolventEmbeddedLDRSnapshot,
-        SolventEmbeddedLDRTrajectory,
-        XYZFrame,
-        build_embedded_casci_ldr_trajectory,
-        build_embedded_h2_casci_ldr_trajectory,
-        build_solvent_embedded_ldr_trajectory,
-        compare_embedded_geometric_contribution,
-        compare_embedded_ldr_to_static,
-        compare_liquid_geometric_contribution,
-        compare_liquid_to_static_ldr,
-        embedded_casci_ldr_snapshot,
-        embedded_ldr_hamiltonian,
-        embedded_ldr_comparison_metrics,
-        embedded_ldr_frame_overlap_diagnostics,
-        embedded_ldr_geometric_hotspots,
-        embedded_ldr_geometric_population_hotspots,
-        embedded_ldr_geometric_population_quality,
-        embedded_ldr_geometric_population_signal_summary,
-        embedded_ldr_geometric_population_stride_convergence,
-        embedded_ldr_geometric_quality,
-        embedded_ldr_geometric_readiness,
-        embedded_ldr_geometric_signal_summary,
-        embedded_ldr_geometric_state_convergence,
-        embedded_ldr_geometric_step_diagnostics,
-        embedded_ldr_transport_holonomy,
-        embedded_ldr_trajectory_diagnostics,
-        embedded_h2_casci_ldr_snapshot,
-        h2_bond_geometry,
-        initial_ldr_packet,
-        embedded_ldr_substep_convergence,
-        liquid_ldr_diagnostics,
-        liquid_ldr_geometric_driver_correlations,
-        liquid_ldr_geometric_gauge_invariance,
-        liquid_ldr_geometric_gauge_substep_convergence,
-        liquid_ldr_geometric_hotspots,
-        liquid_ldr_geometric_quality,
-        liquid_ldr_geometric_readiness,
-        liquid_ldr_geometric_signal_summary,
-        liquid_ldr_geometric_stride_convergence,
-        liquid_ldr_geometric_step_diagnostics,
-        liquid_ldr_hotspot_driver_summary,
-        liquid_ldr_substep_convergence,
-        embedded_ldrfg_path_linearized_model,
-        methanol_fg_path_diagnostics,
-        methanol_fg_path_classical_forces,
-        methanol_fg_path_force_callback,
-        methanol_full_fg_coordinate_path,
-        propagate_embedded_ldr_snapshots,
-        propagate_liquid_ldrfg_tdvp,
-        propagate_liquid_ldr,
-        read_xyz_trajectory,
-        second_derivative_kinetic,
-        solvent_electric_field_coordinate,
-        solvent_embedded_ldr_snapshot,
-        solvent_point_charges_from_frame,
-        solute_bond_distance_geometry_builder,
-    )
+_EXPORTS = {
+    "AbInitioEhrenfest": ".ehrenfest",
+    "BornHuang": ".bh",
+    "BornHuang2": ".bh",
+    "CoupledOscillatorModel": ".ehrenfest",
+    "Ehrenfest": ".ehrenfest",
+    "EhrenfestTrajectory": ".ehrenfest",
+    "GeometricEhrenfest": ".ehrenfest",
+    "AbInitioLDRFGAdapter": ".ldrfg",
+    "LDRFG": ".ldrfg",
+    "LDRFGRHS": ".ldrfg",
+    "PSGLDR": ".psgldr",
+    "PSGLDRRHS": ".psgldr",
+    "RTLDR": ".rtldr",
+    "RTLDRTrajectory": ".rtldr",
+    "RTTDHFFrame": ".rtldr",
+    "RetainedStateRTLDR": ".rtldr",
+    "RetainedStateTrajectory": ".rtldr",
+    "TDSCF": ".tdscf",
+    "TDSCFTrajectory": ".tdscf",
+    "frames_from_overlap": ".rtldr",
+    "det_overlap": ".rtldr",
+    "LiquidAvoidedCrossingLDRModel": ".liquid_ldr",
+    "EmbeddedLDRFGTDVPModel": ".liquid_ldr",
+    "MethanolFGCoordinateFrame": ".liquid_ldr",
+    "PhaseGaugedLiquidLDRModel": ".liquid_ldr",
+    "SolventEmbeddedLDRSnapshot": ".liquid_ldr",
+    "SolventEmbeddedLDRTrajectory": ".liquid_ldr",
+    "XYZFrame": ".liquid_ldr",
+    "build_embedded_casci_ldr_trajectory": ".liquid_ldr",
+    "build_embedded_h2_casci_ldr_trajectory": ".liquid_ldr",
+    "build_solvent_embedded_ldr_trajectory": ".liquid_ldr",
+    "compare_embedded_geometric_contribution": ".liquid_ldr",
+    "compare_embedded_ldr_to_static": ".liquid_ldr",
+    "compare_liquid_geometric_contribution": ".liquid_ldr",
+    "compare_liquid_to_static_ldr": ".liquid_ldr",
+    "embedded_casci_ldr_snapshot": ".liquid_ldr",
+    "embedded_ldr_hamiltonian": ".liquid_ldr",
+    "embedded_ldr_comparison_metrics": ".liquid_ldr",
+    "embedded_ldr_frame_overlap_diagnostics": ".liquid_ldr",
+    "embedded_ldr_geometric_hotspots": ".liquid_ldr",
+    "embedded_ldr_geometric_population_hotspots": ".liquid_ldr",
+    "embedded_ldr_geometric_population_quality": ".liquid_ldr",
+    "embedded_ldr_geometric_population_signal_summary": ".liquid_ldr",
+    "embedded_ldr_geometric_population_stride_convergence": ".liquid_ldr",
+    "embedded_ldr_geometric_quality": ".liquid_ldr",
+    "embedded_ldr_geometric_readiness": ".liquid_ldr",
+    "embedded_ldr_geometric_signal_summary": ".liquid_ldr",
+    "embedded_ldr_geometric_state_convergence": ".liquid_ldr",
+    "embedded_ldr_geometric_step_diagnostics": ".liquid_ldr",
+    "embedded_ldr_transport_holonomy": ".liquid_ldr",
+    "embedded_ldr_trajectory_diagnostics": ".liquid_ldr",
+    "embedded_h2_casci_ldr_snapshot": ".liquid_ldr",
+    "embedded_ldr_substep_convergence": ".liquid_ldr",
+    "grad_overlap_from_derivative_couplings": ".ldrfg",
+    "h2_bond_geometry": ".liquid_ldr",
+    "initial_ldr_packet": ".liquid_ldr",
+    "liquid_ldr_diagnostics": ".liquid_ldr",
+    "liquid_ldr_geometric_driver_correlations": ".liquid_ldr",
+    "liquid_ldr_geometric_gauge_invariance": ".liquid_ldr",
+    "liquid_ldr_geometric_gauge_substep_convergence": ".liquid_ldr",
+    "liquid_ldr_geometric_hotspots": ".liquid_ldr",
+    "liquid_ldr_geometric_quality": ".liquid_ldr",
+    "liquid_ldr_geometric_readiness": ".liquid_ldr",
+    "liquid_ldr_geometric_signal_summary": ".liquid_ldr",
+    "liquid_ldr_geometric_stride_convergence": ".liquid_ldr",
+    "liquid_ldr_geometric_step_diagnostics": ".liquid_ldr",
+    "liquid_ldr_hotspot_driver_summary": ".liquid_ldr",
+    "liquid_ldr_substep_convergence": ".liquid_ldr",
+    "embedded_ldrfg_path_linearized_model": ".liquid_ldr",
+    "methanol_fg_path_diagnostics": ".liquid_ldr",
+    "methanol_fg_path_classical_forces": ".liquid_ldr",
+    "methanol_fg_path_force_callback": ".liquid_ldr",
+    "methanol_full_fg_coordinate_path": ".liquid_ldr",
+    "propagate_embedded_ldr_snapshots": ".liquid_ldr",
+    "propagate_liquid_ldrfg_tdvp": ".liquid_ldr",
+    "propagate_liquid_ldr": ".liquid_ldr",
+    "read_xyz_trajectory": ".liquid_ldr",
+    "second_derivative_kinetic": ".liquid_ldr",
+    "solvent_electric_field_coordinate": ".liquid_ldr",
+    "solvent_embedded_ldr_snapshot": ".liquid_ldr",
+    "solvent_point_charges_from_frame": ".liquid_ldr",
+    "solute_bond_distance_geometry_builder": ".liquid_ldr",
+    "TDDFTDriver": ".ehrenfest",
+    "TDDFTEhrenfest": ".ehrenfest",
+    "TDDFTTrajectory": ".ehrenfest",
+    "WavepacketScattering": ".scattering",
+    "TNLDR": ".ttldr",
+    "TTLDR": ".ttldr",
+    "Triatom": ".triatomic",
+    "Triatomic": ".triatomic",
+    "PolysphericalTree": ".polyspherical",
+    "build_keo": ".polyspherical",
+    "build_analytic_keo_mpo": ".polyspherical",
+    "build_keo_mpo": ".polyspherical",
+    "build_keo_mpo_cross": ".polyspherical",
+    "phenol_metric_evaluators": ".phenol",
+    "build_phenol_5d_keo_mpo": ".phenol",
+}
+
+__all__ = list(_EXPORTS)
 
 
 def __getattr__(name):
-    if name == "WavepacketScattering":
-        from .scattering import WavepacketScattering
-
-        globals()[name] = WavepacketScattering
-        return WavepacketScattering
-    if name in {"TNLDR", "TTLDR"}:
-        from .ttldr import TNLDR, TTLDR
-
-        globals().update(TNLDR=TNLDR, TTLDR=TTLDR)
-        return globals()[name]
-    if name in {"phenol_metric_evaluators", "build_phenol_5d_keo_mpo"}:
-        from .phenol import build_phenol_5d_keo_mpo, phenol_metric_evaluators
-
-        value = {
-            "phenol_metric_evaluators": phenol_metric_evaluators,
-            "build_phenol_5d_keo_mpo": build_phenol_5d_keo_mpo,
-        }[name]
-        globals()[name] = value
-        return value
-    if name in {"Triatom", "Triatomic"}:
-        from .triatomic import Triatom, Triatomic
-
-        value = {"Triatom": Triatom, "Triatomic": Triatomic}[name]
-        globals()[name] = value
-        return value
-    if name in {
-        "PolysphericalTree",
-        "build_keo",
-        "build_analytic_keo_mpo",
-        "build_keo_mpo",
-        "build_keo_mpo_cross",
-    }:
-        from .polyspherical import (
-            PolysphericalTree,
-            build_keo,
-            build_analytic_keo_mpo,
-            build_keo_mpo,
-            build_keo_mpo_cross,
-        )
-
-        value = {
-            "PolysphericalTree": PolysphericalTree,
-            "build_keo": build_keo,
-            "build_analytic_keo_mpo": build_analytic_keo_mpo,
-            "build_keo_mpo": build_keo_mpo,
-            "build_keo_mpo_cross": build_keo_mpo_cross,
-        }[name]
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        module = _EXPORTS[name]
+    except KeyError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value
 
 
-__all__ = [
-    "AbInitioEhrenfest",
-    "BornHuang",
-    "BornHuang2",
-    "CoupledOscillatorModel",
-    "Ehrenfest",
-    "EhrenfestTrajectory",
-    "GeometricEhrenfest",
-    "AbInitioLDRFGAdapter",
-    "LDRFG",
-    "LDRFGRHS",
-    "PSGLDR",
-    "PSGLDRRHS",
-    "RTLDR",
-    "RTLDRTrajectory",
-    "RTTDHFFrame",
-    "RetainedStateRTLDR",
-    "RetainedStateTrajectory",
-    "TDSCF",
-    "TDSCFTrajectory",
-    "frames_from_overlap",
-    "det_overlap",
-    "LiquidAvoidedCrossingLDRModel",
-    "EmbeddedLDRFGTDVPModel",
-    "MethanolFGCoordinateFrame",
-    "PhaseGaugedLiquidLDRModel",
-    "SolventEmbeddedLDRSnapshot",
-    "SolventEmbeddedLDRTrajectory",
-    "XYZFrame",
-    "build_embedded_casci_ldr_trajectory",
-    "build_embedded_h2_casci_ldr_trajectory",
-    "build_solvent_embedded_ldr_trajectory",
-    "compare_embedded_geometric_contribution",
-    "compare_embedded_ldr_to_static",
-    "compare_liquid_geometric_contribution",
-    "compare_liquid_to_static_ldr",
-    "embedded_casci_ldr_snapshot",
-    "embedded_ldr_hamiltonian",
-    "embedded_ldr_comparison_metrics",
-    "embedded_ldr_frame_overlap_diagnostics",
-    "embedded_ldr_geometric_hotspots",
-    "embedded_ldr_geometric_population_hotspots",
-    "embedded_ldr_geometric_population_quality",
-    "embedded_ldr_geometric_population_signal_summary",
-    "embedded_ldr_geometric_population_stride_convergence",
-    "embedded_ldr_geometric_quality",
-    "embedded_ldr_geometric_readiness",
-    "embedded_ldr_geometric_signal_summary",
-    "embedded_ldr_geometric_state_convergence",
-    "embedded_ldr_geometric_step_diagnostics",
-    "embedded_ldr_transport_holonomy",
-    "embedded_ldr_trajectory_diagnostics",
-    "embedded_h2_casci_ldr_snapshot",
-    "embedded_ldr_substep_convergence",
-    "grad_overlap_from_derivative_couplings",
-    "h2_bond_geometry",
-    "initial_ldr_packet",
-    "liquid_ldr_diagnostics",
-    "liquid_ldr_geometric_driver_correlations",
-    "liquid_ldr_geometric_gauge_invariance",
-    "liquid_ldr_geometric_gauge_substep_convergence",
-    "liquid_ldr_geometric_hotspots",
-    "liquid_ldr_geometric_quality",
-    "liquid_ldr_geometric_readiness",
-    "liquid_ldr_geometric_signal_summary",
-    "liquid_ldr_geometric_stride_convergence",
-    "liquid_ldr_geometric_step_diagnostics",
-    "liquid_ldr_hotspot_driver_summary",
-    "liquid_ldr_substep_convergence",
-    "embedded_ldrfg_path_linearized_model",
-    "methanol_fg_path_diagnostics",
-    "methanol_fg_path_classical_forces",
-    "methanol_fg_path_force_callback",
-    "methanol_full_fg_coordinate_path",
-    "propagate_embedded_ldr_snapshots",
-    "propagate_liquid_ldrfg_tdvp",
-    "propagate_liquid_ldr",
-    "read_xyz_trajectory",
-    "second_derivative_kinetic",
-    "solvent_electric_field_coordinate",
-    "solvent_embedded_ldr_snapshot",
-    "solvent_point_charges_from_frame",
-    "solute_bond_distance_geometry_builder",
-    "TDDFTDriver",
-    "TDDFTEhrenfest",
-    "TDDFTTrajectory",
-    "WavepacketScattering",
-    "TNLDR",
-    "TTLDR",
-    "Triatom",
-    "Triatomic",
-    "PolysphericalTree",
-    "build_keo",
-    "build_analytic_keo_mpo",
-    "build_keo_mpo",
-    "build_keo_mpo_cross",
-    "phenol_metric_evaluators",
-    "build_phenol_5d_keo_mpo",
-]
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

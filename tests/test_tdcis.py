@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 
 from pyqed.qchem import Molecule, TDCIS, cis_determinant_basis
 from pyqed.qchem.hf import RHF
@@ -26,6 +29,13 @@ def test_cis_determinant_basis_contains_reference_and_singles():
     np.testing.assert_array_equal(binary[0, 1], np.array([1, 0], dtype=np.int8))
     assert all(np.sum(det[0]) == nocc for det in binary)
     assert all(np.sum(det[1]) == nocc for det in binary)
+
+
+def test_cis_determinant_basis_rejects_rohf_occupations():
+    mf = SimpleNamespace(mo_occ=np.array([2.0, 1.0, 0.0]))
+
+    with pytest.raises(ValueError, match="ROHF"):
+        cis_determinant_basis(mf)
 
 
 def test_tdcis_field_free_preserves_norm_and_populations():

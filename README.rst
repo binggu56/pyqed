@@ -142,11 +142,13 @@ benchmark and document units, conventions, dependencies, and references.
 Citing PyQED
 ------------
 
-Use the metadata in ``CITATION.cff`` and record the exact PyQED release or Git
-commit used.  No project DOI is asserted until one appears in an archived
-release.  See the `citation guide
-<https://docs.pyqed.org/en/latest/citing.html>`_ for a reproducibility
-checklist.
+If you use PyQED in your research, please cite:
+
+Yujuan Xie, Xiaotong Zhu, and Bing Gu.
+**PyQED: A Python Framework for Ab Initio Geometric Quantum Dynamics.**
+*Chinese Journal of Chemical Physics* (2026).
+DOI: `10.1063/1674-0068/cjcp2510161
+<https://doi.org/10.1063/1674-0068/cjcp2510161>`_.
 
 License
 -------

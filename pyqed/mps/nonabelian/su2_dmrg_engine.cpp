@@ -16090,7 +16090,7 @@ bool MovingEnvironment::apply_compact_complementary_products_real(
                 );
 #ifdef _OPENMP
                 if (omp_in_parallel()) {
-#pragma omp atomic update
+#pragma omp atomic
                     ++raw_factor_gemm_calls_;
                 } else
 #endif
@@ -18932,7 +18932,7 @@ std::uint64_t MovingEnvironment::apply_persistent_output_group(
                         );
                     }
 #ifdef _OPENMP
-#pragma omp atomic update
+#pragma omp atomic
 #endif
                     ++operator_panel_cache_hits_;
                     std::copy_n(
@@ -19759,7 +19759,7 @@ void MovingEnvironment::pack_raw_execution_action_into(
                     std::copy_n(values + row*w*kb, w*kb,
                         left_target + (row*total_w+w_offset)*kb);
 #ifdef _OPENMP
-#pragma omp atomic update
+#pragma omp atomic
 #endif
                 ++operator_panel_cache_hits_;
             } else if (!combined) {
@@ -20146,7 +20146,7 @@ void MovingEnvironment::raw_dgemm(
     );
 #ifdef _OPENMP
     if (omp_in_parallel()) {
-#pragma omp atomic update
+#pragma omp atomic
         ++raw_factor_gemm_calls_;
     } else
 #endif
@@ -20188,7 +20188,7 @@ void MovingEnvironment::accumulate_raw_output_product(
     const std::size_t work_limit = tiny_output_kernel_work_limit();
 #ifdef _OPENMP
     if (omp_in_parallel()) {
-#pragma omp atomic update
+#pragma omp atomic
         ++raw_output_product_calls_;
     } else
 #endif
@@ -23460,7 +23460,7 @@ MovingEnvironment::apply_direct_complementary_actions_real_workspace(
         // Plans are computed once per trial vector and then read by all workers.
         if (cached_offset != absent) {
 #ifdef _OPENMP
-#pragma omp atomic update
+#pragma omp atomic
 #endif
             ++direct_product_cache_hits_;
         } else {

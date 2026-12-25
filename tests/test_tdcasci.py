@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from pyqed.qchem import Molecule, TDCASCI
 from pyqed.qchem.hf import RHF
@@ -83,7 +84,35 @@ def test_tdcasci_accepts_general_time_dependent_one_body_drive():
     def h1(time):
         return np.sin(0.3 * time) * drive
 
+    h_early = td.one_body_hamiltonian_matrix(0.2, h1_mo=h1)
+    h_late = td.one_body_hamiltonian_matrix(0.8, h1_mo=h1)
+    assert not np.allclose(h_early, h_late)
+    assert td._one_body_cache == {}
+
     traj = td.run(dt=0.05, nsteps=6, ci0=0, h1_mo=h1)
 
     np.testing.assert_allclose(traj.norms, 1.0, atol=1.0e-12)
     assert traj.ci.shape == (7, mc.binary.shape[0])
+    assert td._one_body_cache == {}
+
+
+def test_tdcasci_validates_time_grid_inputs():
+    td = TDCASCI(_h2_casci(nstates=2))
+
+    for dt in (0.0, -0.1, np.inf, -np.inf, np.nan, "invalid"):
+        with pytest.raises(ValueError, match="dt"):
+            td.run(dt=dt, nsteps=1)
+
+    for nsteps in (-1, 1.5, True, "2"):
+        with pytest.raises(ValueError, match="nsteps"):
+            td.run(dt=0.05, nsteps=nsteps)
+
+
+def test_tdcasci_accepts_zero_steps_as_an_initial_state_trajectory():
+    td = TDCASCI(_h2_casci(nstates=2))
+
+    traj = td.run(dt=0.05, nsteps=0)
+
+    np.testing.assert_array_equal(traj.times, np.array([0.0]))
+    assert traj.ci.shape == (1, td.ndet)
+    np.testing.assert_allclose(traj.norms, 1.0, atol=1.0e-12)

@@ -47,3 +47,8 @@ recursive-exclude pyqed *.dylib *.pyc *.so
 recursive-exclude pyqed *Bing*Mac*
 recursive-exclude pyqed *gugroup*
 recursive-exclude * __pycache__
+
+# Historical scripts excluded from package discovery in setup.py.
+exclude pyqed/integral.py pyqed/mps/results.py pyqed/models/ShinMetiuTBE.py
+exclude pyqed/gw/dmft.py pyqed/namd/eckart.py pyqed/namd/gmat.py
+exclude pyqed/dvr/sd.py pyqed/qchem/dvr/sd.py

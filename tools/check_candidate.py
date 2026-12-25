@@ -1,19 +1,26 @@
 """Verify an installed wheel from outside the checkout, with only runtime dependencies."""
 
 from importlib.metadata import distribution
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
 
 import pyqed
 from pyqed import qchem
+from pyqed.gw import BSE, GW, TDA
+from pyqed.namd import TDDFTDriver
+from pyqed.qchem.dft import RKS
 from pyqed.mps.nonabelian import _su2_kernel
 from pyqed.qchem.basis import _basis_path
 
 dist = distribution("pyqed")
 assert Path(pyqed.__file__).resolve() == Path(dist.locate_file("pyqed/__init__.py")).resolve()
 assert pyqed.__version__ == dist.version
-for name in ("RHF", "CASCI", "CASSCF", "CASPT2", "XMSCASPT2", "DMRG", "DMRGSCF"):
+for name in ("heom", "heom.deom", "floquet", "md", "ml", "narg", "qchem.mp"):
+    assert find_spec(f"pyqed.{name}") is not None, name
+assert all(item is not None for item in (BSE, GW, TDA, RKS, TDDFTDriver))
+for name in ("Molecule", "MP2", "RHF", "CASCI", "CASSCF", "CASPT2", "XMSCASPT2", "DMRG", "DMRGSCF"):
     assert callable(getattr(qchem, name)), name
 assert _su2_kernel is not None
 assert Path(_basis_path("sto-3g")).is_file()

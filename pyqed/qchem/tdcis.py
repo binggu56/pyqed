@@ -1,4 +1,9 @@
-"""Time-dependent CIS propagation in a fixed orbital basis."""
+"""Time-dependent CIS propagation in a fixed orbital basis.
+
+The implementation constructs the full CIS determinant-space Hamiltonian and
+uses the dense TD-CASCI propagator.  It is intended for modest orbital spaces,
+where the quadratic storage and cubic dense-linear-algebra costs are practical.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +18,20 @@ from pyqed.qchem.tdcasci import TDCASCI
 def _spin_occupations_from_mf(mf):
     mo_occ = np.asarray(mf.mo_occ)
     if mo_occ.ndim == 1:
-        occ = mo_occ > 0
+        singly_occupied = np.isclose(mo_occ, 1.0)
+        if np.any(singly_occupied):
+            raise ValueError(
+                "ROHF-style one-dimensional mo_occ arrays with singly occupied "
+                "orbitals are not supported by TD-CIS; use an RHF reference or "
+                "spin-resolved UHF occupations."
+            )
+        closed_shell = np.isclose(mo_occ, 0.0) | np.isclose(mo_occ, 2.0)
+        if not np.all(closed_shell):
+            raise ValueError(
+                "One-dimensional mo_occ arrays for TD-CIS must contain only "
+                "closed-shell occupations 0 and 2."
+            )
+        occ = np.isclose(mo_occ, 2.0)
         occ_a = occ.astype(np.int8)
         occ_b = occ.astype(np.int8)
     elif mo_occ.ndim == 2 and mo_occ.shape[0] == 2:
@@ -27,7 +45,13 @@ def _spin_occupations_from_mf(mf):
 
 
 def cis_determinant_basis(mf):
-    """Return determinant occupations for HF plus all spin-orbital singles."""
+    """Return determinant occupations for HF plus all spin-orbital singles.
+
+    Closed-shell RHF occupations (a one-dimensional 0/2 array) and
+    spin-resolved UHF occupations (a two-row 0/1 array) are supported.
+    ROHF-style one-dimensional arrays containing singly occupied orbitals are
+    rejected because this implementation does not define their spin assignment.
+    """
     occ_a, occ_b = _spin_occupations_from_mf(mf)
     ref = np.stack((occ_a, occ_b)).astype(np.int8, copy=True)
     determinants = [ref]
@@ -54,6 +78,10 @@ class TDCIS(TDCASCI):
     ``TDCIS`` reuses the fixed-orbital ``TDCASCI`` propagation machinery after
     restricting the determinant basis to the reference determinant and all
     single spin-orbital excitations.
+
+    The reference must provide either closed-shell RHF occupations or
+    spin-resolved UHF occupations.  Open-shell ROHF ``mo_occ`` arrays are not
+    supported; convert the reference to UHF before constructing ``TDCIS``.
     """
 
     def __init__(

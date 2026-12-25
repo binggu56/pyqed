@@ -39,6 +39,83 @@ function float32Base64(values) {
   return Buffer.from(buffer).toString("base64");
 }
 
+function assertNextVersions(packageJson, packageLock) {
+  const next = packageJson.dependencies.next;
+  assert.match(next, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/,
+    "Next.js must use an exact stable version");
+  const [major, minor, patch] = next.split(".").map(Number);
+  // Keep the existing security baseline while allowing later stable updates.
+  // The CI runtime audit remains responsible for newly disclosed advisories.
+  assert.ok(
+    major > 16 || (major === 16 && (minor > 4 || (minor === 4 && patch >= 1))),
+    "Next.js must be at least 16.4.1",
+  );
+  assert.equal(packageJson.devDependencies["eslint-config-next"], next,
+    "eslint-config-next must match Next.js");
+
+  for (const [name, group] of [["next", "dependencies"], ["eslint-config-next", "devDependencies"]]) {
+    assert.equal(packageLock.packages[""][group][name], next,
+      `lockfile root ${name} must match package.json`);
+    assert.equal(packageLock.packages[`node_modules/${name}`].version, next,
+      `locked ${name} must match package.json`);
+  }
+}
+
+function nextVersionFixture(version) {
+  return {
+    packageJson: {
+      dependencies: { next: version },
+      devDependencies: { "eslint-config-next": version },
+    },
+    packageLock: {
+      packages: {
+        "": {
+          dependencies: { next: version },
+          devDependencies: { "eslint-config-next": version },
+        },
+        "node_modules/next": { version },
+        "node_modules/eslint-config-next": { version },
+      },
+    },
+  };
+}
+
+test("Next.js version policy accepts aligned stable updates", () => {
+  for (const version of ["16.4.1", "16.4.3", "16.4.10", "16.5.0", "16.10.0", "17.0.0"]) {
+    const { packageJson, packageLock } = nextVersionFixture(version);
+    assertNextVersions(packageJson, packageLock);
+  }
+});
+
+test("Next.js version policy rejects downgrades and non-stable specifications", () => {
+  for (const version of ["15.9.9", "16.3.99", "16.4.0"]) {
+    const { packageJson, packageLock } = nextVersionFixture(version);
+    assert.throws(() => assertNextVersions(packageJson, packageLock), /at least 16\.4\.1/);
+  }
+  for (const version of ["^16.4.3", "~16.4.3", ">=16.4.1", "latest", "16.4", "16.04.3", "16.4.3-canary.1", "17.0.0-rc.1"]) {
+    const { packageJson, packageLock } = nextVersionFixture(version);
+    assert.throws(() => assertNextVersions(packageJson, packageLock), /exact stable version/);
+  }
+});
+
+test("Next.js version policy rejects manifest and lockfile drift", () => {
+  const { packageJson, packageLock } = nextVersionFixture("16.4.3");
+  packageJson.devDependencies["eslint-config-next"] = "16.4.1";
+  assert.throws(() => assertNextVersions(packageJson, packageLock), /eslint-config-next must match/);
+
+  for (const [name, group] of [["next", "dependencies"], ["eslint-config-next", "devDependencies"]]) {
+    const rootDrift = nextVersionFixture("16.4.3");
+    rootDrift.packageLock.packages[""][group][name] = "16.4.1";
+    assert.throws(() => assertNextVersions(rootDrift.packageJson, rootDrift.packageLock),
+      new RegExp(`lockfile root ${name} must match`));
+
+    const resolvedDrift = nextVersionFixture("16.4.3");
+    resolvedDrift.packageLock.packages[`node_modules/${name}`].version = "16.4.1";
+    assert.throws(() => assertNextVersions(resolvedDrift.packageJson, resolvedDrift.packageLock),
+      new RegExp(`locked ${name} must match`));
+  }
+});
+
 test("exports the research-first PyQED homepage", async () => {
   const html = await page();
 
@@ -52,7 +129,7 @@ test("exports the research-first PyQED homepage", async () => {
     html,
     /<h1[^>]*>[\s\S]*Electronic structure and[\s\S]*quantum dynamics in Python\./i,
   );
-  assert.match(html, /python -m pip install pyqed==0\.2\.0/i);
+  assert.match(html, /<code>pip install pyqed<\/code>/i);
   assert.match(html, /Open the User Guide/i);
   assert.match(
     html,
@@ -69,11 +146,12 @@ test("exports the research-first PyQED homepage", async () => {
   );
 
   const workflows = section(html, "workflows");
-  assert.equal((workflows.match(/data-workflow=/gi) ?? []).length, 4);
+  assert.equal((workflows.match(/data-workflow=/gi) ?? []).length, 5);
   for (const slug of [
     "electronic-structure",
     "nonadiabatic-dynamics",
     "open-systems",
+    "nonlinear-spectroscopy",
     "tensor-networks",
   ]) {
     assert.match(workflows, new RegExp(`data-workflow="${slug}"`, "i"));
@@ -90,7 +168,6 @@ test("exports the research-first PyQED homepage", async () => {
   assert.match(html, /RHF energy: -1\.11675931 Ha/i);
   assert.match(html, /10\.1063\/1674-0068\/cjcp2510161/i);
   assert.match(html, /10\.5281\/zenodo\.21316543/i);
-  assert.match(html, /10\.5281\/zenodo\.21316544/i);
   assert.doesNotMatch(html, /chatgpt\.site|codex-preview|Your site is taking shape/i);
 
   const jsonLdMatch = html.match(
@@ -98,9 +175,11 @@ test("exports the research-first PyQED homepage", async () => {
   );
   assert.ok(jsonLdMatch, "software JSON-LD should be rendered");
   const jsonLd = JSON.parse(jsonLdMatch[1]);
-  assert.equal(jsonLd.softwareVersion, "0.2.0");
+  assert.equal(jsonLd.softwareVersion, "0.3.0");
+  assert.equal(jsonLd.downloadUrl, "https://pypi.org/project/pyqed/0.3.0/");
+  assert.equal(jsonLd.releaseNotes, "https://github.com/binggu56/pyqed/releases/tag/v0.3.0");
   assert.equal(jsonLd.maintainer.name, "Bing Gu");
-  assert.equal(jsonLd.identifier.value, "10.5281/zenodo.21316544");
+  assert.equal(jsonLd.identifier.value, "v0.3.0");
   assert.equal(jsonLd.isPartOf.identifier.value, "10.5281/zenodo.21316543");
 });
 
@@ -132,6 +211,8 @@ test("exports the release-pinned examples library", async () => {
   assert.match(html, /Copy code/i);
   assert.match(html, /Copy run command/i);
   assert.match(html, /Full source · v0\.2\.0/i);
+  assert.match(html, /Full source · v0\.3\.0/i);
+  assert.match(html, /blob\/v0\.3\.0\/examples\/quickstart\.py/i);
   assert.doesNotMatch(html, /chatgpt\.site/i);
 });
 
@@ -328,6 +409,23 @@ test("validates encoded scalar fields and ESP density mappings", () => {
     }),
     /non-negative integer/i,
   );
+  assert.throws(
+    () => validateSceneMessage({
+      type: "pyqed:scene",
+      scene: {
+        version: 1,
+        kind: "pyqed-scene",
+        molecule: null,
+        fields: [{
+          ...esp,
+          surface_field: undefined,
+          metadata: JSON.parse('{"__proto__":{"polluted":true}}'),
+        }],
+      },
+    }),
+    /unsafe or overlong key/i,
+  );
+  assert.equal({}.polluted, undefined);
 });
 
 test("validates, normalizes, and displaces nested normal-mode scenes", () => {
@@ -605,7 +703,8 @@ test("uses a static, repository-owned deployment", async () => {
   assert.match(nextConfig, /trailingSlash:\s*true/);
   assert.match(nextConfig, /unoptimized:\s*true/);
   assert.match(packageJson.scripts.build, /^next build$/);
-  assert.equal(packageJson.dependencies.next, "16.2.10");
+  const packageLock = JSON.parse(await readFile(new URL("package-lock.json", projectRoot), "utf8"));
+  assertNextVersions(packageJson, packageLock);
   assert.equal(packageJson.dependencies["3dmol"], "2.5.5");
   assert.doesNotMatch(packageText, /vinext|wrangler|drizzle|cloudflare/i);
   assert.doesNotMatch(layout, /Analytics/);
@@ -613,7 +712,7 @@ test("uses a static, repository-owned deployment", async () => {
   assert.match(privacy, /no visitor tracking/i);
   assert.match(workflow, /actions\/deploy-pages@v4/);
   assert.match(workflow, /path:\s*website\/out/);
-  assert.match(sitemap, /https:\/\/pyqed\.org\/viewer/);
+  assert.match(sitemap, /^\s*url: "https:\/\/pyqed\.org\/viewer",\s*$/m);
   assert.match(moleculeViewer, /window\.location\.hash/);
   assert.match(moleculeViewer, /event\.source === window\.parent/);
   assert.match(moleculeViewer, /validateSceneMessage\(event\.data\)/);

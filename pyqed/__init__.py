@@ -34,6 +34,7 @@ def is_positive_def(a):
 
 _LAZY_ATTRS = {
     "view": ("pyqed.visualization", "view"),
+    "NormalMode": ("pyqed.visualization", "NormalMode"),
     "MoleculeView": ("pyqed.visualization", "MoleculeView"),
     "ScalarField3D": ("pyqed.visualization", "ScalarField3D"),
     "SceneView": ("pyqed.visualization", "SceneView"),

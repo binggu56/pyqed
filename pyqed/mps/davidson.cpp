@@ -37,6 +37,9 @@
 #endif
 
 namespace py = pybind11;
+#ifdef _MSC_VER
+using ssize_t = py::ssize_t;
+#endif
 
 using cdouble = std::complex<double>;
 

@@ -1,13 +1,43 @@
-"""Time-dependent CASCI propagation in a fixed active orbital basis."""
+"""Time-dependent CASCI propagation in a fixed active orbital basis.
+
+This implementation materializes dense determinant-space operators.  For
+``ndet`` determinants, storage scales as :math:`O(ndet^2)` and each dense
+matrix exponential scales as :math:`O(ndet^3)`.  It is therefore intended
+for small active spaces and reference calculations, not large determinant
+expansions.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from operator import index
 
 import numpy as np
 from scipy.linalg import expm
 
 from pyqed.qchem.mcscf.casci import contract_with_tdm1
+
+
+def _validate_dt(dt):
+    try:
+        value = float(dt)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("dt must be a finite positive number.") from exc
+    if not np.isfinite(value) or value <= 0.0:
+        raise ValueError("dt must be a finite positive number.")
+    return value
+
+
+def _validate_nsteps(nsteps):
+    if isinstance(nsteps, (bool, np.bool_)):
+        raise ValueError("nsteps must be a non-negative integer.")
+    try:
+        value = index(nsteps)
+    except TypeError as exc:
+        raise ValueError("nsteps must be a non-negative integer.") from exc
+    if value < 0:
+        raise ValueError("nsteps must be a non-negative integer.")
+    return value
 
 
 def _axis_to_index(axis):
@@ -98,6 +128,13 @@ class TDCASCI:
     active-MO basis.  The scalar core energy is included in reported energies
     but omitted from the propagated Hamiltonian because it is only a global
     phase.
+
+    Notes
+    -----
+    The propagator builds dense ``ndet`` by ``ndet`` matrices.  Memory scales
+    quadratically with the determinant count and the dense matrix exponential
+    used at every step scales cubically.  Use this solver for small active
+    spaces; it is not a sparse or matrix-free large-CI propagator.
     """
 
     def __init__(self, casci, interaction_mo=None, field=None, h1_mo=None):
@@ -258,24 +295,20 @@ class TDCASCI:
         """Evaluate an external field as a length-3 vector."""
         return _field_vector(self.field if field is None else field, time)
 
-    def _h1_source_value(self, time, h1_mo=None):
-        source = self.h1_mo if h1_mo is None else h1_mo
-        if source is None:
-            return None
-        return source(time) if callable(source) else source
-
     def one_body_hamiltonian_matrix(self, time, h1_mo=None):
         """Optional user-supplied one-body Hamiltonian contribution."""
-        op = self._h1_source_value(time, h1_mo=h1_mo)
-        if op is None:
+        source = self.h1_mo if h1_mo is None else h1_mo
+        if source is None:
             return np.zeros((self.ndet, self.ndet), dtype=complex)
-        if not callable(op):
+        time_dependent = callable(source)
+        op = source(time) if time_dependent else source
+        if not time_dependent:
             key = ("static_h1", id(op))
             cached = self._one_body_cache.get(key)
             if cached is not None:
                 return cached
         mat = self.one_body_matrix(op, ncomponents=1)[0]
-        if not callable(op):
+        if not time_dependent:
             self._one_body_cache[key] = mat
         return mat
 
@@ -336,14 +369,15 @@ class TDCASCI:
 
     def step(self, c, time, dt, field=None, h1_mo=None, *, basis="determinant", nstates=None):
         """Propagate one midpoint unitary step."""
+        dt = _validate_dt(dt)
         h_mid = self.effective_hamiltonian(
-            float(time) + 0.5 * float(dt),
+            float(time) + 0.5 * dt,
             field=field,
             h1_mo=h1_mo,
             basis=basis,
             nstates=nstates,
         )
-        return expm(-1j * float(dt) * h_mid) @ np.asarray(c, dtype=complex)
+        return expm(-1j * dt * h_mid) @ np.asarray(c, dtype=complex)
 
     def kick(self, c, strength=1.0e-4, axis="x", *, basis="determinant", nstates=None):
         """Apply an impulsive one-body interaction to the CI vector."""
@@ -403,14 +437,15 @@ class TDCASCI:
         store_state_coefficients=True,
     ):
         """Propagate a CASCI wavefunction for ``nsteps`` time steps."""
+        dt = _validate_dt(dt)
+        nsteps = _validate_nsteps(nsteps)
         basis_matrix, basis_key = self._basis_matrix(basis=basis, nstates=nstates)
         c = self.ci_vector(ci0, basis=basis_key, nstates=nstates)
         if kick is not None:
             c = self.kick(c, basis=basis_key, nstates=nstates, **kick)
         c0_det = self._to_determinant_basis(c, basis_matrix)
 
-        dt = float(dt)
-        times = float(t0) + dt * np.arange(int(nsteps) + 1, dtype=float)
+        times = float(t0) + dt * np.arange(nsteps + 1, dtype=float)
         ci = None
         if store_ci:
             ci = np.zeros((times.size, self.ndet), dtype=complex)
