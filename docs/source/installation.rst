@@ -40,6 +40,9 @@ To work from the **1.0.0rc1** source candidate:
    cd pyqed
    python -m pip install -e .
 
+On Intel Macs, the candidate requires Numba below 0.63 so pip can install
+prebuilt Numba and llvmlite wheels.
+
 The default source build compiles the required qchem accelerators and needs a
 supported C/C++ toolchain. It builds the qchem and MPS groups, including
 the reduced SU(2) extension. Use a fresh checkout or install the candidate
