@@ -135,7 +135,7 @@ def _compile_extension():
     darwin_cxx, darwin_flags = _darwin_compile_setup()
     cxx = os.environ.get("CXX") or darwin_cxx or sysconfig.get_config_var("CXX") or "c++"
     linux_blas_flags = _linux_cblas_setup(cxx)
-    build_dir = Path(os.environ.get("PYQED_MPS_CPP_BUILD", "/private/tmp/pyqed-mps-cpp"))
+    build_dir = Path(os.environ.get("PYQED_MPS_CPP_BUILD", Path(tempfile.gettempdir()) / "pyqed-mps-cpp"))
     build_dir.mkdir(parents=True, exist_ok=True)
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     ext_path = build_dir / ("_cpp_tdvp" + suffix)
@@ -240,7 +240,7 @@ def _initialize():
         not packaged.exists() or source.stat().st_mtime_ns > packaged.stat().st_mtime_ns
     )
     if source_is_newer and _enabled(
-        os.environ.get("PYQED_MPS_AUTO_CPP_TDVP", "1")
+        os.environ.get("PYQED_MPS_AUTO_CPP_TDVP", "0")
     ):
         module = _compile_extension()
         if module is None:
@@ -249,7 +249,7 @@ def _initialize():
         try:
             from . import _cpp_tdvp as module
         except Exception:
-            if not _enabled(os.environ.get("PYQED_MPS_AUTO_CPP_TDVP", "1")):
+            if not _enabled(os.environ.get("PYQED_MPS_AUTO_CPP_TDVP", "0")):
                 return
             module = _compile_extension()
             if module is None:

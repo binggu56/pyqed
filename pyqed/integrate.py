@@ -125,7 +125,12 @@ def dop853(rhs, y0, t_eval, rtol=1.0e-8, atol=1.0e-10,
 
 def solve_ivp(rhs, y0, t_eval, method="DOP853", rtol=1.0e-8,
               atol=1.0e-10, observer=None, save=True, **options):
-    """Integrate ``dy/dt = rhs(t, y)`` on a requested output grid."""
+    """Integrate ``dy/dt = rhs(t, y)`` on a requested output grid.
+
+    Krylov methods assume that ``rhs`` is a time-independent linear map.  The
+    adapter therefore evaluates ``rhs`` at the first requested time while
+    constructing each matrix-vector product.
+    """
     t_eval = _validate_t_eval(t_eval)
     method_key = normalize_method(method)
     if method_key == "dop853":
@@ -135,6 +140,16 @@ def solve_ivp(rhs, y0, t_eval, method="DOP853", rtol=1.0e-8,
             t_eval,
             rtol=rtol,
             atol=atol,
+            observer=observer,
+            save=save,
+            **options,
+        )
+    if method_key == "krylov":
+        initial_time = float(t_eval[0])
+        return krylov(
+            lambda y: rhs(initial_time, y),
+            y0,
+            t_eval,
             observer=observer,
             save=save,
             **options,
@@ -214,9 +229,7 @@ def expm_krylov(matvec, y, dt, krylov_dim=30, tol=1.0e-12):
 def krylov(matvec, y0, t_eval, krylov_dim=30, tol=1.0e-12,
            observer=None, save=True, progress=None):
     """Integrate a time-independent linear ODE with Krylov exponential steps."""
-    t_eval = np.asarray(t_eval, dtype=np.float64)
-    if t_eval.ndim != 1 or t_eval.size == 0:
-        raise ValueError("t_eval must be a non-empty one-dimensional array")
+    t_eval = _validate_t_eval(t_eval)
 
     y = np.ascontiguousarray(np.asarray(y0, dtype=np.complex128).reshape(-1))
     states = [y.copy()] if save else None

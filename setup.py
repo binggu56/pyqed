@@ -4,6 +4,7 @@
 """The setup script."""
 
 import glob
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ import sys
 from setuptools import Extension, setup
 from setuptools.archive_util import unpack_archive
 from setuptools.command.build_py import build_py as _build_py
+from setuptools.command.build_ext import build_ext as _build_ext
 from setuptools.command.install_egg_info import install_egg_info as _install_egg_info
 
 
@@ -19,6 +21,14 @@ def _is_sync_conflict_copy(module_path):
     """Exclude OneDrive conflict copies without deleting a developer's files."""
     filename = Path(module_path).name.lower()
     return "gugroup" in filename or "bing" in filename and "mac" in filename
+
+
+# Incomplete research notes in the historical source tree are not modules.
+_NON_MODULES = {
+    "pyqed.integral", "pyqed.mps.results", "pyqed.models.ShinMetiuTBE",
+    "pyqed.gw.dmft", "pyqed.namd.eckart", "pyqed.namd.gmat",
+    "pyqed.dvr.sd", "pyqed.qchem.dvr.sd",
+}
 
 
 class _CleanBuildPy(_build_py):
@@ -35,6 +45,7 @@ class _CleanBuildPy(_build_py):
             module
             for module in modules
             if not _is_sync_conflict_copy(module[2])
+            and f"{package}.{module[1]}" not in _NON_MODULES
         ]
 
     def find_data_files(self, package, src_dir):
@@ -43,6 +54,48 @@ class _CleanBuildPy(_build_py):
             for path in super().find_data_files(package, src_dir)
             if not _is_sync_conflict_copy(path)
         ]
+
+
+class _LinkedBuildExt(_build_ext):
+    @staticmethod
+    def _openmp_runtime(ext):
+        return next((Path(arg) for arg in ext.extra_link_args or ()
+                     if Path(arg).is_absolute() and Path(arg).name == "libomp.dylib"), None)
+
+    def build_extensions(self):
+        force, compiler_force = self.force, self.compiler.force
+        try:
+            if sys.platform == "darwin":
+                for ext in self.extensions:
+                    runtime = self._openmp_runtime(ext)
+                    output = Path(self.get_ext_fullpath(ext.name))
+                    if runtime is None or not output.exists():
+                        continue
+                    linked = subprocess.run(["otool", "-L", str(output)], check=True,
+                                            capture_output=True, text=True).stdout
+                    libraries = [line.strip().split(" (", 1)[0] for line in linked.splitlines()[1:]]
+                    if str(runtime) not in libraries:
+                        # Decide before parallel compilation: timestamps do not
+                        # account for a changed OpenMP runtime or link flags.
+                        self.force = self.compiler.force = True
+                        break
+            super().build_extensions()
+        finally:
+            self.force, self.compiler.force = force, compiler_force
+
+    def build_extension(self, ext):
+        super().build_extension(ext)
+        runtime = self._openmp_runtime(ext)
+        if sys.platform == "darwin" and runtime is not None:
+            # Vendors use different install names, including build-machine
+            # absolute paths. Resolve the actual ID rather than assuming @rpath.
+            identity = subprocess.run(["otool", "-D", str(runtime)], check=True,
+                                      capture_output=True, text=True).stdout
+            install_name = identity.splitlines()[-1].strip()
+            subprocess.run(
+                ["install_name_tool", "-change", install_name,
+                 str(runtime), self.get_ext_fullpath(ext.name)], check=True,
+            )
 
 
 class _CleanInstallEggInfo(_install_egg_info):
@@ -90,9 +143,10 @@ def _cpp_include_dirs(np):
     return include_dirs
 
 
-def _mps_openmp_flags():
+def _mps_openmp_flags(requested=None):
     """Return optional OpenMP compile and link flags for native MPS kernels."""
-    requested = os.environ.get("PYQED_MPS_OPENMP", "auto").strip().lower()
+    requested = (os.environ.get("PYQED_MPS_OPENMP", "auto") if requested is None
+                 else requested).strip().lower()
     if requested in {"0", "false", "no", "off"}:
         return [], []
     if sys.platform == "win32":
@@ -121,6 +175,15 @@ def _mps_openmp_flags():
         archive = library / "libomp.a"
         runtime = dylib if dylib.exists() else archive
         if (include / "omp.h").exists() and runtime.exists():
+            # Share PyTorch's runtime when present; loading two libomp copies
+            # aborts as soon as both libraries enter a parallel region.
+            if not explicit:
+                torch_spec = importlib.util.find_spec("torch")
+                if torch_spec is not None and torch_spec.origin:
+                    shared = Path(torch_spec.origin).parent / "lib" / "libomp.dylib"
+                    if shared.exists():
+                        runtime = shared
+                        library = shared.parent
             link_args = [str(runtime)]
             if runtime.suffix == ".dylib":
                 link_args.append("-Wl,-rpath," + str(library))
@@ -145,7 +208,7 @@ def _extensions_to_build():
         )
     groups = {
         item.strip().lower()
-        for item in os.environ.get("PYQED_EXTENSION_GROUPS", "qchem").split(",")
+        for item in os.environ.get("PYQED_EXTENSION_GROUPS", "qchem,mps").split(",")
         if item.strip()
     }
     valid_groups = {"all", "qchem", "heom", "mps", "letta", "ldr"}
@@ -198,16 +261,35 @@ def _extensions_to_build():
         # Accelerate is available on macOS.  Generic Linux wheels must retain
         # the extension's internal fallback instead of assuming a system BLAS
         # development library is installed on the target machine.
+        qchem_openmp_compile, qchem_openmp_link = _mps_openmp_flags(
+            os.environ.get("PYQED_QCHEM_OPENMP", "auto"))
+        extensions.append(Extension(
+            "pyqed.qchem._ao2mo", ["pyqed/qchem/_ao2mo.cpp"],
+            include_dirs=cpp_include_dirs, language="c++",
+            extra_compile_args=cpp_compile_args,
+            extra_link_args=accelerate_link_args, optional=False))
         casscf_libraries = []
         casscf_macros = []
         extensions.append(
             Extension(
-                "pyqed.qchem._integrals_cpp",
-                ["pyqed/qchem/_integrals.cpp"],
+                "pyqed.qchem._gaussian_grid",
+                ["pyqed/qchem/gaussian_grid.cpp"],
                 include_dirs=cpp_include_dirs,
                 language="c++",
-                extra_compile_args=qchem_integral_compile_args,
-                extra_link_args=qchem_integral_link_args,
+                extra_compile_args=cpp_compile_args + qchem_openmp_compile,
+                extra_link_args=qchem_openmp_link,
+                optional=False,
+            )
+        )
+        extensions.append(
+            Extension(
+                "pyqed.qchem._integrals_cpp",
+                ["pyqed/qchem/_integrals.cpp"],
+                depends=["pyqed/qchem/_boys.hpp", "pyqed/qchem/ri_derivatives.hpp"],
+                include_dirs=cpp_include_dirs,
+                language="c++",
+                extra_compile_args=qchem_integral_compile_args + qchem_openmp_compile,
+                extra_link_args=qchem_integral_link_args + qchem_openmp_link,
                 optional=False,
             )
         )
@@ -217,8 +299,8 @@ def _extensions_to_build():
                 ["pyqed/qchem/_casscf_cpp.cpp"],
                 include_dirs=cpp_include_dirs,
                 language="c++",
-                extra_compile_args=cpp_compile_args,
-                extra_link_args=accelerate_link_args,
+                extra_compile_args=cpp_compile_args + qchem_openmp_compile,
+                extra_link_args=accelerate_link_args + qchem_openmp_link,
                 libraries=casscf_libraries,
                 define_macros=casscf_macros,
                 optional=False,
@@ -265,17 +347,36 @@ def _extensions_to_build():
                 optional=False,
             )
         )
+        if groups.intersection({"mps", "all"}):
+            import pybind11
+            extensions.append(Extension(
+                "pyqed.mps._cpp_davidson", ["pyqed/mps/davidson.cpp"],
+                depends=["pyqed/linalg/davidson.hpp", "pyqed/mps/nonabelian/su2_coupling_core.hpp"],
+                include_dirs=cpp_include_dirs + [pybind11.get_include()],
+                language="c++",
+                extra_compile_args=cpp_compile_args + mps_openmp_compile_args,
+                extra_link_args=accelerate_link_args + mps_openmp_link_args,
+                optional=True,
+            ))
         extensions.append(
             Extension(
                 "pyqed.mps.nonabelian._su2_kernel",
                 [
                     "pyqed/mps/nonabelian/_su2_kernel.pyx",
                     "pyqed/mps/nonabelian/su2_dmrg_engine.cpp",
+                    "pyqed/mps/nonabelian/nc_spatial_plan.cpp",
+                    "pyqed/mps/nonabelian/nc_spatial_sweep.cpp",
                 ],
                 depends=[
                     "pyqed/mps/nonabelian/su2_dmrg_engine.hpp",
                     "pyqed/mps/nonabelian/su2_coupling_core.hpp",
-                    "pyqed/mps/dmrg_linalg_core.hpp",
+                    "pyqed/mps/nonabelian/orbital_rank.hpp",
+                    "pyqed/mps/nonabelian/nc_spatial_plan.hpp",
+                    "pyqed/mps/nonabelian/nc_multiplet_sweep.pxi",
+                    "pyqed/mps/nonabelian/nc_cbe.pxi",
+                    "pyqed/mps/nonabelian/nc_two_site.pxi",
+                    "pyqed/mps/nonabelian/nc_pair_action.hpp",
+                    "pyqed/linalg/davidson.hpp",
                 ],
                 include_dirs=cpp_include_dirs,
                 language="c++",
@@ -283,16 +384,18 @@ def _extensions_to_build():
                 extra_link_args=accelerate_link_args + mps_openmp_link_args + (
                     ["-ldl"] if sys.platform.startswith("linux") else []
                 ),
-                optional=True,
+                optional=False,
             )
         )
+        ldr_compile, ldr_link = _mps_openmp_flags(os.environ.get("PYQED_LDR_OPENMP", "auto"))
         extensions.append(
             Extension(
                 "pyqed.ldr._kernels_cpp",
                 ["pyqed/ldr/_kernels.cpp"],
                 include_dirs=cpp_include_dirs,
                 language="c++",
-                extra_compile_args=cpp_compile_args,
+                extra_compile_args=cpp_compile_args + ldr_compile,
+                extra_link_args=ldr_link,
                 optional=True,
             )
         )
@@ -365,6 +468,7 @@ if any(
 # accelerators plus explicitly requested optional extension groups.
 setup(
     cmdclass={
+        "build_ext": _LinkedBuildExt,
         "build_py": _CleanBuildPy,
         "install_egg_info": _CleanInstallEggInfo,
     },

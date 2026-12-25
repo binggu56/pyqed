@@ -106,6 +106,8 @@ def ci_sigma(mc, vector):
     """
     Apply the active-space CI Hamiltonian to ``vector``.
     """
+    if getattr(mc, "ci_basis", None) == "csf":
+        return mc.csf_sigma(vector)
     if hasattr(mc, "ci_sigma"):
         return mc.ci_sigma(vector)
     hci = ci_hamiltonian_matrix(mc)
@@ -116,6 +118,8 @@ def ci_diagonal(mc):
     """
     Return the active-space CI Hamiltonian diagonal excluding core energy.
     """
+    if getattr(mc, "ci_basis", None) == "csf":
+        return mc._csf_hamiltonian.diagonal
     if hasattr(mc, "ci_diagonal"):
         return mc.ci_diagonal()
     return np.diag(ci_hamiltonian_matrix(mc))
@@ -203,13 +207,27 @@ def _transition_rdms_with_core(mc, cibra, ciket, nmo=None):
     if nmo is None:
         nmo = int(getattr(mc.mf, "nmo", nocc))
 
-    tdm1_act = make_tdm1(cibra, ciket, mc.binary, sc1)
-    tdm2_act = make_tdm2(cibra, ciket, mc.binary, sc1, sc2)
+    if getattr(mc, "ci_basis", None) == "csf":
+        tdm1_act, tdm2_act = mc._csf_densities(cibra, ciket, 2)
+    else:
+        tdm1_act = make_tdm1(cibra, ciket, mc.binary, sc1)
+        tdm2_act = make_tdm2(cibra, ciket, mc.binary, sc1, sc2)
 
+    return _embed_transition_rdms(tdm1_act, tdm2_act, ncore, nmo)
+
+
+def _embed_transition_rdms(tdm1_act, tdm2_act, ncore, nmo, *, diagonal=False):
+    """Embed active densities, including pure closed-shell terms for unit overlap."""
+    nocc = ncore + len(tdm1_act)
     tdm1 = np.zeros((nmo, nmo), dtype=np.result_type(tdm1_act, tdm2_act, float))
     tdm1[ncore:nocc, ncore:nocc] = tdm1_act
 
     tdm2_occ = np.zeros((nocc, nocc, nocc, nocc), dtype=tdm1.dtype)
+    if diagonal:
+        eye = np.eye(ncore)
+        tdm1[:ncore, :ncore] = 2 * eye
+        tdm2_occ[:ncore, :ncore, :ncore, :ncore] = (
+            4 * np.einsum("ij,kl->ijkl", eye, eye) - 2 * np.einsum("il,jk->ijkl", eye, eye))
     for i in range(ncore):
         tdm2_occ[i, i, ncore:nocc, ncore:nocc] = 2.0 * tdm1_act
         tdm2_occ[ncore:nocc, ncore:nocc, i, i] = 2.0 * tdm1_act

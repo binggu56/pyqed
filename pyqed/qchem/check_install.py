@@ -27,6 +27,8 @@ REQUIRED_ACCELERATORS = (
         "pyqed.qchem._rys_cy",
         ("compute_dense_eri_blocked_rys", "direct_jk_spherical_sp_rys"),
     ),
+    ("AO to MO transforms", "pyqed.qchem._ao2mo", ("packed_half_transform", "dense_pair_transform")),
+    ("Gaussian grid", "pyqed.qchem._gaussian_grid", ("derivatives",)),
     ("CAS kernels", "pyqed.qchem._casscf_cpp", ("ci_hamiltonian",)),
     (
         "periodic density-fitting kernels",

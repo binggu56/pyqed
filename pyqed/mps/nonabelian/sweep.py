@@ -11,6 +11,7 @@ import resource
 import sys
 import time
 import numpy as np
+from pyqed import tensor_execution as tx
 
 from pyqed.mps.su2 import SpinChargeSector, fuse_charge_spin_sectors
 
@@ -32,6 +33,7 @@ from .contraction import (
     normalize_site_tensor_layout,
     split_mps_sites_from_packed,
 )
+from .sweep_control import SweepControl
 from .decompose import state_averaged_svd_two_site
 from .linalg import sector_state_weight
 from .mps import MPS
@@ -298,7 +300,8 @@ def _identity_mpo_factors_for_sites_and_mpo(sites, mpo_factors):
 
     identity_factors = []
     for site, factor in zip(sites, mpo_factors):
-        if isinstance(factor, (MPOCore, IrreducibleMPO, RankCoupledMPO)):
+        if (isinstance(factor, (MPOCore, IrreducibleMPO, RankCoupledMPO))
+                and not any(getattr(q, "point_group", 0) for q in site.qns[1])):
             phys_leg = factor.phys_out_leg
         else:
             physical_slices = _tensor_dense_layout(site)["sector_slices"][1]
@@ -741,6 +744,10 @@ class MovingEnvironment:
 def sweep_once(
     sites,
     *,
+    algorithm="two_site",
+    cbe_expansion=8,
+    cbe_selection="shrewd",
+    cbe_preselection=None,
     direction="lr",
     solver=None,
     local_operator=None,
@@ -812,6 +819,8 @@ def sweep_once(
         state averaging.
     local_solver_kwargs
         Optional keyword arguments forwarded to the Davidson local solver.
+        Owned SU(2) sweeps accept ``workspace_budget_bytes`` (default 32 MiB)
+        to control the memory cap on the requested Davidson subspace.
     local_guess_cache
         Optional mapping from bond index to a previously optimized rank-4
         two-site tensor used as the initial guess for the local Davidson solve.
@@ -891,6 +900,29 @@ def sweep_once(
         Each bond update may include a ``local_objective`` payload reported by
         the solver callback.
     """
+    if algorithm not in {"two_site", "one_site_cbe"}:
+        raise ValueError("algorithm must be two_site or one_site_cbe")
+    if algorithm == "one_site_cbe":
+        if (local_solver is not None or solver is not None or post_split is not None
+                or int((local_solver_kwargs or {}).get("nstates", 1)) != 1
+                or root_target_mpo_factors is not None):
+            raise ValueError("CBE requires the single-root ground-state local solver")
+        if int(cbe_expansion) != cbe_expansion or cbe_expansion < 1:
+            raise ValueError("cbe_expansion must be a positive multiplet count")
+        if mixer_zero_block_noise_scale:
+            raise ValueError("CBE uses residual expansion rather than a zero-block noise mixer")
+        from .cbe import solve_cbe
+        from ._su2_kernel import SectorDecomposition
+        cbe_update_engine = SectorDecomposition()
+        def local_solver(bond, direction, merged, operator, **kwargs):
+            return solve_cbe(merged, operator, direction=direction,
+                             expansion_size=cbe_expansion, selection=cbe_selection,
+                             preselection_size=cbe_preselection,
+                             site_tensors=(updated_sites[bond], updated_sites[bond+1]),
+                             sweep_engine=cbe_update_engine,
+                             **kwargs)
+        store_orthonormal_renormalized_operators = False
+        canonical_local_norm = False
     input_mps = sites if isinstance(sites, MPS) else None
     sites = input_mps.tensors if input_mps is not None else sites
     if len(sites) < 2:
@@ -1113,7 +1145,7 @@ def sweep_once(
         and root_sites is None
         and root_target_mpo_factors is None
         and not force_canonical_local_norm
-        and str(max_bond_mode).lower() == "reduced"
+        and str(max_bond_mode).lower() in {"reduced", "per_sector", "states"}
         and (
             int(nlocal_states) == 1
             or int(
@@ -1175,15 +1207,21 @@ def sweep_once(
             max_component_elements=4 * 1024 * 1024,
             max_transform_elements=4 * 1024 * 1024,
             davidson_tolerance=float(
-                local_solver_kwargs.get("tol", 1.0e-8)
+                local_solver_kwargs.get("tol_residual")
+                if local_solver_kwargs.get("tol_residual") is not None
+                else np.sqrt(local_solver_kwargs.get("tol", 1.0e-8))
             ),
             max_iterations=int(
                 local_solver_kwargs.get("itermax", 100)
             ),
             max_space=local_solver_kwargs.get("max_space"),
-            workspace_budget_bytes=32 * 1024 * 1024,
+            workspace_budget_bytes=int(
+                local_solver_kwargs.get("workspace_budget_bytes", 32 * 1024 * 1024)
+            ),
             workspace_basis_arrays=3,
-            accept_unconverged=True,
+            accept_unconverged=bool(
+                local_solver_kwargs.get("allow_unconverged_roots", False)
+            ),
         )
         lifecycle_owner.cpp_state_owned = True
         for record_index, record in enumerate(records):
@@ -1262,7 +1300,7 @@ def sweep_once(
                             float(value) for value in state_weights
                         ],
                         "state_average_energy": float(
-                            np.dot(state_weights, state_energies)
+                            tx.dot(state_weights, state_energies)
                         ),
                         "state_averaged_svd": True,
                         "block_davidson": True,
@@ -1457,7 +1495,7 @@ def sweep_once(
             else lifecycle_owner.su2_moving_environment
         )
         cpp_owned_bond_loop = bool(
-            getattr(lifecycle_owner, "cpp_owned_bond_loop", False)
+            local_solver is None and getattr(lifecycle_owner, "cpp_owned_bond_loop", False)
         )
         if (
             cpp_owned_bond_loop
@@ -1500,13 +1538,17 @@ def sweep_once(
                         1.0e-12,
                     ),
                     davidson_tolerance=float(
-                        bond_local_solver_kwargs.get("tol", 1.0e-8)
+                        bond_local_solver_kwargs.get("tol_residual")
+                        if bond_local_solver_kwargs.get("tol_residual") is not None
+                        else np.sqrt(bond_local_solver_kwargs.get("tol", 1.0e-8))
                     ),
                     max_iterations=int(
                         bond_local_solver_kwargs.get("itermax", 100)
                     ),
                     max_space=bond_local_solver_kwargs.get("max_space"),
-                    accept_unconverged=True,
+                    accept_unconverged=bool(
+                        bond_local_solver_kwargs.get("allow_unconverged_roots", False)
+                    ),
                 )
             except (RuntimeError, ValueError):
                 cpp_owned_solve = None
@@ -2276,7 +2318,7 @@ def _dense_deflated_local_root(
     if Q.shape[1] <= 0:
         raise ValueError("Deflated local root subspace is empty.")
     Hproj = Q.conj().T @ H @ Q
-    evals, evecs = np.linalg.eigh(0.5 * (Hproj + Hproj.conj().T))
+    evals, evecs = tx.eigh(0.5 * (Hproj + Hproj.conj().T))
     idx = int(np.argmin(np.real(evals)))
     vec = Q @ evecs[:, idx]
     norm = float(np.linalg.norm(vec))
@@ -2428,7 +2470,7 @@ def _state_average_root_environment_update(
         "state_averaged_svd": True,
         "state_average_weights": [float(x) for x in weights],
         "state_energies": state_energies,
-        "state_average_energy": float(np.dot(weights[: len(state_energies)], state_energies))
+        "state_average_energy": float(tx.dot(weights[: len(state_energies)], state_energies))
         if len(state_energies) == len(weights)
         else None,
         "root_objectives": root_objectives,
@@ -2473,7 +2515,7 @@ def _state_average_energy(history_entry):
     if energies is not None:
         energies = np.asarray(energies, dtype=float).reshape(-1)
         if weights.size == energies.size and weights.size:
-            return float(np.dot(weights, energies))
+            return float(tx.dot(weights, energies))
         return float(np.mean(energies))
     if "state_average_energy" in history_entry:
         return float(history_entry["state_average_energy"])
@@ -2566,7 +2608,7 @@ def _summarize_objectives(updates):
         summary["state_energies"] = state_energies
         summary["state_average_weights"] = [float(value) for value in state_weights]
         summary["state_average_energy"] = float(
-            np.dot(state_weights, state_energies)
+            tx.dot(state_weights, state_energies)
         )
         summary["energy"] = float(state_energies[0])
     return summary
@@ -2677,6 +2719,10 @@ def _default_mpo_local_solver_schedule(*, sweep_idx, direction, history):
 def run_sweeps(
     sites,
     *,
+    algorithm="two_site",
+    cbe_expansion=8,
+    cbe_selection="shrewd",
+    cbe_preselection=None,
     nsweeps=1,
     start_direction="lr",
     alternate=True,
@@ -2694,7 +2740,10 @@ def run_sweeps(
     retain_sector_topology=False,
     conv_tol=None,
     converge_on_full_sweeps=False,
+    converge_on_energy_only=False,
     measure=None,
+    on_pass=None,
+    on_pass_every=1,
     prefer_reduced_local_operator=False,
     canonical_local_norm=False,
     warm_start_bonds=False,
@@ -2704,6 +2753,7 @@ def run_sweeps(
     mixer_nsweeps=1,
     record_post_update_energy=False,
     compute_final_expectation=True,
+    reuse_untruncated_terminal_energy=False,
     evaluate_root_energies_each_sweep=True,
     state_average_root_environments=False,
     state_average_local_norm=False,
@@ -2720,6 +2770,16 @@ def run_sweeps(
 ):
     """
     Run repeated non-Abelian sweeps with simple history/convergence tracking.
+
+    ``algorithm="one_site_cbe"`` selects the reduced shrewd-selection adaptation
+    of Gleis, Li and von Delft, PRL 130, 246402 (2023),
+    doi:10.1103/PhysRevLett.130.246402, supplement Fig. S-2/Table I.
+    ``cbe_expansion`` adds at most this many reduced multiplets before final
+    truncation. ``cbe_preselection`` optionally sets the intermediate budget;
+    ``cbe_selection="exact"`` selects the full DD validation reference.
+    Only open, single-root, canonical-metric problems are supported. Orbital
+    solves use compiled one-site actions and factorized QR/SVD updates.
+    Pair layout/setup remains; full-sweep single-site scaling is not claimed.
 
     Parameters
     ----------
@@ -2741,6 +2801,12 @@ def run_sweeps(
     measure
         Optional callable returning a scalar diagnostic for one sweep result.
         Defaults to the maximum per-bond truncation error of that sweep.
+    reuse_untruncated_terminal_energy
+        For a compiled single-root sweep, use the terminal Rayleigh quotient
+        when its split discards only roundoff weight. Otherwise contract the MPS.
+    on_pass
+        Optional observer called with the current sites and history entry every on_pass_every
+        directional passes. Treat the supplied state and record as read-only.
     mixer_zero_block_noise_scale
         Optional tiny Gaussian noise used to seed the active two-site initial
         guess on symmetry-allowed zero-valued local blocks during the first few
@@ -2785,6 +2851,35 @@ def run_sweeps(
         trace. Without ``mpo_factors``, ``energy`` falls back to the objective
         trace if available.
     """
+    if on_pass_every < 1:
+        raise ValueError("on_pass_every must be positive.")
+    control = SweepControl(nsweeps, algorithm=algorithm, tolerance=conv_tol,
+                           max_bond_mode=max_bond_mode, energy_only=converge_on_energy_only)
+    max_bond_mode = control.max_bond_mode
+    if (tx.cuda_active() and su2_moving_environment is not None and mpo_factors
+            and solver is None and local_operator is None and root_target_mpo_factors is None
+            and not record_post_update_energy and bond_coupling == "left"
+            and (algorithm != "one_site_cbe" or cbe_selection == "shrewd")
+            and all(getattr(f, "normal_complementary_owner", None) is su2_moving_environment
+                    and getattr(f, "normal_complementary_fully_reduced", False) for f in mpo_factors)):
+        from .spin_sweep import run_cuda_spin_sweeps
+        return run_cuda_spin_sweeps(su2_moving_environment,sites,control,
+            start_direction=_normalize_direction(start_direction),alternate=alternate,
+            max_bond=max_bond,cutoff=cutoff,retain_sector_topology=retain_sector_topology,
+            local_solver_kwargs=local_solver_kwargs,local_solver_schedule=local_solver_schedule,
+            measure=measure,on_pass=on_pass,on_pass_every=on_pass_every,converge_on_full_sweeps=converge_on_full_sweeps,
+            cbe_expansion=cbe_expansion,cbe_preselection=cbe_preselection,verbose=verbose,
+            initial_root_sites=initial_root_sites,
+            mixer_zero_block_noise_scale=mixer_zero_block_noise_scale,mixer_nsweeps=mixer_nsweeps,
+            mixer_zero_block_noise_seed=mixer_zero_block_noise_seed)
+    if algorithm == "one_site_cbe":
+        if getattr(sites, "bc", "finite") != "finite":
+            raise ValueError("CBE currently requires open MPS boundaries")
+        # CBE uses the contextual operator path and compiled factor updates.
+        su2_moving_environment = None
+        canonical_local_norm = False
+        require_symbolic_renormalized_operators = False
+        store_orthonormal_renormalized_operators = False
     input_multiroot = sites if isinstance(sites, MultiRootMPS) else None
     input_mps = sites if isinstance(sites, MPS) else None
     if input_multiroot is not None:
@@ -2879,7 +2974,7 @@ def run_sweeps(
             else None
         )
 
-    for sweep_idx in range(int(nsweeps)):
+    for sweep_idx in control.steps:
         resolved_schedule = _resolve_local_solver_schedule(
             local_solver_schedule,
             sweep_idx=sweep_idx,
@@ -2910,6 +3005,10 @@ def run_sweeps(
         try:
             sweep_result = sweep_once(
                 current_sites,
+                algorithm=algorithm,
+                cbe_expansion=cbe_expansion,
+                cbe_selection=cbe_selection,
+                cbe_preselection=cbe_preselection,
                 direction=direction,
                 solver=solver,
                 local_operator=local_operator,
@@ -2974,6 +3073,25 @@ def run_sweeps(
             current_sites = [site.copy() for site in last_root_sites[0]]
         else:
             current_sites = sweep_result["sites"]
+        notify_pass = on_pass is not None and (sweep_idx + 1) % on_pass_every == 0
+        use_terminal_energy = (
+            reuse_untruncated_terminal_energy and sweep_nlocal_states == 1
+            and sweep_result.get("cpp_owned_half_sweep")
+            and sweep_result.get("terminal_local_energy") is not None
+            and abs(sweep_result["updates"][-1]["trunc_err"]) <= np.finfo(float).eps
+        )
+        if (
+            ((compute_final_expectation and not use_terminal_energy) or notify_pass)
+            and moving_environment is not None
+            and moving_environment.cpp_state_owned
+            and sweep_result.get("cpp_owned_half_sweep", False)
+            and int(getattr(moving_environment.su2_moving_environment,
+                            "state_average_roots", 0)) <= 1
+        ):
+            # Python templates are stale while the sweep owns its MPS in C++.
+            current_sites = moving_environment.export_owned_sites(
+                current_sites, direction,
+            )
         current_center = getattr(
             sweep_result.get("mps"),
             "center",
@@ -3003,7 +3121,7 @@ def run_sweeps(
                     float(x) for x in state_average_weights
                 ]
                 objective_summary["state_average_energy"] = float(
-                    np.dot(
+                    tx.dot(
                         state_average_weights,
                         np.asarray(last_state_energies, dtype=float),
                     )
@@ -3022,6 +3140,16 @@ def run_sweeps(
                         break
                     raise ValueError("State norm is numerically zero while computing sweep energy.")
                 objective_summary["energy"] = float(np.real(numerator / denominator))
+                objective_summary["energy_source"] = "final_mpo_expectation"
+            elif use_terminal_energy:
+                objective_summary["energy"] = float(sweep_result["terminal_local_energy"])
+                objective_summary["energy_source"] = "untruncated_terminal_bond"
+            elif compute_final_expectation:
+                objective_summary["energy"] = _compute_state_energy_from_mpo(
+                    current_sites,
+                    mpo_factors,
+                    identity_mpo_factors=identity_mpo_factors,
+                )
                 objective_summary["energy_source"] = "final_mpo_expectation"
             elif sweep_result.get("terminal_local_energy") is not None:
                 objective_summary["energy"] = float(
@@ -3064,7 +3192,7 @@ def run_sweeps(
                     float(x) for x in state_average_weights
                 ]
                 objective_summary["state_average_energy"] = float(
-                    np.dot(
+                    tx.dot(
                         state_average_weights,
                         np.asarray(last_state_energies, dtype=float),
                     )
@@ -3124,6 +3252,8 @@ def run_sweeps(
             else _state_average_energy_delta(previous_entry, history[-1])
         )
         history[-1]["energy_delta"] = energy_delta
+        if notify_pass:
+            on_pass(current_sites, history[-1])
         if int(verbose) >= 1:
             _emit_verbose(_format_sweep_line(sweep_idx, direction, history[-1]), verbose=verbose)
         if (
@@ -3169,43 +3299,15 @@ def run_sweeps(
             not converge_on_full_sweeps
             or direction == full_sweep_end_direction
         )
-        if conv_tol is not None and convergence_boundary:
-            if (
-                sweep_nlocal_states > 1
-                and energy_delta is not None
-                and energy_delta <= float(conv_tol)
-                and history[-1].get("state_average_energy") is not None
-            ):
-                converged = True
-                history[-1]["converged"] = True
-                history[-1]["convergence_metric"] = "energy_delta"
-                break
-            if (
-                sweep_nlocal_states > 1
-                and energy_delta is not None
-                and energy_delta <= float(conv_tol)
-                and metric <= float(conv_tol)
-            ):
-                converged = True
-                history[-1]["converged"] = True
-                history[-1]["convergence_metric"] = "energy_delta+metric"
-                break
-            if sweep_nlocal_states <= 1:
-                if mpo_factors is not None and "energy" in history[-1]:
-                    if (
-                        energy_delta is not None
-                        and energy_delta <= float(conv_tol)
-                        and metric <= float(conv_tol)
-                    ):
-                        converged = True
-                        history[-1]["converged"] = True
-                        history[-1]["convergence_metric"] = "energy_delta+metric"
-                        break
-                elif metric <= conv_tol:
-                    converged = True
-                    history[-1]["converged"] = True
-                    history[-1]["convergence_metric"] = "metric"
-                    break
+        has_energy = mpo_factors is not None and "energy" in history[-1]
+        needs_delta = sweep_nlocal_states > 1 or has_energy
+        state_average = sweep_nlocal_states > 1 and history[-1].get("state_average_energy") is not None
+        if control.finish(history[-1], step=sweep_idx+1,
+                energy_delta=energy_delta if needs_delta else None,
+                metric=None if state_average else metric,
+                boundary=convergence_boundary and (not needs_delta or energy_delta is not None)):
+            converged = True
+            break
         if alternate:
             direction = "rl" if direction == "lr" else "lr"
 
@@ -3300,6 +3402,7 @@ def run_sweeps(
         else None
     )
     return {
+        "diagnostics": control.diagnostics(),
         "sites": final_sites,
         "mps": MPS(
             final_sites,

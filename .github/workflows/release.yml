@@ -3,7 +3,8 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "pyqed-v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
   contents: read
@@ -29,7 +30,7 @@ jobs:
             arch: AMD64
           - os: macos-15-intel
             arch: x86_64
-          - os: macos-14
+          - os: macos-15
             arch: arm64
 
     steps:
@@ -52,7 +53,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -60,35 +61,21 @@ jobs:
         run: >-
           python -c 'import os, runpy;
           package_version = runpy.run_path("pyqed/_version.py")["__version__"];
-          tag_version = os.environ["GITHUB_REF_NAME"].removeprefix("v");
+          tag_version = os.environ["GITHUB_REF_NAME"].removeprefix("pyqed-").removeprefix("v");
           assert tag_version == package_version,
           f"tag {tag_version!r} does not match package {package_version!r}"'
       - name: Build and inspect the source distribution
         run: |
           python -m pip install --upgrade pip build twine
           PYQED_BUILD_EXTENSIONS=0 python -m build --sdist
-          python -m twine check dist/*
-          python - <<'PY'
-          from pathlib import Path
-          import tarfile
-
-          def is_conflict_copy(name):
-              lowered = name.lower()
-              return "gugroup" in lowered or "bing" in lowered and "mac" in lowered
-
-          sdist = next(Path("dist").glob("*.tar.gz"))
-          with tarfile.open(sdist) as archive:
-              names = archive.getnames()
-          assert not any(is_conflict_copy(name) for name in names)
-          required_sources = {
-              "pyqed/qchem/_integrals.cpp",
-              "pyqed/qchem/_casscf_cpp.cpp",
-              "pyqed/qchem/_gdf_cpp.cpp",
-              "pyqed/qchem/_basis_cy.pyx",
-              "pyqed/qchem/_rys_cy.pyx",
-          }
-          assert all(any(name.endswith(source) for name in names) for source in required_sources)
-          PY
+          python -m twine check --strict dist/*
+          python tools/check_sdist.py dist/*.tar.gz
+          python -m venv /tmp/verify-sdist
+          /tmp/verify-sdist/bin/python -m pip install --no-cache-dir dist/*.tar.gz
+          cd /tmp
+          /tmp/verify-sdist/bin/python -m pyqed.qchem.check_install
+          /tmp/verify-sdist/bin/python "$GITHUB_WORKSPACE/tools/check_candidate.py"
+          /tmp/verify-sdist/bin/python "$GITHUB_WORKSPACE/examples/quickstart.py"
       - name: Store source distribution
         uses: actions/upload-artifact@v7
         with:

@@ -42,11 +42,22 @@ Dynamics and representations
 API stability
 -------------
 
-An importable name is not automatically a stable public interface.  The
-:doc:`capabilities` labels apply to documented workflows, while individual
-experimental functions may change without a deprecation period.  A future
-stable API will be listed explicitly rather than inferred from module
-visibility.
+The proposed 1.0 interface covers the following calls and results.
+
+* The :doc:`quickstart` uses ``pyqed.qchem.Molecule``, ``build(eri="auto")``,
+  ``RHF().run()``, ``converged`` and the total energy ``e_tot`` in Hartree.
+* ``pyqed.integrate.solve_ivp`` and ``expm_krylov`` cover the time propagation
+  cases in ``tests/test_integrate.py``.
+* ``pyqed.superoperator.lindblad_dissipator`` and ``liouvillian`` use the
+  vectorization convention of ``dm2vec``.
+
+During the release candidate period, report changes to these calls or their
+units. For the final 1.x series we propose retaining these interfaces and
+announcing any planned removal in the release notes with a deprecation
+warning before the next major version. Numerical corrections may change
+results and will be documented. See :doc:`capabilities` for the scope of
+the remaining methods, including CAS and DMRG. Their experimental controls,
+private helpers and checkpoint formats can change between releases.
 
 Indices
 -------

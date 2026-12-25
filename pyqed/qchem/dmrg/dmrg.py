@@ -600,7 +600,7 @@ def _spatial_rdm_dense_mps(state, site_qn_maps=None):
     # that genuinely do not carry standard MPS factors.
     if not getattr(state, "factors", None):
         return None
-    if hasattr(state.factors[0], "qns"):
+    if hasattr(state.factors[0], "qns") and not getattr(state.factors[0], "is_dense", False):
         from pyqed.mps.mps import symmetric_to_dense
 
         state = symmetric_to_dense(state, site_qn_maps=site_qn_maps)
@@ -641,14 +641,11 @@ def _fully_reduced_spatial_mps_to_component_mps(state):
         physical_indices[sector] = tuple(int(index) for index in state_indices)
 
     def axis_layout(tensor, axis):
-        sectors = []
-        for sector in tensor.qns[axis]:
-            if sector not in sectors:
-                sectors.append(sector)
+        leg = tensor.legs[axis]
         layout = {}
         offset = 0
-        for sector in sectors:
-            multiplicity = tensor.qns[axis].count(sector)
+        for sector in leg.sectors:
+            multiplicity = int(leg.dims[sector])
             width = multiplicity * sector.irrep.dim
             layout[sector] = (offset, multiplicity, width)
             offset += width
@@ -1818,7 +1815,7 @@ def _normalize_dmrg_symmetry(symmetry=None, *, symmetry_list=None):
     for label in labels:
         if label == "s2":
             label = "su2"
-        if label in {"point_group", "abelianpg", "abelian_pg", "irrep", "orb_sym"}:
+        if label in {"point_group", "abelianpg", "abelian_pg", "irrep", "orbsym"}:
             label = "pg"
         if label not in {"charge", "sz", "su2", "pg"}:
             raise ValueError(
@@ -2174,6 +2171,21 @@ class DMRG(CASCI):
     The production default is the fully reduced spatial-orbital SU(2) solver.
     Pass ``symmetry=None`` or ``symmetry="sz"`` explicitly to select a dense
     or Abelian reference path.
+
+    For spatial SU(2), ordering="fiedler" adapts Olivares-Amaya et al.
+    (doi:10.1063/1.4905329) with block2's exchange plus weak hopping
+    weights. This heuristic has no convergence guarantee. The default
+    "input" preserves the supplied order. A permutation gives zero-based
+    input active indices in site order. The resulting orbital_order,
+    mo_coeff, integral axes, RDMs and MPS sites use the same site order.
+    Reuse the anchor permutation for aligned geometries and MPS restarts.
+
+    The default finite, fully reduced state-averaged singlet solver returns
+    the roots at the middle pair with no final truncation. The internal
+    center rank can exceed D. This adapts finite two-site DMRG as reviewed
+    by Schollwöck, Ann. Phys. 326, 96 (2011), doi:10.1016/j.aop.2010.09.012.
+    Matching local spectra and successive cycles tests stationarity at
+    fixed D. Check bond-dimension convergence of observables separately.
     """
     def __init__(self, mf, ncas, nelecas, D=None, init_guess='hf', m_warmup=None,\
                  spin=None, tol=1e-6, low_rank_mpo=False, low_rank_mpo_bond=None,
@@ -2207,7 +2219,7 @@ class DMRG(CASCI):
                  debug_complementary_action_check_tol=1.0e-10,
                  debug_complementary_action_check_limit=32,
                  debug_spatial_family_hamiltonian_check=False,
-                 orb_sym=None):
+                 orbsym=None, *, ordering="input"):
         """
         DMRG sweeping algorithm directly using DVR set (without SCF calculations)
 
@@ -2263,6 +2275,17 @@ class DMRG(CASCI):
         self.d = 3 if self.site == "spatial" and self.spatial_site_basis == "fully_reduced" else 4 if self.site == "spatial" else 2
 
         self.nsites = self.L = ncas
+        if isinstance(ordering, str):
+            if ordering not in ("input", "fiedler"):
+                raise ValueError("Use ordering='input', 'fiedler' or an active orbital permutation")
+        else:
+            ids = np.asarray(ordering)
+            if (ids.ndim != 1 or ids.dtype.kind not in "iu"
+                    or not np.array_equal(np.sort(ids), np.arange(ncas))):
+                raise ValueError("Expected a permutation of the active orbital indices")
+            ordering = tuple(map(int, ids))
+        self.ordering = ordering
+        self.orbital_order = tuple(range(ncas))
 
         # assert(mf.eri.shape == (self.L, self.L))
 
@@ -2372,7 +2395,8 @@ class DMRG(CASCI):
             mf,
             self.integral_backend_override,
         )
-        self.orb_sym = None if orb_sym is None else tuple(int(x) for x in orb_sym)
+        self.orbsym = None if orbsym is None else tuple(int(x) for x in orbsym)
+        self._input_orbsym = self.orbsym
         self.low_rank_mpo = bool(low_rank_mpo)
         self.low_rank_mpo_bond = low_rank_mpo_bond
         self.low_rank_mpo_batch_size = int(low_rank_mpo_batch_size)
@@ -2637,7 +2661,7 @@ class DMRG(CASCI):
 
         # Ensure Manager exists (created in run())
         if not hasattr(self, 'sym_mgr'):
-            self.sym_mgr = SymmetryManager(['charge', 'sz'], orb_sym=getattr(self, "orb_sym", None)) # Default fallback
+            self.sym_mgr = SymmetryManager(['charge', 'sz'], orb_sym=getattr(self, "orbsym", None)) # Default fallback
 
         self._log(f"  [InitGuess] Generating guess: '{method}' with {self.sym_mgr.sym_types}")
 
@@ -3929,6 +3953,34 @@ class DMRG(CASCI):
             metadata["complementary_operator_family_mpos"] = family_mpo_info
         return metadata
 
+    def _order_active_space(self, h1e, eri, pair_factors):
+        if self.site != "spatial" or "su2" not in (self.symmetry or ()):
+            raise ValueError("Active orbital ordering requires spatial SU(2) DMRG")
+        if self.ordering == "fiedler":
+            from .ordering import fiedler_order
+
+            if pair_factors is None:
+                exchange = np.einsum("ijji->ij", eri[0, 0])
+            else:
+                exchange = np.einsum("Pij,Pji->ij", pair_factors, pair_factors)
+            order = fiedler_order(abs(exchange) + 1.e-7 * abs(h1e[0]))
+        else:
+            order = np.asarray(self.ordering)
+        self.orbital_order = tuple(map(int, order))
+        active = slice(self.ncore, self.ncore + self.ncas)
+        self.mo_coeff = self.mo_coeff.copy()
+        self.mo_coeff[:, active] = self.mo_cas[:, order]
+        self.mo_core = self.mo_coeff[:, :self.ncore]
+        self.mo_cas = self.mo_coeff[:, active]
+        if self._input_orbsym is not None:
+            self.orbsym = tuple(self._input_orbsym[i] for i in order)
+        h1e = [h[np.ix_(order, order)] for h in h1e]
+        if eri is not None:
+            eri = eri[(Ellipsis,) + np.ix_(order, order, order, order)]
+        if pair_factors is not None:
+            pair_factors = pair_factors[:, order[:, None], order]
+        return h1e, eri, pair_factors
+
     def build(self, mo_coeff=None):
         if self.symmetry is not None and "su2" in self.symmetry:
             self._require_su2_cpp_integral_reference()
@@ -3950,10 +4002,8 @@ class DMRG(CASCI):
         ncas = self.ncas
 
         # define the core and active space orbitals
-        if mo_coeff is None:
-            self.mo_coeff = self.mf.mo_coeff # use HF MOs
-        else:
-            self.mo_coeff = mo_coeff
+        self._input_mo_coeff = self.mf.mo_coeff if mo_coeff is None else mo_coeff
+        self.mo_coeff = self._input_mo_coeff
 
         self.mo_core = self.mo_coeff[:, :ncore]
         self.mo_cas = self.mo_coeff[:, ncore:ncore+ncas]
@@ -3961,6 +4011,8 @@ class DMRG(CASCI):
 
         # effective H for CAS
         h1e, eri, pair_factors = self._get_active_hamiltonian_inputs()
+        if self.ordering != "input":
+            h1e, eri, pair_factors = self._order_active_space(h1e, eri, pair_factors)
         self.complementary_operators = None
         self.complementary_operator_mpos = None
         self.complementary_operator_term_maps = None
@@ -4086,7 +4138,7 @@ class DMRG(CASCI):
                         deepcopy(dict(cached["info"]))
                     )
                     return self
-                self._log("  Building spatial-orbital Hamiltonian MPO with reduced SU(2) channels...")
+                self._log("  Building reduced SU(2) complementary operators directly from integrals...")
                 from pyqed.qchem.dmrg.backends.reduced import build_spatial_reduced_hamiltonian_mpo
 
                 reduced_hamiltonian = build_spatial_reduced_hamiltonian_mpo(
@@ -4097,7 +4149,7 @@ class DMRG(CASCI):
                     n_elec=self.nelecas,
                     spin=self.spin,
                     ecore=self.e_core,
-                    orb_sym=self.orb_sym,
+                    orb_sym=(self.orbsym if getattr(self, "_spatial_charge_target", None) is not None else None),
                     reuse=self._su2_runtime,
                 )
                 self._spatial_operator_cache = None
@@ -4429,6 +4481,23 @@ class DMRG(CASCI):
 
         return self
 
+    def spin_square(self, state_id=0):
+        """Return S² from the exact SU(2) target irrep, or spin-resolved RDMs.
+
+        A reduced SU(2) state has a definite total spin by construction. This
+        diagnostic never expands that state into magnetic/determinant space.
+        """
+        if not hasattr(self, 'dmrg') or self.dmrg.ground_state is None:
+            raise ValueError('Run DMRG before requesting spin diagnostics.')
+        states = self.dmrg.states or [self.dmrg.ground_state]
+        state = states[state_id]
+        target = getattr(state, 'target_sector', None)
+        if state.has_nonabelian_symmetry and target is not None:
+            spin = target.irrep.two_j / 2
+            return float(spin * (spin + 1))
+        from pyqed.qchem.mcscf.casci import spin_square
+        return spin_square(*self.make_rdm12(state_id, spatial=False))
+
     def calc_spin_square(self):
         """
         Builds the S^2 MPO and evaluates its expectation value.
@@ -4440,6 +4509,11 @@ class DMRG(CASCI):
         """
         if not hasattr(self, 'dmrg') or self.dmrg.ground_state is None:
             return 0.0
+
+        if self.spatial_site_basis in {'fully_reduced', 'fully_reduced_su2'}:
+            states = self.dmrg.states or [self.dmrg.ground_state]
+            values = np.array([self.spin_square(i) for i in range(len(states))])
+            return values if self.nstates > 1 else float(values[0])
 
         if self.site == "spatial":
             import pyqed.mps.mps as mps_lib
@@ -4562,8 +4636,8 @@ class DMRG(CASCI):
         identity_tol=1e-10,
         phase_align_tol=1e-14,
         backend="auto",
-        cutoff=1.0e-10,
-        max_bond="auto",
+        tol=1e-8,
+        max_bond=None,
         return_info=False,
     ):
         from pyqed.qchem.dmrg.overlap import biorthogonal_overlap
@@ -4581,7 +4655,7 @@ class DMRG(CASCI):
             identity_tol=identity_tol,
             phase_align_tol=phase_align_tol,
             backend=backend,
-            cutoff=cutoff,
+            tol=tol,
             max_bond=max_bond,
             return_info=return_info,
         )
@@ -4697,6 +4771,9 @@ class DMRG(CASCI):
         su2_kernel_backend="auto",
         n_threads=None,
         require_convergence=True,
+        wfnsym=None,
+        spatial_method=None,
+        spatial_contractions=None,
         **kwargs,
     ):
         """
@@ -4710,7 +4787,21 @@ class DMRG(CASCI):
         symmetry_list : list of strings or bool
             Backward-compatible explicit labels such as ``['charge', 'sz']``.
         nstates : int
-            Number of roots. Values larger than one run state-averaged DMRG.
+            Number of roots. With wfnsym, counts complete spatial multiplets;
+            otherwise values larger than one run state-averaged DMRG.
+        wfnsym : str or None
+            Target spatial irrep, retaining every partner of an E irrep.
+        spatial_method : {"complementary", "multiplet", "group_action"} or None
+            All supported finite groups (including D3h/D6h) and Coov/Dooh/SO3
+            default to direct compiled NC two-site sweeps on complete orbital
+            multiplets, without a Hamiltonian MPO. "multiplet" explicitly
+            selects the independent MPO reference.
+            "group_action" selects the earlier
+            regular-group solver for comparisons. All use pyqed.mps.
+        spatial_contractions : {"reduced", "components"} or None
+            Multiplet MPO/environment contractions; defaults to fully reduced
+            charge/spin/spatial channels. "components" selects the previous
+            implementation for validation and benchmarking.
         weights : array_like, optional
             Nonnegative state-average weights. They are normalized internally.
         su2_kernel_backend : {"auto", "cpp", "python"}
@@ -4718,7 +4809,8 @@ class DMRG(CASCI):
             ``"python"`` selects the slower reference implementation.
         n_threads : int or None
             Native shared-memory threads. For SU(2), this controls OpenMP in
-            reduced-sector contractions; ``None`` selects one thread.
+            reduced-sector contractions; ``None`` uses ``pyqed.num_workers()``.
+            The serial-only periodic SU(2) backend retains one thread.
         nsweeps : int
             Maximum number of complete sweeps. One complete sweep is a
             left-to-right pass followed by a right-to-left pass. The default
@@ -4789,6 +4881,135 @@ class DMRG(CASCI):
             self.D = self.m = max(int(x) for x in D_schedule)
             if self.m_warmup is None:
                 self.m_warmup = self.D
+        if "target_irrep" in kwargs:
+            raise TypeError("Use wfnsym; target_irrep has been removed.")
+        compiled_spatial_target = None
+        previous_spatial_charge = getattr(self, "_spatial_charge_target", None)
+        self._spatial_charge_target = None
+        if previous_spatial_charge is not None:
+            self._invalidate_hamiltonian_mpo()
+        info = getattr(self.mol, "symmetry_info", None)
+        # Abelian irreps have one partner and retain the existing specialized
+        # compiled NC engine with packed spatial labels. Non-Abelian finite
+        # groups use the complete-shell rank algebra below.
+        if (wfnsym is not None and spatial_method is None and info is not None
+                and info.group.abelian and not info.group.linear):
+            spatial_method = "complementary"
+        if (wfnsym is not None and spatial_method == "complementary"
+                and info is not None and info.group.abelian and not info.group.linear):
+            from pyqed.qchem.spatial_symmetry import resolve_spatial_target
+            from pyqed.qchem.symmetry import mo_symmetry_representations
+            from pyqed.mps.nonabelian.multiplet_sites import orbital_multiplets
+            if kwargs.get("virtual_boundary", "open") != "open":
+                raise NotImplementedError("Complementary spatial targeting currently requires open MPS boundaries.")
+            if su2_kernel_backend == "python" or spatial_contractions is not None:
+                raise ValueError("Complementary spatial sweeps require the compiled reduced engine.")
+            selected = _normalize_dmrg_symmetry(symmetry if symmetry is not None else self.symmetry)
+            if selected is None or "su2" not in selected:
+                raise ValueError("Complementary spatial sweeps require symmetry='su2'.")
+            target = resolve_spatial_target(info.group, wfnsym)
+            coeff = np.array(self.mf.mo_coeff if mo_coeff is None else mo_coeff, copy=True)
+            active = slice(self.ncore, self.ncore+self.ncas)
+            if self.ncore:
+                mo_symmetry_representations(self.mol, coeff[:, :self.ncore], generators=info.group.continuous)
+            representations = mo_symmetry_representations(self.mol, coeff[:, active])
+            transform, labels, _ = orbital_multiplets(info.group.name, representations)
+            coeff[:, active] = coeff[:, active] @ transform
+            codes = {name: sum((int(character) < 0) << i for i, character in enumerate(chars))
+                     for name, chars in info.group.character_table.items()}
+            self.orbsym = tuple(codes[label] for label in labels)
+            self._spatial_charge_target = codes[target]
+            self._invalidate_hamiltonian_mpo()
+            compiled_spatial_target = target
+            mo_coeff = coeff
+            wfnsym = spatial_method = None
+        if wfnsym is None:
+            if spatial_method is not None or spatial_contractions is not None:
+                raise ValueError('spatial_method requires wfnsym.')
+            self.spatial_solver = None
+            self.spatial_method = None
+            self.spatial_contractions = None
+            self.wfnsym = None
+            self.state_irreps = None
+            self.nsites = self.L = self.ncas
+            self.site_dimensions = self.physical_site_dimensions = None
+        if wfnsym is not None:
+            from pyqed.qchem.spatial_symmetry import resolve_spatial_target
+            from pyqed.qchem.symmetry import mo_symmetry_representations
+            from pyqed.qchem.mcscf.direct_ci import transform_active_space_spatial_integrals
+            from pyqed.mps.nonabelian.spatial_symmetry import SpatialSymmetryDMRG
+            info = getattr(self.mol, "symmetry_info", None)
+            if info is None:
+                raise ValueError("Build molecular symmetry before spatially targeted DMRG.")
+            selected_spec = symmetry if symmetry is not None else self.symmetry
+            selected_symmetry = _normalize_dmrg_symmetry("su2" if selected_spec is None else selected_spec)
+            if selected_symmetry is None or "su2" not in selected_symmetry:
+                raise ValueError("Non-Abelian spatial DMRG requires symmetry='su2'.")
+            if D_schedule is not None:
+                raise ValueError("Spatial multiplet sweeps currently use a fixed seed D.")
+            if weights is not None:
+                raise ValueError("Spatial multiplets use equal partner weights and independent excited-multiplet optimization.")
+            target = resolve_spatial_target(info.group, wfnsym)
+            coeff = self.mf.mo_coeff if mo_coeff is None else mo_coeff
+            self.mo_coeff = coeff
+            mo_symmetry_representations(self.mol, coeff[:, :self.ncore], generators=info.group.continuous)
+            representations = mo_symmetry_representations(self.mol, coeff[:, self.ncore:self.ncore+self.ncas],
+                                                          generators=info.group.continuous)
+            h1, eri, ecore = transform_active_space_spatial_integrals(
+                self.mf, coeff, self.ncas, self.ncore, use_cholesky=getattr(self, "use_cholesky", False))
+            if spatial_method is None:
+                spatial_method = 'complementary' if spatial_contractions is None else 'multiplet'
+            if spatial_method == 'multiplet':
+                from pyqed.mps.nonabelian.multiplet_dmrg import MultipletDMRG
+                spatial_type = MultipletDMRG
+            elif spatial_method == 'complementary':
+                from pyqed.mps.nonabelian.nc_multiplet import NCMultipletDMRG
+                spatial_type = NCMultipletDMRG
+                if su2_kernel_backend == 'python':
+                    raise ValueError('Direct spatial NC requires the compiled reduced engine.')
+            elif spatial_method == 'group_action':
+                if info.group.continuous:
+                    raise ValueError('Continuous orbital symmetry requires spatial_method="complementary" or an explicit multiplet reference.')
+                spatial_type = SpatialSymmetryDMRG
+            else:
+                raise ValueError("spatial_method must be 'complementary', 'multiplet', or 'group_action'.")
+            if spatial_method != 'multiplet' and spatial_contractions is not None:
+                raise ValueError('spatial_contractions requires the multiplet method.')
+            contraction_options = ({'contractions': 'reduced' if spatial_contractions is None else spatial_contractions}
+                                   if spatial_method == 'multiplet' else
+                                   {'contractions':'nc'} if spatial_method == 'complementary' else {'contractions':'group_action'})
+            spatial = spatial_type.from_integrals(h1, eri, nelec=self.nelecas, spin=self.spin,
+                D=self.D, ecore=ecore, n_threads=n_threads,
+                point_group=info.group.name, orbital_representations=representations, wfnsym=target,
+                **contraction_options)
+            spatial.run(nsweeps=nsweeps, nstates=nstates, tol=self.tol, **kwargs)
+            self.symmetry = ["charge", "su2"]
+            self.site = self.site_basis = self.orbital_layout = "spatial"
+            self.spatial_site_basis, self.d = "fully_reduced", 3
+            self.nsites = self.L = self.ncas
+            self.site_dimensions = self.physical_site_dimensions = None
+            if spatial_method in ('multiplet','complementary'):
+                self.nsites = self.L = spatial.nsites
+                self.site_dimensions = tuple(site.leg.dim for site in spatial.sites)
+                self.physical_site_dimensions = tuple(site.leg.full_dim for site in spatial.sites)
+                self.d = self.site_dimensions[0] if len(set(self.site_dimensions)) == 1 else None
+            self.e_tot, self.states, self.history = spatial.e_tot, spatial.states, spatial.history
+            self.nstates = len(spatial.states)
+            self.spatial_multiplet_count = nstates
+            self.state_irreps = spatial.state_irreps
+            self.spatial_partner_rows = tuple(range(spatial.partner_dimension)) * nstates
+            self.energy, self.state = spatial.energy, spatial.state
+            self.converged = self.success = spatial.success
+            self.message = spatial.message
+            self.spatial_symmetry = spatial.spatial_symmetry
+            self.spatial_solver = spatial
+            self.spatial_method = spatial_method
+            self.spatial_contractions = getattr(spatial,'contractions',None)
+            self.wfnsym = target
+            if require_convergence and not spatial.success:
+                raise RuntimeError(spatial.message)
+            return spatial
+
         self.nstates = nstates
         if weights is None:
             self.weights = np.ones(nstates) / nstates
@@ -4904,7 +5125,7 @@ class DMRG(CASCI):
             resolved_abelian_options.get("native_site_storage", False)
         )
         # Initialize Symmetry
-        self.sym_mgr = SymmetryManager(symmetry_list, orb_sym=getattr(self, "orb_sym", None))
+        self.sym_mgr = SymmetryManager(symmetry_list, orb_sym=getattr(self, "orbsym", None))
         if self.sym_mgr.enabled:
             if getattr(self.sym_mgr, "has_nonabelian", False):
                 if self.site != "spatial":
@@ -4916,25 +5137,38 @@ class DMRG(CASCI):
                 )
                 local_tol_explicit = "tol" in local_solver_kwargs
                 local_itermax_explicit = "itermax" in local_solver_kwargs
-                local_solver_kwargs.setdefault("tol", davidson_tol)
-                local_solver_kwargs.setdefault("itermax", davidson_max_iter)
+                periodic_virtual = kwargs.get('virtual_boundary','open') == 'periodic'
+                local_solver_kwargs.setdefault("tol", 1e-12 if periodic_virtual and not davidson_tol_explicit else davidson_tol)
+                local_solver_kwargs.setdefault("itermax", 100 if periodic_virtual and not davidson_max_iter_explicit else davidson_max_iter)
+                if periodic_virtual:
+                    local_solver_kwargs.setdefault('tol_residual',1e-10)
                 if (
                     has_su2
+                    and not periodic_virtual
                     and not davidson_tol_explicit
                     and not local_tol_explicit
                     and "local_solver_schedule" not in kwargs
                 ):
-                    tolerances = [1.0e-3] * 4 + [1.0e-5] * 4 + [1.0e-8]
+                    final_tolerance = min(1.0e-8, 0.1 * float(sweep_tol)) if sweep_tol is not None and sweep_tol > 0 else 1.0e-8
+                    early_sweeps = min(4, max(0, int(nsweeps) - 1))
+                    middle_sweeps = min(4, max(0, int(nsweeps) - early_sweeps - 1))
+                    tolerances = ([1.0e-3] * early_sweeps
+                                  + [1.0e-5] * middle_sweeps + [final_tolerance])
+                    # Owned complementary sweeps stop on the residual, not the
+                    # Ritz-energy tolerance. Schedule both unless the caller
+                    # explicitly fixed the residual threshold.
+                    residual_schedule = "tol_residual" not in local_solver_kwargs
                     if davidson_max_iter_explicit or local_itermax_explicit:
                         kwargs["local_solver_schedule"] = [
-                            {"tol": tolerance}
+                            {"tol": tolerance, **({"tol_residual": tolerance} if residual_schedule else {})}
                             for tolerance in tolerances
                             for _ in range(2)
                         ]
                     else:
-                        iterations = [30] * 4 + [60] * 4 + [100]
+                        iterations = [30] * early_sweeps + [60] * middle_sweeps + [100]
                         kwargs["local_solver_schedule"] = [
-                            {"tol": tolerance, "itermax": itermax}
+                            {"tol": tolerance, "itermax": itermax,
+                             **({"tol_residual": tolerance} if residual_schedule else {})}
                             for tolerance, itermax in zip(
                                 tolerances,
                                 iterations,
@@ -5010,6 +5244,11 @@ class DMRG(CASCI):
                     if compute_s2:
                         print(f"  <S^2> =             {self.s2:.6f}")
                     print(f"  Time:               {time.time()-t0:.2f} s")
+                if compiled_spatial_target is not None:
+                    self.wfnsym = compiled_spatial_target
+                    self.state_irreps = dmrg.state_irreps = (compiled_spatial_target,) * nstates
+                    self.spatial_method = "complementary"
+                    self.spatial_solver = dmrg
                 if require_convergence and not dmrg.converged:
                     raise RuntimeError(
                         "SU(2) DMRG did not converge within "
@@ -5577,6 +5816,8 @@ class DMRG(CASCI):
             print(f"    {label:<12} : Target={target_val:<8.4f} | Measured={measured:<8.4f} | Diff={diff:.2e} ")
 
     def _get_state_for_rdm(self, state_id):
+        if getattr(self, 'spatial_solver', None) is not None:
+            return self.states[state_id]
         if not hasattr(self, 'dmrg') or self.dmrg.ground_state is None:
             raise ValueError("Run DMRG first to generate a state.")
         if hasattr(self.dmrg, 'states') and isinstance(self.dmrg.states, list):
@@ -5665,9 +5906,12 @@ class DMRG(CASCI):
         runtime = getattr(self, "_su2_runtime", None)
         moving_environment = getattr(runtime, "moving_environment", None)
         native_npdm = getattr(moving_environment, "spatial_npdm", None)
+        periodic_virtual = getattr(state,'bc',None)=='periodic'
+        if periodic_virtual and native_npdm is None:
+            raise NotImplementedError('periodic SU2 RDMs require the reduced compiled NPDM contraction')
         if native_npdm is not None:
             payload = native_npdm(
-                state.tensors,
+                state.lifted_tensors() if periodic_virtual else state.tensors,
                 spin_rotation_reduction=is_singlet,
             )
             diagnostics = {
@@ -5817,8 +6061,11 @@ class DMRG(CASCI):
         return gamma2
 
     def _make_fully_reduced_spatial_rdm1(self, state_id=0, spatial=False, with_core=False):
+        from pyqed.mps.nonabelian.multiplet_dmrg import MultipletDMRG
         state = self._get_state_for_rdm(state_id)
-        gamma = self._fully_reduced_component_rdm1(state)
+        gamma = (self.spatial_solver.make_rdm12(state_id)[0]
+                 if isinstance(self.spatial_solver, MultipletDMRG)
+                 else self._fully_reduced_component_rdm1(state))
         if spatial or with_core:
             out = gamma
         else:
@@ -5836,8 +6083,11 @@ class DMRG(CASCI):
         return embedded
 
     def _make_fully_reduced_spatial_rdm2(self, state_id=0, spatial=False, with_core=False):
+        from pyqed.mps.nonabelian.multiplet_dmrg import MultipletDMRG
         state = self._get_state_for_rdm(state_id)
-        gamma2 = self._fully_reduced_component_rdm2(state)
+        gamma2 = (self.spatial_solver.make_rdm12(state_id)[1]
+                  if isinstance(self.spatial_solver, MultipletDMRG)
+                  else self._fully_reduced_component_rdm2(state))
         if not (spatial or with_core):
             raise NotImplementedError(
                 "The fully reduced SU(2) backend exposes the spin-traced spatial 2-RDM only."

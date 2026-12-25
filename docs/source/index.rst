@@ -61,6 +61,7 @@ to its current documentation, examples, and tests.
    mace_ldr
    tddft_ehrenfest
    mps
+   cbe_dmrg
    su2_letta
    peps
    dvr

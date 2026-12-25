@@ -23,8 +23,8 @@ Experimental
    changes, substantial optional dependencies, or incomplete end-to-end
    release coverage.
 
-Current development-branch matrix
----------------------------------
+1.0.0rc1 capability matrix
+---------------------------
 
 .. list-table::
    :header-rows: 1
@@ -93,7 +93,12 @@ Current development-branch matrix
      - Experimental
      - :doc:`tddft_ehrenfest`
      - ``tests/test_rttdhf.py``, ``tests/test_rttddft.py``
-   * - MPS, DMRG, NARG, LETTA, and non-Abelian paths
+   * - Reduced SU(2) DMRG and DMRGSCF
+     - Experimental
+     - :doc:`mps`, :doc:`cbe_dmrg`
+     - ``tests/test_multiplet_dmrg.py``, ``tests/test_hubbard_su2_dmrg.py``,
+       ``tests/test_qchem_su2_dmrgscf.py``
+   * - Other MPS, NARG, LETTA, and non-Abelian paths
      - Experimental
      - :doc:`mps`, :doc:`nonabelian_dmrg_design`
      - Method-specific tests under ``tests/``; support varies by solver

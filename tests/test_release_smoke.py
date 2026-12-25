@@ -10,7 +10,8 @@ from pyqed.qchem.basis import _basis_path
 
 
 def test_runtime_version_uses_the_release_source():
-    assert pyqed.__version__ == "0.3.0"
+    version_file = Path(__file__).parents[1] / "pyqed" / "_version.py"
+    assert pyqed.__version__ == runpy.run_path(str(version_file))["__version__"]
 
 
 def test_required_basis_data_is_packaged():

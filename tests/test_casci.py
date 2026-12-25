@@ -3,6 +3,11 @@ import pytest
 from itertools import combinations
 from types import SimpleNamespace
 
+from casci_overlap_reference import (
+    _biorthogonal_ci_overlap_candidate,
+    _reconstruct_string_overlap_from_svd,
+    _string_singular_weights,
+)
 from pyqed.qchem import Molecule, bo_hamiltonian_derivatives
 from pyqed.qchem.geometric import (
     BOHamiltonianDerivatives,
@@ -14,13 +19,10 @@ from pyqed.qchem.geometric import (
 from pyqed.qchem.hf import RHF, UHF
 from pyqed.qchem.mcscf.casci import (
     CASCI,
-    _biorthogonal_ci_overlap_candidate,
     _factorized_ci_overlap,
     _occupation_lists,
     _overlap_slow_from_mo_overlap,
-    _reconstruct_string_overlap_from_svd,
     _string_overlap_matrix,
-    _string_singular_weights,
     _string_transform_matrix,
     mo_overlap,
     transform_spatial_eri_to_mo,

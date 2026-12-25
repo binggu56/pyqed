@@ -11,6 +11,7 @@ those imports here.
 
 from __future__ import annotations
 
+from pyqed.tensor_execution import TensorExecution, tensor_execution
 from pyqed.lattice import Leg, Site  # noqa: F401
 
 # Lightweight symmetry utilities are safe to export.

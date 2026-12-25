@@ -12,6 +12,8 @@ import math
 
 import numpy as np
 from scipy.linalg import expm
+from ..basis import PackedRIFactors, _ri_storage, _pair_factors_to_full
+from .ri_orbitals import OrbitalRIFactors
 
 from .casci import (
     _get_mf_cholesky_factors,
@@ -28,9 +30,13 @@ from .direct_ci import (
     _sigma_compact_derivative_batch_numba,
 )
 from .orbopt import (
+    CoreActiveRDM,
     apply_factor_hessian_workspace,
     augmented_hessian_direction,
     create_factor_hessian_workspace,
+    create_factor_response_action,
+    create_integral_hessian_action,
+    core_active_factor_hessian_action,
     davidson_augmented_hessian_direction,
     diagonal_hessian,
     diagonal_inverse_hessian,
@@ -55,10 +61,11 @@ from .orbopt import (
 )
 from .reduced_ci import ReducedCISubspace, _transition_rdms_with_core, ci_diagonal
 from ..ci.fci import FCIStringBasis
+from .integral_blocks import IntegralBlocks, FactorIntegralBlocks
 
 
-class OrbitalDIIS:
-    """Pulay extrapolation for anti-Hermitian orbital-rotation generators."""
+class PulayDIIS:
+    """Extrapolate a sequence using its residual inner products."""
 
     def __init__(self, max_space=6, start=2, regularization=1.0e-10):
         self.max_space = int(max_space)
@@ -101,7 +108,14 @@ class OrbitalDIIS:
         for weight, stored in zip(coeff[:-1], self.vectors):
             mixed += weight * stored
 
-        # Preserve the orbital-generator manifold after the linear combination.
+        return mixed
+
+
+class OrbitalDIIS(PulayDIIS):
+    """Project extrapolated orbital generators onto the anti-Hermitian space."""
+
+    def update(self, vector, error):
+        mixed = super().update(vector, error)
         return 0.5 * (mixed - mixed.conj().T)
 
 
@@ -217,6 +231,7 @@ class FirstOrderCASSCF:
         self.ci = None
         self.history = []
         self.converged = False
+        self._spin_square_cache = None
         self.casci = None
         self.orbital_diis = None
         self.lbfgs_s = []
@@ -338,8 +353,16 @@ class FirstOrderCASSCF:
         return mc
 
     def _casci_verbose(self):
-        """Keep CASSCF-level verbosity from leaking raw internal CASCI solves."""
-        return max(0, self.verbose - 1)
+        """Internal CI logging must not trigger diagnostic spin contractions."""
+        return 0
+
+    def _finalize_spin_diagnostics(self):
+        """Measure every final root once, independently of logging verbosity."""
+        values = self.spin_square()
+        if self.verbose >= 1:
+            for i, ss in enumerate(values):
+                print("CASSCF Root {}  E = {:.10f}  S^2 = {:.6f}".format(
+                    i, self.e_tot[i], ss))
 
     def _log_casscf_cycle(self, cycle, energy, gnorm, step_norm, micro_cycles=None):
         if self.verbose < 1:
@@ -365,8 +388,8 @@ class FirstOrderCASSCF:
         weights = np.asarray(weights, dtype=float)
         if weights.ndim != 1 or weights.size == 0:
             raise ValueError("weights must be a non-empty 1D array.")
-        if np.any(weights < 0):
-            raise ValueError("state-average weights must be non-negative.")
+        if not np.all(np.isfinite(weights)) or np.any(weights < 0):
+            raise ValueError("state-average weights must be finite and non-negative.")
         total = float(np.sum(weights))
         if total <= 0.0:
             raise ValueError("state-average weights must sum to a positive value.")
@@ -388,6 +411,25 @@ class FirstOrderCASSCF:
         self.ss = probe.ss
         self.shift = probe.shift
         return self
+
+    def _require_converged_ci(self, mc, nstates):
+        from pyqed.mps.mps import MPS
+        def finite_root(root):
+            if isinstance(root, MPS):
+                blocks = [block for tensor in root.tensors for block in tensor.data.values()]
+                return bool(blocks) and all(block.size and np.all(np.isfinite(block)) for block in blocks)
+            return bool(np.size(root)) and bool(np.all(np.isfinite(root)))
+        energies = np.asarray(getattr(mc, 'e_tot', None))
+        roots = getattr(mc, 'ci', None)
+        valid = (bool(getattr(mc, 'converged', False))
+                 and energies.dtype.kind in 'fci' and energies.size >= nstates
+                 and np.all(np.isfinite(energies))
+                 and roots is not None and len(roots) >= nstates
+                 and all(finite_root(root) for root in roots))
+        if not valid:
+            self.converged = False
+            raise RuntimeError('CASSCF requires a converged inner CI solve with finite energies '
+                               'and coefficients for every requested root.')
 
     def _make_casci(self, mo_coeff, nstates, ci0=None):
         mc = CASCI(
@@ -421,6 +463,7 @@ class FirstOrderCASSCF:
             ci0=ci0,
             use_cholesky=self.use_cholesky,
         )
+        self._require_converged_ci(mc, solve_nstates)
         self._reorder_tracked_ci_root(mc, requested_nstates, ci0)
         self.ncore = mc.ncore
         self._update_casci_cache(mc)
@@ -572,6 +615,19 @@ class FirstOrderCASSCF:
         self._update_casci_cache(mc)
         return dm1, dm2
 
+    def _effective_factor_rdms(self, mc, state_id):
+        from .casci import make_state_average_rdms
+        weights = np.zeros(len(mc.ci)) if self.weights is None else self.weights
+        if self.weights is None:
+            weights[state_id] = 1.
+        active1, active2 = make_state_average_rdms(mc.ci[:len(weights)], weights, mc.binary)
+        density = CoreActiveRDM(mc.ncore, active1, active2)
+        dm1 = np.zeros((density.nocc, density.nocc), dtype=density.dtype)
+        dm1[:mc.ncore, :mc.ncore] = 2*np.eye(mc.ncore)
+        dm1[mc.ncore:, mc.ncore:] = active1
+        self._update_casci_cache(mc)
+        return dm1, density
+
     def _objective_energy(self, mc, state_id):
         if self.weights is None:
             return float(np.real(mc.e_tot[state_id]))
@@ -620,7 +676,7 @@ class FirstOrderCASSCF:
     def _evaluate(self, mo_coeff, nstates, state_id, ci0=None):
         mc = self._make_casci(mo_coeff, nstates=nstates, ci0=ci0)
         if self.use_cholesky:
-            dm1_occ, dm2_occ = self._effective_rdms_occ(mc, state_id)
+            dm1_occ, dm2_occ = self._effective_factor_rdms(mc, state_id)
             h1_mo = self._get_hcore_mo(mo_coeff)
             occ_mo = mo_coeff[:, :mc.ncore + mc.ncas]
             if hasattr(self.mf, "mo_factors"):
@@ -936,6 +992,7 @@ class FirstOrderCASSCF:
         # previous attempt before rebuilding the macroiteration history.
         self.history = []
         self.converged = False
+        self._spin_square_cache = None
         self.casci = None
         self.mo_coeff = None
         self.e_tot = None
@@ -1246,19 +1303,51 @@ class FirstOrderCASSCF:
                 )
             )
 
+        self.converged = False
         if self.casci is None or not np.allclose(mo_coeff, self.casci.mo_coeff):
             self.casci = self._make_casci(mo_coeff, nstates=self.nstates, ci0=ci_guess)
-
+        self._require_converged_ci(self.casci, self.nstates)
+        self.converged = True
         self.mo_coeff = self.casci.mo_coeff
         self.ci = self.casci.ci
         self.e_tot = self.casci.e_tot
         self.ncore = self.casci.ncore
+        self._finalize_spin_diagnostics()
         return self
 
-    def spin_square(self, state_id=0):
-        if self.casci is None:
-            raise ValueError("Run CASSCF before requesting spin diagnostics.")
-        return self.casci.spin_square(state_id)
+    def local_charge(self, fragments, *, state_id=0):
+        """Lowdin fragment populations, charges and number fluctuations.
+
+        See :func:`pyqed.qchem.mcscf.fragment_charge.local_charge`
+        for the atom-index partition, reference, returned fields and limitations.
+        """
+        from .fragment_charge import local_charge
+        return local_charge(self, fragments, state_id=state_id)
+
+    def local_spin(self, atoms=None, *, aolst=None, state_id=0, with_core=True):
+        """Fragment <S^2> using the symmetric-Lowdin AO partition.
+
+        See :func:`pyqed.qchem.mcscf.local_spin.local_spin` for the definition,
+        reference, zero-based selections, core treatment, and limitations.
+        """
+        from .local_spin import local_spin
+        return local_spin(self, atoms, aolst=aolst, state_id=state_id, with_core=with_core)
+
+    def spin_square(self, state_id=None):
+        """Return cached final-root S² values, or one value for ``state_id``.
+
+        Values are measured at convergence and invalidated by a new run.
+        The all-roots result is a copy, so callers cannot modify the cache.
+        """
+        if not self.converged or self.casci is None:
+            raise ValueError("A converged CASSCF result is required for spin diagnostics.")
+        if self._spin_square_cache is None:
+            self._spin_square_cache = np.asarray([
+                self.casci.spin_square(i) for i in range(len(self.casci.ci))
+            ], dtype=float)
+        if state_id is None:
+            return self._spin_square_cache.copy()
+        return float(self._spin_square_cache[state_id])
 
     def make_rdm1(self, state_id=0, **kwargs):
         if self.casci is None:
@@ -1294,6 +1383,34 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
     This implementation follows the macro/microiteration architecture of
     second-order CASSCF: within each macroiteration, MO integrals are frozen and
     the CI coefficients and orbital rotations are optimized in microiterations.
+
+    Real state-averaged analytic QN calculations use exact occupied integral
+    blocks and compact RDMs with packed-s8 or dense AO sources. Microsteps
+    rebuild these blocks from the unchanged AO source, rather than storing or
+    rotating a full MO tensor. RI/CD sources retain pair factors and only
+    active-space 2-RDMs. The core terms in gradient and frozen-RDM Hessian
+    contractions are evaluated analytically, exactly reproducing the existing
+    core-inclusive RDM algebra without constructing its quartic tensor. This
+    changes contraction/storage order, not the integral approximation, QN
+    model, orbital coordinates, or convergence criteria. Dense validation
+    helpers and other response workflows can still use core-inclusive RDMs.
+
+    Real packed-AO RI direct-CI/QN calculations keep no full MO factor tensor.
+    Core energy, active h1 and active factors are computed in one pass. Only
+    core/active MO columns are cached for the reference gradient and Hessian;
+    Hessian responses are contracted directly from AO panels. Trial geometries
+    share the AO factors and do not retain occupied-column caches. Other
+    derivative paths retain their existing materialized representation.
+    ``trial_memory_mb`` (default 384 MiB) is the shared RI panel-workspace
+    target across the central worker budget, with single-thread BLAS and a
+    one-panel minimum. It excludes outputs and disk-backed occupied columns,
+    and is not a total RSS limit. Use ``PYQED_SCRATCH_DIR`` for factor/cache
+    storage. This is an exact contraction reordering within the same RI
+    approximation, not a new CASSCF method or convergence guarantee.
+
+    The inner AH solve allows 30 iterations and a 40-vector subspace by
+    default, including the initial-subspace path. These are iteration limits,
+    not a guarantee that each inner solve reaches its residual tolerance.
 
     Coupling modes are:
 
@@ -1333,10 +1450,10 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         diis=False,
         diis_space=6,
         diis_start=2,
-        ah_max_cycle=6,
-        ah_max_subspace=12,
+        ah_max_cycle=30,
+        ah_max_subspace=40,
         ah_pspace_size=12,
-        ah_pspace_max_cycle=6,
+        ah_pspace_max_cycle=30,
         ah_trust_metric="component",
         ah_adaptive_trust=False,
         ah_fd_step=5.0e-4,
@@ -1360,6 +1477,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         coupled_accept_min_ratio=0.05,
         coupled_fallback=True,
         coupled_reuse_subspace=False,
+        trial_memory_mb=384,
         orbital_parameterization="exponential",
         internal_preopt_steps=0,
         internal_preopt_max_step=None,
@@ -1378,6 +1496,8 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         exact_state_specific_gradient=False,
         max_cycles=None,
         verbose=0,
+        weights=None,
+        nroots=None,
     ):
         if max_cycles is not None:
             if int(max_cycle) != 50 and int(max_cycle) != int(max_cycles):
@@ -1420,6 +1540,13 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             max_cycles=None,
             verbose=verbose,
         )
+        if weights is not None:
+            self.state_average(weights)
+        if nroots is not None and (
+            isinstance(nroots, bool) or not isinstance(nroots, (int, np.integer)) or nroots < 1
+        ):
+            raise ValueError("nroots must be a positive integer.")
+        self.nroots = nroots
         self.max_micro_cycle = int(max_micro_cycle)
         self.ah_pspace_size = int(ah_pspace_size)
         self.ah_pspace_max_cycle = int(ah_pspace_max_cycle)
@@ -1495,6 +1622,9 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         self.coupled_accept_min_ratio = float(coupled_accept_min_ratio)
         self.coupled_fallback = bool(coupled_fallback)
         self.coupled_reuse_subspace = bool(coupled_reuse_subspace)
+        self.trial_memory_mb = float(trial_memory_mb)
+        if not np.isfinite(self.trial_memory_mb) or self.trial_memory_mb <= 0:
+            raise ValueError("trial_memory_mb must be finite and positive.")
         self.orbital_parameterization = str(orbital_parameterization).lower().replace(
             "-",
             "_",
@@ -1590,7 +1720,13 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             self.nelec = int(np.rint(np.sum(self.mo_occ)))
             self._energy_nuc = float(np.real(parent_mf.energy_nuc()))
             self._h1_mo = np.array(h1_mo, copy=True)
-            self.eri = np.array(eri_mo, copy=True)
+            self.eri = eri_mo if isinstance(eri_mo, IntegralBlocks) else np.array(eri_mo, copy=True)
+
+        def transform_eri(self, a, b, c, d):
+            if isinstance(self.eri, IntegralBlocks):
+                return self.eri.transform(a, b, c, d)
+            return np.einsum('pi,qj,pqrs,rk,sl->ijkl', a.conj(), b,
+                             self.eri, c.conj(), d, optimize=True)
 
         def energy_nuc(self):
             return self._energy_nuc
@@ -1606,6 +1742,10 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         def get_eri_mo(self, mo_coeff=None, notation="chem"):
             if mo_coeff is None:
                 mo_coeff = self.mo_coeff
+            if isinstance(self.eri, IntegralBlocks):
+                if notation != 'chem':
+                    raise NotImplementedError('Only chem notation is supported.')
+                return self.eri.transform(*([mo_coeff] * 4))
             eri = np.einsum(
                 "pi,qj,pqrs,rk,sl->ijkl",
                 mo_coeff.conj(),
@@ -1621,6 +1761,8 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
 
         def get_veff(self, dm):
             dm = np.asarray(dm)
+            if isinstance(self.eri, IntegralBlocks):
+                return self.eri.veff(dm)
             j = np.einsum("rs,pqrs->pq", dm, self.eri, optimize=True)
             k = np.einsum("rs,prqs->pq", dm, self.eri, optimize=True)
             return j - 0.5 * k
@@ -1634,12 +1776,42 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             self.nelec = int(np.rint(np.sum(self.mo_occ)))
             self._energy_nuc = float(np.real(parent_mf.energy_nuc()))
             self._h1_mo = np.array(h1_mo, copy=True)
-            self.eri_factors = np.array(pair_factors, copy=True)
+            # Trial factor arrays are never updated in place. Keep a read-only
+            # view so accepted CI and QN workspaces can share their storage.
+            if isinstance(pair_factors, OrbitalRIFactors):
+                self.eri_factors = pair_factors
+            elif isinstance(pair_factors, PackedRIFactors):
+                view = pair_factors.pair_factors.view()
+                view.flags.writeable = False
+                self.eri_factors = PackedRIFactors(view, pair_factors.nao)
+            else:
+                self.eri_factors = np.asarray(pair_factors).view()
+                self.eri_factors.flags.writeable = False
             self.cholesky_jk = True
             self.cholesky_tol = getattr(parent_mf, "cholesky_tol", None)
             self.cholesky_max_rank = getattr(parent_mf, "cholesky_max_rank", None)
             self.low_rank_tol = getattr(parent_mf, "low_rank_tol", None)
             self.low_rank_max_rank = getattr(parent_mf, "low_rank_max_rank", None)
+            self._active_factor_cache = {}
+
+        def active_space_integrals(self, coefficients, ncore, ncas):
+            if not isinstance(self.eri_factors, OrbitalRIFactors):
+                return None
+            return self._active_from_source(self.eri_factors, coefficients, ncore, ncas)
+
+        def _active_from_source(self, source, coefficients, ncore, ncas):
+            identity = np.array_equal(coefficients, np.eye(self.nmo))
+            key = (ncore, ncas)
+            if identity and key in self._active_factor_cache:
+                return self._active_factor_cache[key]
+            h1 = self._h1_mo
+            if not identity:
+                source = source.rotate(coefficients)
+                h1 = coefficients.T @ h1 @ coefficients
+            result = source.active_integrals(h1, ncore, ncas, self._energy_nuc)
+            if identity:
+                self._active_factor_cache[key] = result
+            return result
 
         def energy_nuc(self):
             return self._energy_nuc
@@ -1655,16 +1827,111 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         def get_eri_mo(self, mo_coeff=None, notation="chem"):
             raise AssertionError("dense MO ERIs should not be built in factorized CASSCF")
 
+        def mo_factors(self, left, right=None):
+            right = left if right is None else right
+            if isinstance(self.eri_factors, OrbitalRIFactors):
+                return self.eri_factors.mo_factors(left, right)
+            indices = []
+            for coefficient in (left, right):
+                coefficient = np.asarray(coefficient)
+                rows = (np.argmax(abs(coefficient), axis=0) if coefficient.shape[1]
+                        else np.empty(0, dtype=int))
+                if not np.array_equal(coefficient, np.eye(self.nmo)[:, rows]):
+                    break
+                indices.append(rows)
+            if len(indices) == 2:
+                if isinstance(self.eri_factors, PackedRIFactors):
+                    return self.eri_factors.select(*indices)
+                return self.eri_factors[np.ix_(np.arange(len(self.eri_factors)), *indices)]
+            return transform_eri_factors_to_mo_pair(self.eri_factors, left, right)
+
         def get_veff(self, dm):
             dm = np.asarray(dm)
-            factors = self.eri_factors
-            coeff = np.einsum("Pkl,lk->P", factors, dm, optimize=True)
-            j = np.einsum("P,Pij->ij", coeff, factors, optimize=True)
-            k = np.einsum("Pil,lk,Pkj->ij", factors, dm, factors, optimize=True)
-            return j - 0.5 * k
+            if isinstance(self.eri_factors, OrbitalRIFactors):
+                return self.eri_factors.veff(dm)
+            occupied = np.flatnonzero(np.any(dm != 0, axis=0) | np.any(dm != 0, axis=1))
+            density = dm[np.ix_(occupied, occupied)]
+            n, o = len(dm), len(occupied)
+            packed = isinstance(self.eri_factors, PackedRIFactors)
+            dtype = np.result_type(dm, self.eri_factors.dtype)
+            potential = np.zeros(dm.shape, dtype=dtype)
+            if not o:
+                return potential
+            block = max(1, (64 << 20)//max(1, np.dtype(dtype).itemsize*(3*n*o+o*o+(n*n if packed else 0))))
+            for start in range(0, len(self.eri_factors), block):
+                if packed:
+                    panel = slice(start, start+block)
+                    left = self.eri_factors.select(slice(None), occupied, panel)
+                    coeff = np.einsum('Pkl,lk->P', left[:, occupied, :], density, optimize=True)
+                    coulomb = coeff @ self.eri_factors.pair_factors[panel]
+                    potential += _pair_factors_to_full(coulomb[None, :], n)[0]
+                    potential -= .5*np.einsum('Pil,lk,Pjk->ij', left, density, left, optimize=True)
+                    del left, coeff, coulomb
+                    continue
+                factors = self.eri_factors[start:start+block]
+                left = factors[:, :, occupied]
+                right = factors[:, occupied, :]
+                coeff = np.einsum("Pkl,lk->P", left[:, occupied, :], density, optimize=True)
+                potential += np.einsum("P,Pij->ij", coeff, factors, optimize=True)
+                potential -= .5*np.einsum("Pil,lk,Pkj->ij", left, density, right, optimize=True)
+                del factors, left, right, coeff
+            return potential
+
+    class _RotatedFactorRHF(_FrozenFactorRHF):
+        """Deferred real trial rotation, sharing AO-backed contraction helpers."""
+
+        def __init__(self, parent_mf, h1_mo, source, rotation, mo_coeff, memory_mb):
+            super().__init__(parent_mf, h1_mo, source, mo_coeff)
+            self._source = self._materialized
+            self._materialized = None
+            self._rotation = np.array(rotation, copy=True)
+            self._rotation.flags.writeable = False
+            self._streamed_factors = OrbitalRIFactors(
+                self._source, rotation, memory_mb=memory_mb, cache_occupied=False
+            )
+
+        @property
+        def eri_factors(self):
+            if self._materialized is None:
+                self._materialized = transform_eri_factors_to_mo_pair(
+                    self._source, self._rotation, packed=True
+                )
+                self._materialized.pair_factors.flags.writeable = False
+                self._source = self._streamed_factors = None
+            return self._materialized
+
+        @eri_factors.setter
+        def eri_factors(self, value):
+            self._materialized = value
+
+        def active_space_integrals(self, coefficients, ncore, ncas):
+            if self._materialized is not None:
+                return super().active_space_integrals(coefficients, ncore, ncas)
+            return self._active_from_source(
+                self._streamed_factors, coefficients, ncore, ncas
+            )
+
+        def mo_factors(self, left, right=None):
+            if self._materialized is not None:
+                return super().mo_factors(left, right)
+            return self._streamed_factors.mo_factors(left, right)
+
+        def get_veff(self, dm):
+            if self._materialized is not None:
+                return super().get_veff(dm)
+            return self._streamed_factors.veff(np.asarray(dm))
+
+        def generalized_fock(self, dm1, dm2):
+            if self._materialized is not None:
+                return generalized_fock_from_factors(
+                    self._h1_mo, self._materialized, dm1, dm2
+                )
+            return self._streamed_factors.generalized_fock(self._h1_mo, dm1, dm2)
 
     def _transform_frozen_integrals(self, h1_ref, eri_ref, U):
         h1 = U.conj().T @ h1_ref @ U
+        if isinstance(eri_ref, IntegralBlocks):
+            return h1, eri_ref.rotate(U)
         eri = np.einsum(
             "pi,qj,pqrs,rk,sl->ijkl",
             U.conj(),
@@ -1676,16 +1943,79 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         )
         return h1, eri
 
-    def _transform_frozen_factor_integrals(self, h1_ref, pair_ref, U):
+    def _transform_frozen_factor_integrals(self, h1_ref, pair_ref, U, *, out=None):
         h1 = U.conj().T @ h1_ref @ U
-        pair_factors = np.einsum(
-            "pi,Ppq,qj->Pij",
-            U.conj(),
-            pair_ref,
-            U,
-            optimize=True,
-        )
+        if isinstance(pair_ref, OrbitalRIFactors):
+            return h1, pair_ref.rotate(U)
+        if isinstance(pair_ref, PackedRIFactors):
+            return h1, transform_eri_factors_to_mo_pair(pair_ref,U,
+                                                       packed=not np.iscomplexobj(U), out=out)
+        # Keep the right-transform scratch bounded while retaining the full
+        # output required by the integral and Hessian consumers.
+        dtype = np.result_type(pair_ref, U)
+        naux, nao, _ = pair_ref.shape
+        nmo = U.shape[1]
+        block = max(1, min(naux, (64 << 20) // max(1, nao*nmo*dtype.itemsize)))
+        pair_factors = _ri_storage((naux, nmo, nmo), dtype=dtype)
+        scratch = np.empty((block, nao, nmo), dtype=dtype)
+        left = U.conj().T
+        for start in range(0, naux, block):
+            stop = min(start + block, naux)
+            work = scratch[:stop-start]
+            np.matmul(pair_ref[start:stop], U, out=work)
+            np.matmul(left, work, out=pair_factors[start:stop])
         return h1, pair_factors
+
+    def _factor_block_source(self, coefficients):
+        # Keep RI/CD in pair factors so core+active quartic blocks and RDMs
+        # are never needed by the orbital-gradient/Hessian path.
+        return None
+
+    def _block_integral_source(self, coefficients):
+        if (self.coupling != 'qn' or self.ah_hessian == 'finite_difference'
+                or self.micro_ci_mode != 'full' or self.nstates == 1
+                or np.iscomplexobj(coefficients)):
+            return None
+        for owner in (self.mf, self.mf.mol):
+            for name in ('eri_s8', 'eri'):
+                source = getattr(owner, name, None)
+                if source is not None and np.ndim(source) in (1, 4) and not np.iscomplexobj(source):
+                    return np.asarray(source)
+        return None
+
+    def _transform_trial_integrals(self, h1_ref, eri_ref, U):
+        """Exact occupied-block trial transform for real, analytic SA-QN steps.
+
+        CI, the gradient, and the local integral Hessian need at most two
+        virtual indices. Other solver paths retain the full transformation.
+        The dense buffer is retained for the existing integral consumers;
+        entries with three or four virtual indices are deliberately absent.
+        Never use this buffer as a reference for a subsequent finite rotation.
+        """
+        if isinstance(eri_ref, FactorIntegralBlocks):
+            return U.T @ h1_ref @ U, eri_ref.trial_rotate(U)
+        if isinstance(eri_ref, IntegralBlocks):
+            return self._transform_frozen_integrals(h1_ref, eri_ref, U)
+        if (self.coupling != 'qn' or self.ah_hessian == 'finite_difference'
+                or self.micro_ci_mode != 'full' or self.nstates == 1
+                or np.iscomplexobj(U) or np.iscomplexobj(eri_ref)):
+            return self._transform_frozen_integrals(h1_ref, eri_ref, U)
+        nocc = self._default_ncore() + self.ncas
+        occ = U[:, :nocc]
+        h1 = U.T @ h1_ref @ U
+        # Contract the restricted indices first, before either full index.
+        ppoo = np.einsum('pi,qj,pqrs,rk,sl->ijkl', U, U, eri_ref,
+                         occ, occ, optimize=True)
+        popo = np.einsum('pi,qj,pqrs,rk,sl->ijkl', U, occ, eri_ref,
+                         U, occ, optimize=True)
+        eri = np.zeros_like(eri_ref)
+        eri[:, :, :nocc, :nocc] = ppoo
+        eri[:nocc, :nocc, :, :] = ppoo.transpose(2, 3, 0, 1)
+        eri[:, :nocc, :, :nocc] = popo
+        eri[:nocc, :, :, :nocc] = popo.transpose(1, 0, 2, 3)
+        eri[:, :nocc, :nocc, :] = popo.transpose(0, 1, 3, 2)
+        eri[:nocc, :, :nocc, :] = popo.transpose(1, 0, 3, 2)
+        return h1, eri
 
     def _orbital_unitary(self, kappa):
         kappa = np.asarray(kappa, dtype=float)
@@ -1737,6 +2067,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             ci0=ci0,
             use_cholesky=False,
         )
+        self._require_converged_ci(mc, solve_nstates)
         self._reorder_tracked_ci_root(mc, requested_nstates, ci0)
         self._update_casci_cache(mc)
         return mc
@@ -1748,8 +2079,10 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         mo_coeff,
         nstates,
         ci0=None,
+        frozen_mf=None,
     ):
-        frozen_mf = self._FrozenFactorRHF(self.mf, h1_mo, pair_factors, mo_coeff)
+        if frozen_mf is None:
+            frozen_mf = self._FrozenFactorRHF(self.mf, h1_mo, pair_factors, mo_coeff)
         mc = CASCI(
             frozen_mf,
             ncas=self.ncas,
@@ -1781,6 +2114,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             ci0=ci0,
             use_cholesky=True,
         )
+        self._require_converged_ci(mc, solve_nstates)
         self._reorder_tracked_ci_root(mc, requested_nstates, ci0)
         self._update_casci_cache(mc)
         return mc
@@ -1815,6 +2149,18 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         trial_mc.solver_backend = "fixed_ci_keyframe_factor"
         return trial_mc
 
+    def _can_reuse_micro_ci(self, mc, nstates):
+        """Reuse only fully solved, accepted uncoupled/QN line-search roots."""
+        return (
+            self.micro_ci_mode == "full"
+            and self.coupling in {"qn", "none"}
+            and mc is not None
+            and bool(getattr(mc, "converged", False))
+            and len(mc.ci) == nstates
+            and np.shape(mc.e_tot) == (nstates,)
+            and np.all(np.isfinite(mc.e_tot))
+        )
+
     def _micro_line_search(
         self,
         h1_ref,
@@ -1831,7 +2177,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         minimum_decrease = max(1.0e-14, min(1.0e-10, 1.0e-5 * self.conv_tol))
         while scale >= 0.125:
             trial_U = self._apply_orbital_update(U, scale * kappa)
-            h1_trial, eri_trial = self._transform_frozen_integrals(h1_ref, eri_ref, trial_U)
+            h1_trial, eri_trial = self._transform_trial_integrals(h1_ref, eri_ref, trial_U)
             if relax_ci:
                 trial_mc = self._make_integral_casci(
                     h1_trial,
@@ -1870,15 +2216,43 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
     ):
         scale = 1.0
         best = None
+        best_factors = scratch = None
+        streamed = (
+            isinstance(pair_ref, PackedRIFactors)
+            and relax_ci
+            and getattr(self, "ci_method", None) == "direct_ci"
+            and not np.iscomplexobj(U)
+        )
         minimum_decrease = max(1.0e-14, min(1.0e-10, 1.0e-5 * self.conv_tol))
         while scale >= 0.125:
             trial_U = self._apply_orbital_update(U, scale * kappa)
-            h1_trial, pair_trial = self._transform_frozen_factor_integrals(
-                h1_ref,
-                pair_ref,
-                trial_U,
-            )
-            if relax_ci:
+            if streamed:
+                h1_trial = trial_U.T @ h1_ref @ trial_U
+                pair_trial = None
+                frozen = self._RotatedFactorRHF(
+                    self.mf,
+                    h1_trial,
+                    pair_ref,
+                    trial_U,
+                    self.mo_coeff_ref,
+                    self.trial_memory_mb,
+                )
+                trial_mc = self._make_factor_integral_casci(
+                    h1_trial,
+                    None,
+                    self.mo_coeff_ref,
+                    self.nstates,
+                    ci0=ci0,
+                    frozen_mf=frozen,
+                )
+            else:
+                h1_trial, pair_trial = self._transform_frozen_factor_integrals(
+                    h1_ref,
+                    pair_ref,
+                    trial_U,
+                    **({"out": scratch} if scratch is not None else {}),
+                )
+            if relax_ci and not streamed:
                 trial_mc = self._make_factor_integral_casci(
                     h1_trial,
                     pair_trial,
@@ -1886,7 +2260,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     self.nstates,
                     ci0=ci0,
                 )
-            else:
+            elif not relax_ci:
                 trial_mc = self._fixed_factor_ci_trial(
                     template_mc,
                     h1_trial,
@@ -1895,9 +2269,16 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                 )
             trial_energy = self._objective_energy(trial_mc, self.state_id)
             if best is None or trial_energy < best[1]:
+                scratch, best_factors = best_factors, pair_trial
                 best = (trial_U, trial_energy, trial_mc, scale)
+            else:
+                scratch = pair_trial if isinstance(pair_trial, PackedRIFactors) else None
             if trial_energy < energy - minimum_decrease:
                 return True, trial_U, trial_energy, trial_mc, scale
+            # The best CI retains immutable factors; recycle only discarded storage.
+            if not isinstance(scratch, PackedRIFactors):
+                scratch = None
+            trial_mc = pair_trial = None
             scale *= 0.5
         if best is None:
             return False, U, energy, None, 0.0
@@ -2152,6 +2533,12 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         )
         if len(self._qn_updates) > self.optimizer_history:
             self._qn_updates.pop(0)
+            # Each stored B@s includes earlier rank-two updates. Dropping
+            # the oldest pair requires rebuilding the retained sequence.
+            retained = [(y, s) for y, s, *_ in self._qn_updates]
+            self._qn_updates = []
+            for y, s in retained:
+                self._append_qn_update(s, y, base_matvec)
 
     def _relaxed_ci_hessian_action(
         self,
@@ -2239,7 +2626,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             self.nstates,
             ci0=ci0,
         )
-        dm1_trial, dm2_trial = self._effective_rdms_occ(trial_mc, self.state_id)
+        dm1_trial, dm2_trial = self._effective_factor_rdms(trial_mc, self.state_id)
         grad_trial_vec = self._factor_frozen_orbital_gradient_vector(
             trial_mc,
             h1_trial,
@@ -2280,7 +2667,11 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         nocc_like = mc.ncore + mc.ncas
         fock = generalized_fock_from_factors(
             h1_mo,
-            pair_factors[:, :, :nocc_like],
+            (
+                pair_factors
+                if isinstance(pair_factors, (PackedRIFactors, OrbitalRIFactors))
+                else pair_factors[:, :, :nocc_like]
+            ),
             dm1_occ,
             dm2_occ,
         )
@@ -2317,6 +2708,8 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         return d_full_occ, d_full_occ[:, :nocc_like, :]
 
     def _contract_factor_dm2(self, right_occ_occ, dm2_occ):
+        if isinstance(dm2_occ, CoreActiveRDM):
+            return dm2_occ.contract(right_occ_occ)
         right_occ_occ = np.asarray(right_occ_occ)
         dm2_occ = np.asarray(dm2_occ)
         naux, nocc, _ = right_occ_occ.shape
@@ -2352,12 +2745,23 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         kappa,
         factor_cache=None,
     ):
+        if isinstance(dm2_occ, CoreActiveRDM):
+            return core_active_factor_hessian_action(
+                h1_mo, pair_factors, dm1_occ, dm2_occ, kappa, factor_cache)
         h1_mo = np.asarray(h1_mo)
         pair_factors = np.asarray(pair_factors)
         dm1_occ = np.asarray(dm1_occ)
-        dm2_occ = np.asarray(dm2_occ)
+        if not isinstance(dm2_occ, CoreActiveRDM):
+            dm2_occ = np.asarray(dm2_occ)
         kappa = np.asarray(kappa)
         nocc_like = int(dm1_occ.shape[0])
+
+        if factor_cache is not None:
+            if 'response_action' not in factor_cache:
+                factor_cache['response_action'] = create_factor_response_action(
+                    h1_mo, pair_factors, dm1_occ, dm2_occ)
+            if factor_cache['response_action'] is not None:
+                return factor_cache['response_action'](kappa)
 
         pair_full_occ = pair_factors[:, :, :nocc_like]
         pair_occ_occ = pair_full_occ[:, :nocc_like, :]
@@ -2404,7 +2808,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             factor_cache=factor_cache,
         )
 
-        dfock = np.zeros_like(h1_mo, dtype=np.result_type(h1_mo, pair_factors, dm2_occ))
+        dfock = np.zeros_like(h1_mo, dtype=np.result_type(h1_mo, pair_factors, dm2_occ.dtype))
         dfock[:, :nocc_like] = np.einsum(
             "pr,rq->pq",
             dh1[:, :nocc_like],
@@ -2434,10 +2838,14 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         kappas,
         factor_cache=None,
     ):
+        if isinstance(dm2_occ, CoreActiveRDM):
+            return core_active_factor_hessian_action(
+                h1_mo, pair_factors, dm1_occ, dm2_occ, kappas, factor_cache)
         h1_mo = np.asarray(h1_mo)
         pair_factors = np.asarray(pair_factors)
         dm1_occ = np.asarray(dm1_occ)
-        dm2_occ = np.asarray(dm2_occ)
+        if not isinstance(dm2_occ, CoreActiveRDM):
+            dm2_occ = np.asarray(dm2_occ)
         kappas = np.asarray(kappas)
         if kappas.ndim != 3:
             raise ValueError("kappas must have shape (nvec, nmo, nmo).")
@@ -2449,6 +2857,12 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         pair_occ_occ = pair_full_occ[:, :nocc, :]
         if factor_cache is None:
             factor_cache = {}
+
+        if 'response_action' not in factor_cache:
+            factor_cache['response_action'] = create_factor_response_action(
+                h1_mo, pair_factors, dm1_occ, dm2_occ)
+        if factor_cache['response_action'] is not None:
+            return np.stack([factor_cache['response_action'](k) for k in kappas])
 
         pair_matrix = factor_cache.get("pair_full_occ_matrix")
         if pair_matrix is None:
@@ -2488,9 +2902,8 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         d_full_occ = left_response + right_response
         d_occ_occ = d_full_occ[:, :, :nocc, :]
 
-        dm2_matrix_t = dm2_occ.reshape(nocc * nocc, nocc * nocc).T
-        contracted_response = (
-            d_occ_occ.reshape(nvec * naux, nocc * nocc) @ dm2_matrix_t
+        contracted_response = self._contract_factor_dm2(
+            d_occ_occ.reshape(nvec*naux, nocc, nocc), dm2_occ,
         ).reshape(nvec, naux, nocc, nocc)
         d_left_matrix = np.ascontiguousarray(
             d_full_occ.transpose(0, 2, 1, 3)
@@ -2507,7 +2920,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         dh1 = np.matmul(h1_mo, kappas) - np.matmul(kappas, h1_mo)
         dfock = np.zeros(
             (nvec, nmo, nmo),
-            dtype=np.result_type(h1_mo, pair_factors, dm2_occ),
+            dtype=np.result_type(h1_mo, pair_factors, dm2_occ.dtype),
         )
         dfock[:, :, :nocc] = np.matmul(dh1[:, :, :nocc], dm1_occ)
         dfock[:, :, :nocc] += two_electron
@@ -2626,14 +3039,17 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         the same at the current point because both unitary maps have identical
         first and second derivatives at zero: ``U = I + K + 1/2 K^2 + O(K^3)``.
         """
+        inputs = (h1_mo, eri_mo, dm1, dm2)
+        cached = getattr(self, '_integral_hessian_cache', None)
+        if cached is None or not all(a is b for a, b in zip(inputs, cached[0])):
+            action = create_integral_hessian_action(
+                *inputs, nocc=mc.ncore + mc.ncas,
+            )
+            self._integral_hessian_cache = (inputs, action)
+        else:
+            action = cached[1]
         return self._pack_orbitals(
-            orbital_hessian_action_from_integrals(
-                h1_mo,
-                eri_mo,
-                dm1,
-                dm2,
-                self._unpack_orbitals(vec, mc.ncore, mc.ncas, self.nmo),
-            ),
+            action(self._unpack_orbitals(vec, mc.ncore, mc.ncas, self.nmo)),
             mc.ncore,
             mc.ncas,
             self.nmo,
@@ -4773,14 +5189,14 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
 
     def _ao_overlap(self):
         overlap = getattr(self.mol, "overlap", None)
-        if overlap is not None:
-            return np.asarray(overlap)
+        if callable(overlap):
+            return np.asarray(overlap())
         get_ovlp = getattr(self.mf, "get_ovlp", None)
         if callable(get_ovlp):
             return np.asarray(get_ovlp())
         if self.active_overlap_floor > 0.0:
             raise ValueError(
-                "active_overlap_floor requires an AO overlap matrix on mol.overlap "
+                "active_overlap_floor requires an AO overlap matrix on mol.overlap() "
                 "or mf.get_ovlp()."
             )
         return None
@@ -4856,6 +5272,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             coupled_accept_min_ratio=self.coupled_accept_min_ratio,
             coupled_fallback=self.coupled_fallback,
             coupled_reuse_subspace=self.coupled_reuse_subspace,
+            trial_memory_mb=self.trial_memory_mb,
             orbital_parameterization=self.orbital_parameterization,
             internal_preopt_steps=self.internal_preopt_steps,
             internal_preopt_max_step=self.internal_preopt_max_step,
@@ -4946,7 +5363,14 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         ci0=None,
         use_cholesky=None,
         active_orbitals=None,
+        macro_callback=None,
     ):
+        """Optimize orbitals, optionally checkpointing each completed macrostep.
+
+        ``macro_callback`` receives the physical MO coefficients, a shallow CI
+        snapshot with matching coefficients, and scalar diagnostics. Treat
+        these as read-only and copy any arrays retained by the callback.
+        """
         if isinstance(self.mf.mo_coeff, tuple):
             raise NotImplementedError(
                 "SecondOrderCASSCF currently supports restricted references only."
@@ -4985,12 +5409,15 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     )
                 )
 
+        if self.nroots is not None and self.nroots < nstates:
+            raise ValueError("nroots must include all orbital-optimization states.")
         self.nstates = int(nstates)
         self.state_id = int(state_id)
         self.history = []
         self.micro_history = []
         self.active_overlap_history = []
         self.converged = False
+        self._spin_square_cache = None
         self.casci = None
         self.mo_coeff = None
         self.e_tot = None
@@ -5021,23 +5448,59 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
         ci_guess = self._copy_ci_guess(ci0)
         zero_step_recoveries = 0
 
+        factor_source = self._factor_block_source(mo_coeff)
+        factorized = self.use_cholesky and factor_source is None
+
         for macro in range(1, self.max_cycle + 1):
             mo_coeff, ci_guess = self._internal_preopt(mo_coeff, ci_guess, macro)
+            if factorized and self.coupling == "qn":
+                # CI guesses have been copied. Release the previous macro's
+                # factor owners before allocating the next reference tensor.
+                self.casci = micro_mc = checkpoint_ci = None
             self._full_derivative_cache = None
+            self._integral_hessian_cache = None
             self._full_derivative_sigma_cache = None
             self._full_coupled_seed = None
             self._joint_trial_sigma_cache = {}
             self.mo_coeff_ref = mo_coeff
             h1_ref = self.mf.get_hcore_mo(mo_coeff)
-            if self.use_cholesky:
-                pair_ref = transform_eri_factors_to_mo_pair(
-                    _get_mf_cholesky_factors(self.mf),
-                    mo_coeff,
-                )
+            if factorized:
+                source_factors = _get_mf_cholesky_factors(self.mf)
+                if (
+                    isinstance(source_factors, PackedRIFactors)
+                    and not np.iscomplexobj(mo_coeff)
+                    and self.coupling == "qn"
+                    and self.ah_hessian != "finite_difference"
+                    and self.micro_ci_mode == "full"
+                    and self.ci_method == "direct_ci"
+                ):
+                    pair_ref = OrbitalRIFactors(
+                        source_factors, mo_coeff, memory_mb=self.trial_memory_mb
+                    )
+                else:
+                    pair_ref = transform_eri_factors_to_mo_pair(
+                        source_factors,
+                        mo_coeff,
+                        packed=(
+                            not np.iscomplexobj(mo_coeff)
+                            and self.coupling == "qn"
+                            and not np.iscomplexobj(
+                                getattr(source_factors, "pair_factors", source_factors)
+                            )
+                            and self.ah_hessian != "finite_difference"
+                            and self.micro_ci_mode == "full"
+                        ),
+                    )
                 eri_ref = None
             else:
                 pair_ref = None
-                eri_ref = self.mf.get_eri_mo(mo_coeff, notation="chem")
+                if factor_source is not None:
+                    eri_ref = FactorIntegralBlocks(factor_source, mo_coeff, self._default_ncore() + self.ncas)
+                else:
+                    source = self._block_integral_source(mo_coeff)
+                    eri_ref = (IntegralBlocks(source, mo_coeff, self._default_ncore() + self.ncas)
+                               if source is not None else
+                               self.mf.get_eri_mo(mo_coeff, notation="chem"))
 
             U = np.eye(self.nmo)
             micro_mc = None
@@ -5057,9 +5520,33 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             keyframe_mc = None
             keyframe_ci = None
             ci_keyframe_mc = None
+            accepted_ci = None
 
             for micro in range(1, self.max_micro_cycle + 1):
-                if self.use_cholesky:
+                streamed_gradient = False
+                if factorized:
+                    # Accepted roots have their own owners. Trial bookkeeping
+                    # must not retain older full-factor tensors into this step.
+                    primary_result = fallback_result = chosen_result = trial_mc = None
+                    frozen = None
+                if micro == 1:
+                    h1_cur, eri_cur, pair_cur = h1_ref, eri_ref, pair_ref
+                elif accepted_ci is not None and accepted_ci[0] is U:
+                    frozen = accepted_ci[1].mf
+                    h1_cur = frozen._h1_mo
+                    eri_cur = None if factorized else frozen.eri
+                    streamed_gradient = (
+                        factorized
+                        and self.coupling == "qn"
+                        and self.ah_hessian != "finite_difference"
+                        and isinstance(frozen, SecondOrderCASSCF._RotatedFactorRHF)
+                    )
+                    pair_cur = (
+                        frozen.eri_factors
+                        if factorized and not streamed_gradient
+                        else None
+                    )
+                elif factorized:
                     h1_cur, pair_cur = self._transform_frozen_factor_integrals(
                         h1_ref,
                         pair_ref,
@@ -5073,7 +5560,13 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                 if self.coupling == "partial":
                     solve_nstates += max(0, self.coupled_ci_roots)
                 ci_relaxed = self.micro_ci_mode == "full" or micro == 1
-                if self.use_cholesky:
+                ci_reused = (
+                    accepted_ci is not None and accepted_ci[0] is U
+                    and self._can_reuse_micro_ci(accepted_ci[1], solve_nstates)
+                )
+                if ci_reused:
+                    mc = accepted_ci[1]
+                elif factorized:
                     if ci_relaxed:
                         mc = self._make_factor_integral_casci(
                             h1_cur,
@@ -5107,31 +5600,45 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                         )
                 if ci_relaxed:
                     ci_keyframe_mc = mc
+                accepted_ci = None
                 energy = self._objective_energy(mc, self.state_id)
-                if self.use_cholesky:
-                    dm1_occ, dm2_occ = self._effective_rdms_occ(mc, self.state_id)
+                if factorized:
+                    dm1_occ, dm2_occ = self._effective_factor_rdms(mc, self.state_id)
                     nocc_like = mc.ncore + mc.ncas
-                    fock = generalized_fock_from_factors(
-                        h1_cur,
-                        pair_cur[:, :, :nocc_like],
-                        dm1_occ,
-                        dm2_occ,
-                    )
+                    if streamed_gradient:
+                        fock = frozen.generalized_fock(dm1_occ, dm2_occ)
+                    else:
+                        fock = generalized_fock_from_factors(
+                            h1_cur,
+                            (
+                                pair_cur
+                                if isinstance(
+                                    pair_cur, (PackedRIFactors, OrbitalRIFactors)
+                                )
+                                else pair_cur[:, :, :nocc_like]
+                            ),
+                            dm1_occ,
+                            dm2_occ,
+                        )
                     grad = orbital_gradient(fock)
                     gnorm = self._gradient_norm(grad, mc.ncore, mc.ncas, self.nmo)
                     grad_vec = self._pack_orbitals(grad, mc.ncore, mc.ncas, self.nmo)
                     dm1 = dm1_occ
                     dm2 = dm2_occ
                 else:
-                    dm1, dm2 = self._effective_rdms(mc, self.state_id)
-                    fock = generalized_fock(h1_cur, eri_cur, dm1, dm2)
+                    if isinstance(eri_cur, IntegralBlocks):
+                        dm1, dm2 = self._effective_rdms_occ(mc, self.state_id)
+                    else:
+                        dm1, dm2 = self._effective_rdms(mc, self.state_id)
+                    fock = generalized_fock(h1_cur, eri_cur, dm1, dm2,
+                                            nocc=mc.ncore + mc.ncas)
                     grad = orbital_gradient(fock)
                     gnorm = self._gradient_norm(grad, mc.ncore, mc.ncas, self.nmo)
                     grad_vec = self._pack_orbitals(grad, mc.ncore, mc.ncas, self.nmo)
                 if (
                     self.nstates == 1
                     and self.exact_state_specific_gradient
-                    and not self.use_cholesky
+                    and not factorized
                 ):
                     grad_vec = self._exact_orbital_gradient_vector(
                         mc,
@@ -5150,7 +5657,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                 use_parameterized_hessian = self.ah_hessian == "finite_difference"
                 if use_parameterized_hessian:
                     orbital_hessian_model = "parameterized_finite_difference"
-                elif self.use_cholesky:
+                elif factorized:
                     orbital_hessian_model = "factorized_analytic_integral_response"
                 elif self.orbital_parameterization == "wmk":
                     orbital_hessian_model = "analytic_wmk_second_order"
@@ -5160,7 +5667,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                 factor_hessian_cache = {}
 
                 def base_hessian_action(vec):
-                    if self.use_cholesky and not use_parameterized_hessian:
+                    if factorized and not use_parameterized_hessian:
                         return self._pack_orbitals(
                             self._orbital_hessian_action_from_factors(
                                 h1_cur,
@@ -5174,7 +5681,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                             mc.ncas,
                             self.nmo,
                         )
-                    if self.use_cholesky:
+                    if factorized:
                         return self._factor_parameterized_orbital_hessian_action(
                             h1_cur,
                             pair_cur,
@@ -5204,7 +5711,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     )
 
                 base_hessian_action_block = None
-                if self.use_cholesky and not use_parameterized_hessian:
+                if factorized and not use_parameterized_hessian:
                     def base_hessian_action_block(vectors):
                         vectors = np.asarray(vectors, dtype=float)
                         kappas = np.stack(
@@ -5240,14 +5747,14 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
 
                 if self.coupling == "qn" and qn_base_hessian_action is None:
                     h1_qn = np.array(h1_cur, copy=True)
-                    if self.use_cholesky:
-                        pair_qn = np.array(pair_cur, copy=True)
+                    if factorized:
+                        pair_qn = pair_cur
                         eri_qn = None
                     else:
                         pair_qn = None
-                        eri_qn = np.array(eri_cur, copy=True)
+                        eri_qn = eri_cur if isinstance(eri_cur, IntegralBlocks) else np.array(eri_cur, copy=True)
                     dm1_qn = np.array(dm1, copy=True)
-                    dm2_qn = np.array(dm2, copy=True)
+                    dm2_qn = dm2.copy()
                     ncore_qn = mc.ncore
                     ncas_qn = mc.ncas
                     nmo_qn = self.nmo
@@ -5255,14 +5762,14 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
 
                     ci_qn = None
                     if not (
-                        self.use_cholesky
+                        factorized
                         and not use_parameterized_hessian
                     ):
-                        ci_qn = np.array(mc.ci[self.state_id], copy=True)
+                        ci_qn = copy.deepcopy(mc.ci[self.state_id])
                     grad_qn = np.array(grad_vec, copy=True)
 
                     def qn_base_hessian_action(vec):
-                        if self.use_cholesky and not use_parameterized_hessian:
+                        if factorized and not use_parameterized_hessian:
                             return self._pack_orbitals(
                                 self._orbital_hessian_action_from_factors(
                                     h1_qn,
@@ -5276,7 +5783,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                                 mc.ncas,
                                 self.nmo,
                             )
-                        if self.use_cholesky:
+                        if factorized:
                             return self._factor_parameterized_orbital_hessian_action(
                                 h1_qn,
                                 pair_qn,
@@ -5305,7 +5812,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                             vec,
                         )
 
-                    if self.use_cholesky and not use_parameterized_hessian:
+                    if factorized and not use_parameterized_hessian:
                         def qn_base_hessian_action_block(vectors):
                             vectors = np.asarray(vectors, dtype=float)
                             kappas = np.stack(
@@ -5340,6 +5847,12 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                             )
 
                 if self.coupling == "qn":
+                    # QN actions use the independent frozen RDMs above. Drop
+                    # every current-RDM alias before allocating trial integrals
+                    # or constructing the next microiteration's RDMs.
+                    dm1 = dm2 = None
+                    if factorized:
+                        dm1_occ = dm2_occ = None
                     hessian_action = lambda vec: self._qn_hessian_action(
                         vec,
                         qn_base_hessian_action,
@@ -5353,7 +5866,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                         )
                     )
                 elif self.coupling == "relaxed_fd":
-                    if self.use_cholesky:
+                    if factorized:
                         hessian_action = lambda vec: self._factor_relaxed_ci_hessian_action(
                             h1_ref,
                             pair_ref,
@@ -5392,6 +5905,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     )
 
                 micro_record = {
+                    "ci_reused": bool(ci_reused),
                     "macro": macro,
                     "micro": micro,
                     "energy": energy,
@@ -5425,6 +5939,9 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     keyframe_gradient = float(gnorm)
                     keyframe_mc = mc
                     keyframe_ci = self._copy_ci_guess(mc.ci)
+                    if macro == 1 and getattr(self.mf, "_initialize_macro_field", False):
+                        micro_step = 0.0
+                        break
                 elif energy > keyframe_energy + max(self.conv_tol, 1.0e-10):
                     micro_record["keyframe_rollback"] = "energy_increase"
                     U = np.eye(self.nmo)
@@ -5528,7 +6045,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                         step_vec,
                         step_limit,
                         return_info=True,
-                        pair_factors=pair_cur if self.use_cholesky else None,
+                        pair_factors=pair_cur if factorized else None,
                     )
                 else:
                     ah_guess = self._orbital_pspace_guess(
@@ -5632,7 +6149,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                                 np.dot(grad_vec, candidate_step)
                                 + 0.5 * np.dot(candidate_step, step_hv)
                             )
-                        if self.use_cholesky:
+                        if factorized:
                             trial_accepted, joint = self._factor_joint_trust_region_micro_search(
                                 h1_ref,
                                 pair_ref,
@@ -5704,7 +6221,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                         model_linear = float(np.dot(grad_vec, candidate_step))
                         model_quadratic = float(np.dot(candidate_step, step_hv))
                         predicted = -(model_linear + 0.5 * model_quadratic)
-                        if self.use_cholesky:
+                        if factorized:
                             trial_accepted, trial_U, _, trial_mc, trial_scale = (
                                 self._factor_micro_line_search(
                                     h1_ref,
@@ -5743,7 +6260,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                             # after the roots relax. Retry exactly only in this
                             # narrow tail instead of diagonalizing every trial.
                             exact_tail_retry = True
-                            if self.use_cholesky:
+                            if factorized:
                                 trial_accepted, trial_U, _, trial_mc, trial_scale = (
                                     self._factor_micro_line_search(
                                         h1_ref,
@@ -5990,6 +6507,10 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                         step_vec,
                     )
                 micro_mc = trial_mc
+                # U and these roots belong to the same accepted line-search
+                # geometry. Never carry this reuse across a macro keyframe.
+                if self._can_reuse_micro_ci(trial_mc, solve_nstates):
+                    accepted_ci = (U, trial_mc)
                 local_ci_guess = self._copy_ci_guess(trial_mc.ci)
                 prev_micro_grad_vec = grad_vec.copy()
                 prev_micro_step_vec = accepted_scale * step_vec
@@ -6006,6 +6527,21 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     micro_record["keyframe_refresh"] = "interval"
                     break
 
+            ri_storage = (
+                pair_ref.storage_info()
+                if isinstance(pair_ref, OrbitalRIFactors)
+                else None
+            )
+            if factorized and self.coupling == 'qn':
+                factor_hessian_cache.clear()
+                qn_factor_hessian_cache.clear()
+                qn_base_hessian_action = qn_base_hessian_action_block = None
+                hessian_action = hessian_action_block = None
+                base_hessian_action = base_hessian_action_block = None
+                h1_qn = pair_qn = eri_qn = dm1_qn = dm2_qn = None
+                pair_ref = pair_cur = None
+                mc = keyframe_mc = ci_keyframe_mc = accepted_ci = frozen = None
+                primary_result = fallback_result = chosen_result = trial_mc = None
             mo_coeff = mo_coeff @ U
             self.history.append(
                 {
@@ -6017,6 +6553,8 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                     "ci_relaxed": bool(micro_ci_relaxed),
                 }
             )
+            if ri_storage is not None:
+                self.history[-1]["ri_storage"] = ri_storage
             self._log_casscf_cycle(
                 macro,
                 micro_energy,
@@ -6025,6 +6563,22 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                 micro_cycles=micro,
             )
             self.casci = micro_mc
+            if macro_callback is not None:
+                checkpoint_ci = copy.copy(micro_mc)
+                checkpoint_ci.mo_coeff = np.array(mo_coeff, copy=True)
+                macro_callback(dict(casci=checkpoint_ci, mo_coeff=mo_coeff,
+                                    diagnostics=dict(self.history[-1])))
+
+            update_field = getattr(self.mf, "_update_macro_field", None)
+            if update_field is not None and micro_ci_relaxed:
+                residual, changed = update_field(mo_coeff, micro_mc)
+                self.history[-1]["pcm_residual"] = residual
+                if changed:
+                    # A new Hamiltonian requires a fresh orbital gradient.
+                    prev_energy = None
+                    ci_guess = self._copy_ci_guess(micro_mc.ci)
+                    self._invalidate_ah_reference_cache()
+                    continue
 
             zero_step_plateau = bool(
                 micro_ci_relaxed
@@ -6082,6 +6636,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
                 energy_converged
                 and micro_gnorm < self.conv_tol_grad_relaxed
                 and micro_ci_relaxed
+                and bool(getattr(micro_mc, "converged", False))
             ):
                 self.converged = True
                 break
@@ -6098,7 +6653,7 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             if active_orbitals is None and finite_energies:
                 self._try_active_restarts(initial_mo_coeff, min(finite_energies))
             if self.converged:
-                return self
+                return self._finish_ci()
             self.mo_coeff = np.array(mo_coeff, copy=True)
             self.casci = self._make_casci(
                 self.mo_coeff,
@@ -6122,16 +6677,31 @@ class SecondOrderCASSCF(FirstOrderCASSCF):
             self.casci = micro_mc
             self.casci.mo_coeff = np.array(mo_coeff, copy=True)
         else:
+            self.converged = False
             self.casci = self._make_casci(
                 mo_coeff,
                 nstates=self.nstates,
                 ci0=ci_guess,
             )
+        self._require_converged_ci(self.casci, self.nstates)
+        self.converged = True
         self.ci = self.casci.ci
         self.e_tot = self.casci.e_tot
         self.ncore = self.casci.ncore
         if active_orbitals is None:
             self._try_active_restarts(initial_mo_coeff, float(np.ravel(self.e_tot)[0]))
+        return self._finish_ci()
+
+    def _finish_ci(self):
+        """Return the requested CI spectrum on the optimized orbitals."""
+        if self.nroots is not None and self.nroots > self.nstates:
+            self.converged = False
+            self.casci = self._make_casci(self.mo_coeff, nstates=self.nroots)
+            self._require_converged_ci(self.casci, self.nroots)
+            self.ci = self.casci.ci
+            self.e_tot = self.casci.e_tot
+            self.converged = True
+        self._finalize_spin_diagnostics()
         return self
 
 

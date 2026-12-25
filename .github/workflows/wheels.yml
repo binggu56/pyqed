@@ -2,7 +2,7 @@ name: Platform wheels
 
 on:
   push:
-    branches: [main, bg, stable]
+    branches: [main, bg, stable, "release/**"]
   pull_request:
   workflow_dispatch:
 
@@ -27,7 +27,7 @@ jobs:
             arch: AMD64
           - os: macos-15-intel
             arch: x86_64
-          - os: macos-14
+          - os: macos-15
             arch: arm64
 
     steps:

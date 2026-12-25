@@ -1,12 +1,15 @@
 #pragma once
 
-#include "../dmrg_linalg_core.hpp"
+#include "../../linalg/davidson.hpp"
+#include "orbital_rank.hpp"
+#include "nc_spatial_plan.hpp"
 
 #include <algorithm>
 #include <array>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -140,7 +143,7 @@ public:
         std::int64_t two_s,
         const std::int64_t* orb_sym,
         double cutoff,
-        bool include_half
+        bool include_half, bool onsite_only = false
     );
 
     std::size_t n_sites() const noexcept;
@@ -197,12 +200,29 @@ public:
         std::size_t n_output
     ) const;
 
+    void configure_spatial_shells(const std::vector<std::int64_t>& offsets);
+    void reduce_spatial_normal_complementary(
+        OrbitalGroup group, const std::vector<SpatialNCQuantumNumber>& ranks,
+        const std::vector<std::vector<std::vector<SpatialNCChannelExpansion>>>& channels,
+        const std::vector<std::vector<std::vector<SpatialNCPhysicalExpansion>>>& physical,
+        const std::vector<SpatialNCCoupling>& couplings,
+        const std::vector<std::int64_t>& finite_dimensions,
+        const std::vector<std::int64_t>& finite_products
+    );
+    const SpatialNCSchedule& spatial_normal_complementary_schedule() const;
+    std::uint64_t spatial_normal_complementary_revision() const noexcept;
+    std::vector<double> local_fermion_operator(
+        std::int64_t begin, std::int64_t end,
+        const std::vector<std::int64_t>& word, bool right_parity
+    ) const;
+
     const std::vector<double>& h1() const noexcept;
     const std::vector<double>& eri() const noexcept;
     const std::vector<std::int64_t>& orb_sym() const noexcept;
     const FamilyData& family(std::int32_t family_id) const;
 
 private:
+    double integral(std::size_t p, std::size_t q, std::size_t r, std::size_t s) const noexcept;
     void build_families();
     void build_normal_complementary_plans();
     void build_normal_complementary_primitives();
@@ -213,6 +233,7 @@ private:
     double ecore_ = 0.0;
     double cutoff_ = 0.0;
     bool include_half_ = true;
+    bool onsite_only_ = false;
     std::uint64_t revision_ = 1;
     std::vector<double> h1_;
     std::vector<double> eri_;
@@ -220,6 +241,8 @@ private:
     std::map<std::int32_t, FamilyData> families_;
     std::vector<NormalComplementaryPlan> normal_complementary_plans_;
     std::vector<double> normal_complementary_primitives_;
+    std::shared_ptr<SpatialNCSchedule> spatial_schedule_;
+    std::uint64_t spatial_revision_ = 0;
 };
 
 struct PackedArena {
@@ -271,18 +294,29 @@ struct ComplexPackedArena {
     std::uint64_t numeric_revision = 0;
 };
 
+struct SpatialNCLocalPlan {
+    std::int64_t site = 0;
+    std::size_t dimension = 0;
+    std::uint64_t revision = 0;
+    std::vector<std::int64_t> offsets, shapes;
+    std::vector<std::array<std::int64_t,5>> routes;
+    std::vector<double> weights;
+    std::vector<std::vector<std::size_t>> output_routes;
+    ComplexPackedArena left, right;
+};
+
 struct ComplexBoundaryBufferHandle {
     std::shared_ptr<std::vector<Complex>> values;
 };
 
 struct NormalComplementaryBoundaryRoute {
-    std::uint16_t parent = 0;
-    std::uint16_t bra = 0;
-    std::uint16_t ket = 0;
-    std::uint16_t output = 0;
+    std::uint32_t parent = 0;
+    std::uint32_t bra = 0;
+    std::uint32_t ket = 0;
+    std::uint32_t output = 0;
     std::uint32_t core = 0;
 };
-static_assert(sizeof(NormalComplementaryBoundaryRoute) == 12);
+static_assert(sizeof(NormalComplementaryBoundaryRoute) == 20);
 
 struct NormalComplementaryBoundaryAction {
     std::string side;
@@ -299,6 +333,9 @@ struct NormalComplementaryBoundaryAction {
     std::uint64_t parent_structure_revision = 0;
     std::uint64_t site_structure_revision = 0;
     std::vector<NormalComplementaryBoundaryRoute> routes;
+    std::vector<std::size_t> output_route_offsets, output_route_order;
+    std::vector<std::uint32_t> route_product_ids;
+    std::size_t product_count = 0;
     std::vector<std::int64_t> output_offsets;
     std::vector<std::int64_t> output_shape_offsets;
     std::vector<std::int64_t> output_shapes;
@@ -317,6 +354,9 @@ struct NormalComplementaryBoundaryAction {
     std::size_t memory_bytes() const noexcept {
         std::size_t total =
             routes.capacity() * sizeof(NormalComplementaryBoundaryRoute)
+            + (output_route_offsets.capacity() + output_route_order.capacity())
+                * sizeof(std::size_t)
+            + route_product_ids.capacity() * sizeof(std::uint32_t)
             + mpo_values.capacity() * sizeof(double)
             + (
                 output_offsets.capacity()
@@ -336,6 +376,39 @@ struct NormalComplementaryBoundaryAction {
         total += mpo_block_dims.capacity()
             * sizeof(std::array<std::uint32_t, 4>);
         return total;
+    }
+};
+
+struct BoundaryProductWorkspace {
+    std::vector<double> values;
+    std::vector<std::size_t> offsets;
+    std::size_t limit = 0;
+    std::uint64_t hits = 0;
+
+    void reset(std::size_t products, std::size_t elements) {
+        limit = elements;
+        if (values.capacity() > limit) std::vector<double>().swap(values);
+        values.clear();
+        offsets.assign(limit ? products : 0, std::numeric_limits<std::size_t>::max());
+        hits = 0;
+    }
+    const double* find(std::uint32_t slot) {
+        if (slot >= offsets.size() || offsets[slot] == std::numeric_limits<std::size_t>::max())
+            return nullptr;
+        ++hits;
+        return values.data() + offsets[slot];
+    }
+    const double* retain(std::uint32_t slot, const double* source, std::size_t count) {
+        if (slot >= offsets.size() || count > limit - values.size()) return source;
+        const auto needed = values.size() + count;
+        if (needed > values.capacity())
+            values.reserve(std::min(limit, std::max(needed, 2 * values.capacity())));
+        offsets[slot] = values.size();
+        values.insert(values.end(), source, source + count);
+        return values.data() + offsets[slot];
+    }
+    std::size_t memory_bytes() const noexcept {
+        return values.capacity() * sizeof(double) + offsets.capacity() * sizeof(std::size_t);
     }
 };
 
@@ -1309,6 +1382,8 @@ struct RawPersistentOutputBinding {
 };
 
 struct RawPersistentOutputReference {
+    // Channel, source offset, destination offset, contiguous row width.
+    std::vector<std::array<std::int64_t, 4>> left_copies;
     std::uint32_t wave = 0;
     std::uint32_t group = 0;
     std::uint32_t binding_start = 0;
@@ -1364,7 +1439,8 @@ struct RawSharedRightBinding {
     std::int64_t source_k_offset = 0;
     std::int64_t panel_row_offset = 0;
     std::int64_t rows = 0;
-    double scale = 1.0;
+    // Numerical scales change when a cached schedule is refreshed.
+    std::int64_t scale_term = -1;
 };
 
 struct RawSharedRightPanel {
@@ -1430,6 +1506,25 @@ struct RawOutputFusionWave {
 };
 
 struct ReducedContextualExecutionSchedule {
+    std::vector<RawPersistentOutputGroup> persistent_output_groups;
+    std::vector<RawPersistentOutputReference> persistent_output_references;
+    std::vector<RawPersistentOutputBinding> persistent_output_bindings;
+    std::vector<RawPersistentOutputBundle> persistent_output_bundles;
+    std::vector<std::uint32_t> persistent_output_bundle_groups;
+    std::vector<RawPersistentOutputTask> persistent_output_tasks;
+    std::vector<RawPersistentProductCacheEntry> persistent_product_cache;
+    std::vector<std::int32_t> persistent_right_action_slots;
+    std::vector<RawPersistentRightCacheEntry> persistent_right_cache;
+    std::vector<std::array<std::size_t, 3>> complementary_pack_tasks;
+    std::size_t persistent_product_cache_elements = 0;
+    bool dynamic_persistent_output_right = 0;
+    long double complementary_pack_work = 0;
+    std::uint64_t persistent_right_pack_work = 0;
+    std::size_t slab_elements = 0;
+    std::size_t fusion_right_elements = 0;
+    std::size_t required_elements = 0;
+    std::string settings;
+
     std::vector<RawExecutionGroup> groups;
     std::vector<RawExecutionAction> actions;
     std::vector<std::uint32_t> combined_left_terms;
@@ -1455,6 +1550,19 @@ struct ReducedContextualExecutionSchedule {
             + local_terms.capacity() * sizeof(ComplementaryLocalTerm)
             + compact_right_panels.capacity()
                 * sizeof(RawCompactRightPanel);
+        total += persistent_output_groups.capacity() * sizeof(RawPersistentOutputGroup);
+        total += persistent_output_references.capacity() * sizeof(RawPersistentOutputReference);
+        for (const auto& reference : persistent_output_references) {
+            total += reference.left_copies.capacity() * sizeof(std::array<std::int64_t, 4>);
+        }
+        total += persistent_output_bindings.capacity() * sizeof(RawPersistentOutputBinding);
+        total += persistent_output_bundles.capacity() * sizeof(RawPersistentOutputBundle);
+        total += persistent_output_bundle_groups.capacity() * sizeof(std::uint32_t);
+        total += persistent_output_tasks.capacity() * sizeof(RawPersistentOutputTask);
+        total += persistent_product_cache.capacity() * sizeof(RawPersistentProductCacheEntry);
+        total += persistent_right_action_slots.capacity() * sizeof(std::int32_t);
+        total += persistent_right_cache.capacity() * sizeof(RawPersistentRightCacheEntry);
+        total += complementary_pack_tasks.capacity() * sizeof(std::array<std::size_t, 3>);
         for (const RawInputSuperchannel& channel : superchannels) {
             total +=
                 channel.tiles.capacity() * sizeof(RawExecutionTile)
@@ -1556,7 +1664,7 @@ struct CanonicalProjectionInfo {
 
 struct ActiveBondCanonicalSolveResult {
     CanonicalProjectionInfo projection;
-    pyqed::dmrg::DavidsonResult davidson;
+    pyqed::linalg::DavidsonResult davidson;
     int complementary_action_status = -1;
     std::size_t metric_routes = 0;
     std::size_t requested_restart_dimension = 0;
@@ -1567,7 +1675,7 @@ struct ActiveBondCanonicalSolveResult {
 
 struct ActiveBondStateAverageSolveResult {
     CanonicalProjectionInfo projection;
-    pyqed::dmrg::BlockDavidsonResult davidson;
+    pyqed::linalg::BlockDavidsonResult davidson;
     int complementary_action_status = -1;
     std::size_t metric_routes = 0;
     std::size_t requested_restart_dimension = 0;
@@ -1679,7 +1787,49 @@ using HalfSweepBondExecutor = bool (*)(
     std::int64_t bond
 );
 
-class MovingEnvironment {
+using ComplexSVDLapack = pyqed::linalg::ComplexSVDLapack;
+using ComplexQRLapack = void (*)(int*, int*, Complex*, int*, Complex*, Complex*, int*, int*);
+using ComplexGenerateQLapack = void (*)(int*, int*, int*, Complex*, int*, Complex*, Complex*, int*, int*);
+
+class SectorDecomposition {
+public:
+    void set_factorization_functions(pyqed::linalg::ComplexSVDLapack svd,
+        ComplexQRLapack qr, ComplexGenerateQLapack generate_q) noexcept {
+        block_svd_workspace_.lapack = svd;
+        qr_lapack_ = qr;
+        generate_q_lapack_ = generate_q;
+    }
+    BlockSVDResult factorized_blockwise_svd(
+        const Complex* left, std::size_t n_left, const std::int64_t* left_offsets,
+        const Complex* right, std::size_t n_right, const std::int64_t* right_offsets,
+        const std::int64_t* rows, const std::int64_t* bonds, const std::int64_t* cols,
+        const std::int64_t* state_weights, std::size_t n_blocks,
+        double cutoff, std::int64_t max_bond, const std::string& max_bond_mode,
+        bool retain_sector_topology
+    );
+    BlockSVDResult blockwise_svd(
+        const Complex* values,
+        std::size_t n_values,
+        const std::int64_t* value_offsets,
+        const std::int64_t* rows,
+        const std::int64_t* cols,
+        const std::int64_t* state_weights,
+        std::size_t n_blocks,
+        double cutoff,
+        std::int64_t max_bond,
+        const std::string& max_bond_mode,
+        bool retain_sector_topology
+    );
+protected:
+    ComplexQRLapack qr_lapack_ = nullptr;
+    ComplexGenerateQLapack generate_q_lapack_ = nullptr;
+    pyqed::linalg::ComplexThinSVDWorkspace block_svd_workspace_;
+    std::uint64_t block_svd_calls_ = 0;
+    std::uint64_t block_svd_blocks_ = 0;
+    double block_svd_seconds_ = 0.0;
+};
+
+class MovingEnvironment : public SectorDecomposition {
 public:
     explicit MovingEnvironment(const System* system);
 
@@ -1689,6 +1839,42 @@ public:
     int openmp_version() const noexcept;
     std::uint64_t openmp_parallel_regions() const noexcept;
     std::uint64_t openmp_tasks() const noexcept;
+
+    void install_spatial_nc_boundary(
+        const std::string& side, std::int64_t bond,
+        const std::vector<Complex>& values,
+        const std::vector<std::int64_t>& offsets,
+        const std::vector<std::int64_t>& shapes,
+        const std::vector<std::int64_t>& labels
+    );
+    void advance_spatial_nc_boundary(
+        const std::string& side, std::int64_t parent_bond, std::int64_t child_bond,
+        std::int64_t site, const std::vector<std::vector<std::int64_t>>& routes,
+        const std::vector<double>& weights,
+        const std::vector<Complex>& bra, const std::vector<std::int64_t>& bra_offsets,
+        const std::vector<std::int64_t>& bra_shapes,
+        const std::vector<Complex>& ket, const std::vector<std::int64_t>& ket_offsets,
+        const std::vector<std::int64_t>& ket_shapes,
+        const std::vector<std::int64_t>& output_offsets,
+        const std::vector<std::int64_t>& output_shapes,
+        const std::vector<std::int64_t>& output_labels
+    );
+    void install_spatial_nc_local_plan(
+        const std::string& key, std::int64_t site,
+        const std::vector<std::vector<std::int64_t>>& routes,
+        const std::vector<double>& weights,
+        const std::vector<std::int64_t>& offsets,
+        const std::vector<std::int64_t>& shapes
+    );
+    void release_spatial_nc_local_plan(const std::string& key) noexcept;
+    void spatial_nc_local_matvec(const std::string& key,
+        const Complex* input, Complex* output, std::size_t dimension) const;
+    void spatial_nc_local_diagonal(const std::string& key,
+        Complex* output, std::size_t dimension) const;
+    pyqed::linalg::DavidsonResult spatial_nc_local_solve(
+        const std::string& key, const std::vector<std::int64_t>& indices,
+        const std::vector<double>& scales, const std::vector<Complex>& transform,
+        const std::vector<Complex>& guess, double tolerance);
 
     bool install_boundary(
         const std::string& side,
@@ -2036,7 +2222,7 @@ public:
         Complex* output,
         std::size_t dimension
     ) const;
-    pyqed::dmrg::DavidsonResult local_davidson(
+    pyqed::linalg::DavidsonResult local_davidson(
         const std::string& key,
         const Complex* diagonal,
         const Complex* guess,
@@ -2189,7 +2375,7 @@ public:
         const std::string& key,
         std::size_t dimension
     ) const noexcept;
-    pyqed::dmrg::DavidsonResult factor_route_davidson(
+    pyqed::linalg::DavidsonResult factor_route_davidson(
         const std::string& key,
         const Complex* diagonal,
         const Complex* guess,
@@ -2199,7 +2385,7 @@ public:
         int restart_dimension,
         bool accept_unconverged
     );
-    pyqed::dmrg::DavidsonResult active_bond_complementary_davidson(
+    pyqed::linalg::DavidsonResult active_bond_complementary_davidson(
         const std::string& key,
         const Complex* guess,
         std::size_t dimension,
@@ -2252,6 +2438,7 @@ public:
     );
     std::vector<double>
     evaluate_truncated_state_average_active_bond();
+    std::vector<double> active_pair_expectation();
     ActiveBondCanonicalSolveResult
     prepare_and_solve_active_bond_orthonormal(
         std::int64_t left_boundary_bond,
@@ -2316,13 +2503,20 @@ public:
         Complex* output,
         std::size_t dimension
     );
+    void factor_route_projected_matmat(
+        const std::string& key,
+        const Complex* input,
+        Complex* output,
+        std::size_t dimension,
+        std::size_t vectors
+    );
     void factor_route_projected_real_matvec(
         const std::string& key,
         const double* input,
         double* output,
         std::size_t dimension
     );
-    pyqed::dmrg::DavidsonResult factor_route_projected_davidson(
+    pyqed::linalg::DavidsonResult factor_route_projected_davidson(
         const std::string& key,
         const Complex* diagonal,
         const Complex* guess,
@@ -2403,7 +2597,7 @@ public:
         std::size_t orthonormal_dimension,
         std::size_t parent_dimension
     );
-    pyqed::dmrg::DavidsonResult factor_route_generalized_davidson(
+    pyqed::linalg::DavidsonResult factor_route_generalized_davidson(
         const std::string& factor_route_key,
         const std::string& metric_key,
         const Complex* h_diagonal,
@@ -2417,7 +2611,7 @@ public:
         int restart_dimension,
         bool accept_unconverged
     );
-    pyqed::dmrg::DavidsonResult
+    pyqed::linalg::DavidsonResult
     active_bond_complementary_generalized_davidson(
         const std::string& factor_route_key,
         const std::string& metric_key,
@@ -2430,7 +2624,7 @@ public:
         int restart_dimension,
         bool accept_unconverged
     );
-    pyqed::dmrg::DavidsonResult
+    pyqed::linalg::DavidsonResult
     factor_route_projected_generalized_davidson(
         const std::string& projection_key,
         const std::string& metric_key,
@@ -2444,19 +2638,6 @@ public:
         int max_iterations,
         int restart_dimension,
         bool accept_unconverged
-    );
-    BlockSVDResult blockwise_svd(
-        const Complex* values,
-        std::size_t n_values,
-        const std::int64_t* value_offsets,
-        const std::int64_t* rows,
-        const std::int64_t* cols,
-        const std::int64_t* state_weights,
-        std::size_t n_blocks,
-        double cutoff,
-        std::int64_t max_bond,
-        const std::string& max_bond_mode,
-        bool retain_sector_topology
     );
     ActiveBondSplitResult split_active_bond_solution(
         double cutoff,
@@ -2474,7 +2655,7 @@ public:
         std::int64_t n_sites
     ) const;
     void begin_half_sweep(const std::string& direction, std::int64_t n_sites);
-    void prepare_owned_half_sweep();
+    void prepare_owned_half_sweep(std::int64_t target_bond = -1);
     int owned_half_sweep_readiness_code() const noexcept;
     bool owned_half_sweep_ready() const noexcept;
     std::vector<OwnedHalfSweepBondResult> execute_owned_half_sweep(
@@ -2545,7 +2726,13 @@ public:
     std::uint64_t boundary_update_topology_builds() const noexcept;
     std::uint64_t boundary_update_calls() const noexcept;
     std::uint64_t boundary_update_routes() const noexcept;
+    double boundary_prepare_seconds() const noexcept;
+    std::uint64_t boundary_recoupling_cache_hits() const noexcept;
     double boundary_update_seconds() const noexcept;
+    std::size_t boundary_update_workspace_bytes() const noexcept;
+    std::size_t preparation_cache_bytes() const noexcept;
+    std::uint64_t boundary_update_product_cache_hits() const noexcept;
+    std::size_t peak_boundary_product_cache_bytes() const noexcept;
     std::size_t normal_complementary_boundary_action_count() const noexcept;
     std::size_t normal_complementary_boundary_action_bytes() const noexcept;
     std::size_t metric_boundary_count() const noexcept;
@@ -2607,6 +2794,8 @@ public:
     double raw_batch_right_prepare_seconds() const noexcept;
     double raw_batch_fallback_prepare_seconds() const noexcept;
     double raw_channel_first_stage_seconds() const noexcept;
+    std::uint64_t channel_workspace_builds() const noexcept;
+    std::uint64_t channel_workspace_reuses() const noexcept;
     double raw_wave_batch_seconds() const noexcept;
     double raw_shared_left_output_seconds() const noexcept;
     double raw_grouped_output_seconds() const noexcept;
@@ -2679,6 +2868,12 @@ public:
     std::size_t peak_raw_output_fusion_workspace_bytes() const noexcept;
     std::uint64_t raw_output_fusion_gemm_calls() const noexcept;
     std::uint64_t raw_output_fusion_copied_elements() const noexcept;
+    std::size_t peak_output_panel_cache_bytes() const noexcept;
+    std::size_t peak_operator_panel_cache_bytes() const noexcept;
+    std::uint64_t operator_panel_cache_hits() const noexcept;
+    std::uint64_t direct_product_cache_hits() const noexcept;
+    std::size_t peak_direct_product_cache_bytes() const noexcept;
+    std::uint64_t output_schedule_reuses() const noexcept;
     std::size_t peak_persistent_output_batch_count() const noexcept;
     std::size_t peak_persistent_output_task_count() const noexcept;
     std::size_t peak_persistent_output_group_count() const noexcept;
@@ -2790,6 +2985,12 @@ public:
     double half_sweep_executor_seconds() const noexcept;
     std::uint64_t owned_half_sweep_calls() const noexcept;
     std::uint64_t owned_half_sweep_bonds() const noexcept;
+    double owned_prepare_seconds() const noexcept;
+    std::uint64_t boundary_update_parallel_calls() const noexcept;
+    std::uint64_t route_prepare_parallel_calls() const noexcept;
+    double owned_solve_seconds() const noexcept;
+    double owned_split_seconds() const noexcept;
+    double owned_environment_seconds() const noexcept;
     double owned_half_sweep_seconds() const noexcept;
     std::uint64_t aborted_half_sweeps() const noexcept;
     std::uint64_t bond_steps() const noexcept;
@@ -3007,6 +3208,7 @@ private:
     void select_direct_complementary_tiles();
     void build_persistent_output_group_schedule();
     void build_persistent_right_action_cache();
+    void refresh_persistent_right_action_cache();
     void build_persistent_output_bundles(int thread_count);
     void build_persistent_output_tasks();
     std::uint64_t apply_persistent_channel_fusion_task(
@@ -3218,7 +3420,8 @@ private:
         const double* packed_input,
         double* output,
         std::vector<double>& left_workspace,
-        std::vector<double>& temporary_workspace
+        std::vector<double>& temporary_workspace,
+        bool use_shared_products = false
     );
     void apply_raw_pointer_actions_real(
         const double* input,
@@ -3281,6 +3484,7 @@ private:
     std::unordered_map<std::string, PackedArena> boundaries_;
     std::unordered_map<std::string, PackedArena> metric_boundaries_;
     std::unordered_map<std::string, ComplexPackedArena> complex_boundaries_;
+    std::unordered_map<std::string, SpatialNCLocalPlan> spatial_nc_local_plans_;
     std::unordered_map<std::string, ComplexPackedArena>
         complex_metric_boundaries_;
     std::unordered_map<std::int64_t, PackedArena> split_sites_;
@@ -3461,6 +3665,14 @@ private:
     std::vector<std::size_t> direct_execution_wave_offsets_;
     std::vector<std::size_t> direct_execution_wave_indices_;
     std::size_t direct_execution_max_wave_width_ = 0;
+    struct DirectProductPlan {
+        std::array<std::int64_t, 5> key;
+        std::size_t offset = 0;
+    };
+    void build_direct_product_plans();
+    std::vector<DirectProductPlan> direct_product_plans_;
+    std::vector<std::size_t> direct_product_offsets_;
+    std::vector<double> direct_product_values_;
     std::vector<std::vector<double>> direct_action_thread_left_;
     std::vector<std::vector<double>> direct_action_thread_temporary_;
     std::size_t raw_execution_actions_ = 0;
@@ -3481,6 +3693,12 @@ private:
     std::vector<RawPersistentProductCacheEntry>
         persistent_product_cache_;
     std::size_t persistent_product_cache_elements_ = 0;
+    std::size_t peak_operator_panel_cache_bytes_ = 0;
+    std::uint64_t operator_panel_cache_hits_ = 0;
+    std::uint64_t direct_product_cache_hits_ = 0;
+    std::size_t peak_direct_product_cache_bytes_ = 0;
+    std::unordered_map<std::uint32_t, std::array<std::size_t, 2>> combined_operator_offsets_;
+    std::vector<double> combined_operator_values_;
     std::vector<std::vector<double>> persistent_output_thread_products_;
     std::vector<std::vector<std::uint8_t>>
         persistent_output_thread_product_valid_;
@@ -3492,6 +3710,12 @@ private:
     std::vector<RawPersistentOutputTask> persistent_output_tasks_;
     std::vector<std::vector<double>> persistent_output_thread_outputs_;
     bool dynamic_persistent_output_right_ = false;
+    bool output_schedule_restored_ = false;
+    std::string output_schedule_settings_;
+    long double complementary_pack_work_ = 0;
+    std::uint64_t persistent_right_pack_work_ = 0;
+    std::uint64_t output_schedule_reuses_ = 0;
+    std::size_t peak_output_panel_cache_bytes_ = 0;
     std::vector<RawCompactRightPanel> compact_right_panels_;
     std::vector<double> compact_right_panel_values_;
     std::uint64_t compact_right_panel_registry_builds_ = 0;
@@ -3570,6 +3794,12 @@ private:
     std::vector<double> raw_shared_right_deferred_output_real_;
     std::vector<double> raw_shared_right_tile_output_real_;
     std::vector<double> raw_shared_left_output_real_;
+    std::uint64_t channel_workspace_revision_ = ~std::uint64_t{0};
+    std::size_t channel_workspace_count_ = 0;
+    long double channel_workspace_work_ = 0.0L;
+    std::uint64_t channel_output_work_ = 0;
+    std::uint64_t channel_workspace_builds_ = 0;
+    std::uint64_t channel_workspace_reuses_ = 0;
     std::vector<std::size_t> raw_channel_temporary_offsets_;
     std::vector<double> raw_channel_temporary_real_;
     std::vector<std::int32_t> grouped_output_transpose_left_;
@@ -3654,15 +3884,14 @@ private:
     std::uint64_t canonical_projection_cache_clock_ = 0;
     std::uint64_t canonical_projection_cache_evictions_ = 0;
 
-    pyqed::dmrg::DavidsonWorkspace davidson_workspace_;
-    pyqed::dmrg::RealDavidsonWorkspace real_davidson_workspace_;
-    pyqed::dmrg::RealBlockDavidsonWorkspace
+    pyqed::linalg::DavidsonWorkspace davidson_workspace_;
+    pyqed::linalg::RealDavidsonWorkspace real_davidson_workspace_;
+    pyqed::linalg::RealBlockDavidsonWorkspace
         real_block_davidson_workspace_;
-    pyqed::dmrg::GeneralizedDavidsonWorkspace
+    pyqed::linalg::GeneralizedDavidsonWorkspace
         generalized_davidson_workspace_;
-    pyqed::dmrg::RealGeneralizedDavidsonWorkspace
+    pyqed::linalg::RealGeneralizedDavidsonWorkspace
         real_generalized_davidson_workspace_;
-    pyqed::dmrg::ComplexThinSVDWorkspace block_svd_workspace_;
     std::string metric_key_;
     std::vector<FactorizedMetricRoute> metric_routes_;
     std::size_t metric_dimension_ = 0;
@@ -3695,9 +3924,17 @@ private:
     std::uint64_t boundary_update_topology_builds_ = 0;
     std::uint64_t boundary_update_calls_ = 0;
     std::uint64_t boundary_update_routes_ = 0;
+    double boundary_prepare_seconds_ = 0.0;
+    std::uint64_t boundary_recoupling_cache_hits_ = 0;
     double boundary_update_seconds_ = 0.0;
     std::vector<double> boundary_update_temporary_;
     std::vector<double> boundary_update_product_;
+    std::vector<std::vector<double>> boundary_update_thread_temporary_;
+    std::vector<std::vector<double>> boundary_update_thread_product_;
+    BoundaryProductWorkspace boundary_update_cache_;
+    std::vector<BoundaryProductWorkspace> boundary_update_thread_cache_;
+    std::uint64_t boundary_update_product_cache_hits_ = 0;
+    std::size_t peak_boundary_product_cache_bytes_ = 0;
     std::uint64_t local_topology_builds_ = 0;
     std::uint64_t local_numeric_refreshes_ = 0;
     std::uint64_t local_matvec_calls_ = 0;
@@ -3722,9 +3959,6 @@ private:
     std::uint64_t canonical_projection_reuses_ = 0;
     std::uint64_t canonical_projection_davidson_calls_ = 0;
     double canonical_projection_build_seconds_ = 0.0;
-    std::uint64_t block_svd_calls_ = 0;
-    std::uint64_t block_svd_blocks_ = 0;
-    double block_svd_seconds_ = 0.0;
     std::size_t peak_borrowed_local_operator_bytes_ = 0;
     std::size_t peak_factor_route_table_bytes_ = 0;
     std::size_t peak_borrowed_factor_pool_bytes_ = 0;
@@ -3739,6 +3973,13 @@ private:
     double half_sweep_executor_seconds_ = 0.0;
     std::uint64_t owned_half_sweep_calls_ = 0;
     std::uint64_t owned_half_sweep_bonds_ = 0;
+    double active_eigensolve_seconds_ = 0.0;
+    double owned_prepare_seconds_ = 0.0;
+    std::uint64_t boundary_update_parallel_calls_ = 0;
+    std::uint64_t route_prepare_parallel_calls_ = 0;
+    double owned_solve_seconds_ = 0.0;
+    double owned_split_seconds_ = 0.0;
+    double owned_environment_seconds_ = 0.0;
     double owned_half_sweep_seconds_ = 0.0;
     std::uint64_t aborted_half_sweeps_ = 0;
     std::uint64_t bond_steps_ = 0;

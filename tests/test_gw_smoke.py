@@ -7,8 +7,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from pyqed.units import au2ev
-
 pyscf = pytest.importorskip("pyscf")
 
 
@@ -132,7 +130,7 @@ def test_bse_accepts_chainable_gw_object():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     gw = GW(mf, screening="TDH", eta=1e-3).run()
@@ -166,7 +164,7 @@ def test_bse_and_tda_as_scanner_return_pes_arrays():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
     gw = GW(mf, screening="TDH", eta=1e-3).run()
 
@@ -202,7 +200,7 @@ def test_scgw_imaginary_axis_prototype_h2_shapes_are_finite():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     scgw = SCGW(mf, nfreq=7, wmax=8.0).run(max_cycle=2, damping=0.5)
@@ -216,7 +214,6 @@ def test_scgw_imaginary_axis_prototype_h2_shapes_are_finite():
     assert len(scgw.history) == 2
     assert len(scgw.mu_history) == 3
     assert scgw.info["method"] == "scgw_imaginary_axis_prototype"
-<<<<<<< HEAD
     assert scgw.info["grid"] == "tangent"
     assert scgw.info["adjust_mu"] is True
     assert scgw.info["total_energy"] == "galitskii_migdal"
@@ -226,12 +223,6 @@ def test_scgw_imaginary_axis_prototype_h2_shapes_are_finite():
     np.testing.assert_allclose(scgw.nelec, scgw.target_nelec, atol=1e-8)
     np.testing.assert_allclose(np.trace(scgw.density_matrix), scgw.nelec, atol=1e-10)
     assert np.isfinite(scgw.e_tot)
-=======
-    assert scgw.info["adjust_mu"] is True
-    assert scgw.info["total_energy"] == "not_implemented"
-    np.testing.assert_allclose(scgw.nelec, scgw.target_nelec, atol=1e-8)
-    np.testing.assert_allclose(np.trace(scgw.density_matrix), scgw.nelec, atol=1e-10)
->>>>>>> d6d6e73f3eb01265d5d7bf89f474427f6a1ea1d4
     assert np.all(np.isfinite(scgw.e_qp))
     assert np.all(np.isfinite(scgw.G))
 
@@ -247,7 +238,7 @@ def test_scgw0_uses_fixed_screened_interaction():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     scgw0 = SCGW(mf, nfreq=7, wmax=8.0).scgw0(max_cycle=2, damping=0.5)
@@ -271,16 +262,13 @@ def test_gw_driver_exposes_scgw_and_scgw0():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     gw0 = GW(mf, screening="TDH", eta=1e-8).scgw0(
         nfreq=7,
         wmax=8.0,
-<<<<<<< HEAD
         grid="linear",
-=======
->>>>>>> d6d6e73f3eb01265d5d7bf89f474427f6a1ea1d4
         max_cycle=1,
         damping=0.5,
     )
@@ -295,11 +283,8 @@ def test_gw_driver_exposes_scgw_and_scgw0():
     assert gw.method == "scgw"
     assert gw0.scgw_result.info["update_screening"] is False
     assert gw.scgw_result.info["update_screening"] is True
-<<<<<<< HEAD
     assert gw0.scgw_result.info["grid"] == "linear"
     assert gw.scgw_result.info["grid"] == "tangent"
-=======
->>>>>>> d6d6e73f3eb01265d5d7bf89f474427f6a1ea1d4
     assert gw0.e_qp.shape == (gw0.nso // 2,)
     assert gw.e_qp.shape == (gw.nso // 2,)
     assert np.all(np.isfinite(np.asarray(gw0)))
@@ -317,7 +302,7 @@ def test_scgw_uses_factorized_backend_when_available():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="factors")
+    mol.build(driver="builtin", eri="factors")
     mf = RHF(mol).run(verbose=0, cholesky_jk=True, cholesky_tol=1e-12)
 
     scgw = SCGW(mf, nfreq=5, wmax=6.0).scgw0(max_cycle=1, damping=0.5)
@@ -329,7 +314,6 @@ def test_scgw_uses_factorized_backend_when_available():
     assert scgw.W.shape == scgw.P.shape
     assert np.all(np.isfinite(scgw.G))
     assert np.all(np.isfinite(scgw.Sigma_c))
-<<<<<<< HEAD
     assert np.isfinite(scgw.e_tot)
 
 
@@ -344,7 +328,7 @@ def test_scgw_gm_and_lw_energy_components_are_consistent():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     scgw = SCGW(mf, nfreq=7, wmax=8.0).scgw0(max_cycle=1, damping=0.5)
@@ -374,7 +358,7 @@ def test_scgw_frequency_convergence_scan_reports_grid_deltas():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     rows = frequency_convergence(
@@ -402,8 +386,6 @@ def test_scgw_frequency_convergence_scan_reports_grid_deltas():
     assert rows[1]["nfreq"] == 7
     assert np.all(np.isfinite(rows[1]["e_qp"]))
     assert np.isfinite(rows[1]["e_tot"])
-=======
->>>>>>> d6d6e73f3eb01265d5d7bf89f474427f6a1ea1d4
 
 
 def test_scgw_matsubara_density_matches_static_limit():
@@ -417,7 +399,7 @@ def test_scgw_matsubara_density_matches_static_limit():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     scgw = SCGW(mf, nfreq=7, wmax=8.0, beta=100.0, density_nfreq=1601)
@@ -523,7 +505,7 @@ def test_gw_rpa_correlation_energy_factorized_matches_dense_lih():
             basis="sto-3g",
             unit="angstrom",
         )
-        mol.build(eri=eri)
+        mol.build(driver="builtin", eri=eri)
         mf = RHF(mol).run(
             verbose=0,
             cholesky_jk=(eri == "factors"),
@@ -549,7 +531,7 @@ def test_spin_orbital_g0w0_accepts_native_rhf_h2():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
 
     egw = GW(mf, screening="TDH").run()
@@ -576,7 +558,7 @@ def test_spin_orbital_g0w0_factorized_matches_dense_lih():
             basis="sto-3g",
             unit="angstrom",
         )
-        mol.build(eri=eri)
+        mol.build(driver="builtin", eri=eri)
         mf = RHF(mol).run(
             verbose=0,
             cholesky_jk=(eri == "factors"),
@@ -598,12 +580,13 @@ def test_native_ri_g0w0_h2_matches_molgw_cartesian_ri_reference():
     from pyqed.qchem import Molecule
     from pyqed.qchem.hf.rhf import RHF
 
+    au2ev = 27.211386245988
     mol = Molecule(
         atom="H 0 0 0; H 0 0 0.74",
         basis="cc-pvdz",
         unit="angstrom",
     )
-    mol.build(eri="ri", auxbasis="cc-pvdz-rifit")
+    mol.build(driver="builtin", eri="ri", auxbasis="cc-pvdz-rifit")
     mf = RHF(mol).run(verbose=0, cholesky_jk=True, cholesky_tol=1e-12)
     gw = GW(mf, screening="TDH", eta=1e-3)
 
@@ -650,8 +633,9 @@ def test_native_ri_g0w0_larger_molecules_match_molgw_cartesian_ri_reference(
     from pyqed.qchem import Molecule
     from pyqed.qchem.hf.rhf import RHF
 
+    au2ev = 27.211386245988
     mol = Molecule(atom=atom, basis="cc-pvdz", unit="angstrom")
-    mol.build(eri="ri", auxbasis="cc-pvdz-rifit")
+    mol.build(driver="builtin", eri="ri", auxbasis="cc-pvdz-rifit")
     mf = RHF(mol).run(verbose=0, cholesky_jk=True, cholesky_tol=1e-12)
     gw = GW(mf, screening="TDH", eta=1e-3)
 
@@ -733,12 +717,13 @@ def test_spin_orbital_qsgw_h2_matches_molgw_reference():
     from pyqed.qchem import Molecule
     from pyqed.qchem.hf.rhf import RHF
 
+    au2ev = 27.211386245988
     mol = Molecule(
         atom="H 0 0 0; H 0 0 0.74",
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
     gw = GW(mf, screening="TDH", eta=1e-2)
 
@@ -761,12 +746,13 @@ def test_spin_orbital_qsgw_lih_matches_molgw_reference():
     from pyqed.qchem import Molecule
     from pyqed.qchem.hf.rhf import RHF
 
+    au2ev = 27.211386245988
     mol = Molecule(
         atom="Li 0 0 0; H 0 0 1.6",
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
     gw = GW(mf, screening="TDH", eta=1e-2)
 
@@ -795,7 +781,7 @@ def test_spin_orbital_qsgw_factorized_matches_dense_lih():
             basis="sto-3g",
             unit="angstrom",
         )
-        mol.build(eri=eri)
+        mol.build(driver="builtin", eri=eri)
         mf = RHF(mol).run(
             verbose=0,
             cholesky_jk=(eri == "factors"),
@@ -868,7 +854,7 @@ def test_bse_accepts_native_rhf_h2():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     native_mf = RHF(mol).run(verbose=0)
     native_out = run_bse(native_mf)
 
@@ -887,7 +873,7 @@ def test_bse_tda_wavefunction_overlap_same_geometry_identity():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
     tda = TDA(mf, screening="TDH", eta=1e-3).run(
         use_qp=False,
@@ -923,7 +909,7 @@ def test_bse_tda_wavefunction_overlap_nearby_geometries():
             basis="sto-3g",
             unit="angstrom",
         )
-        mol.build(eri="dense")
+        mol.build(driver="builtin", eri="dense")
         mf = RHF(mol).run(verbose=0)
         tda = TDA(mf, screening="TDH", eta=1e-3).run(
             use_qp=False,
@@ -953,7 +939,7 @@ def test_bse_full_wavefunction_overlap_uses_stored_xy():
             basis="sto-3g",
             unit="angstrom",
         )
-        mol.build(eri="dense")
+        mol.build(driver="builtin", eri="dense")
         mf = RHF(mol).run(verbose=0)
         bse = BSE(mf, screening="TDH", eta=1e-3)
         bse.e_qp = bse.e_mf.copy()
@@ -1000,7 +986,7 @@ def test_bse_full_same_geometry_overlap_is_identity_for_degenerate_roots():
         basis="sto-3g",
         unit="angstrom",
     )
-    mol.build(eri="dense")
+    mol.build(driver="builtin", eri="dense")
     mf = RHF(mol).run(verbose=0)
     bse = BSE(mf, screening="TDH", eta=1e-3).run(
         use_qp=False,
@@ -1022,6 +1008,7 @@ def test_dense_bse_matches_molgw_no_ri_lih_sto3g():
     _use_source_tree_pyqed()
     from pyqed.gw.bse import BSE
 
+    au2ev = 27.211386245988
     mol = gto.M(
         atom="Li 0 0 0; H 0 0 1.6",
         basis="sto-3g",
@@ -1056,12 +1043,13 @@ def test_native_ri_direct_bse_matches_molgw_lih_ccpvdz():
     from pyqed.qchem import Molecule
     from pyqed.qchem.hf.rhf import RHF
 
+    au2ev = 27.211386245988
     mol = Molecule(
         atom="Li 0 0 0; H 0 0 1.6",
         basis="cc-pvdz",
         unit="angstrom",
     )
-    mol.build(eri="ri", auxbasis="cc-pvdz-rifit")
+    mol.build(driver="builtin", eri="ri", auxbasis="cc-pvdz-rifit")
     mf = RHF(mol).run(verbose=0, cholesky_jk=True, cholesky_tol=1e-12)
     gw = BSE(mf, screening="TDH", eta=1e-3)
     assert gw.eri is None

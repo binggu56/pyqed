@@ -1,4 +1,4 @@
-"""Optional C++ Davidson backends for dense and packed-Abelian local solves."""
+"""Optional MPS/DMRG kernels; generic Davidson is owned by pyqed.linalg."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from pathlib import Path
 
 CPP_DAVIDSON_AVAILABLE = False
@@ -46,6 +47,7 @@ AbelianTDVPBondHeffPlan = None
 AbelianTDVPTwoSiteHeffPlan = None
 AbelianEnvironmentAdvancePlan = None
 BlockTable = None
+BosonicGrowthAction = None
 RenormalizedTable = None
 SparseRenormalizedTable = None
 GroupedRenormalizedTable = None
@@ -175,13 +177,20 @@ def _openmp_build_setup():
         archive = library / "libomp.a"
         runtime = dylib if dylib.exists() else archive
         if (include / "omp.h").exists() and runtime.exists():
+            if not explicit:
+                torch_spec = importlib.util.find_spec("torch")
+                if torch_spec is not None and torch_spec.origin:
+                    shared = Path(torch_spec.origin).parent / "lib" / "libomp.dylib"
+                    if shared.exists():
+                        runtime = shared
+                        library = shared.parent
             link_flags = [str(runtime)]
             if runtime.suffix == ".dylib":
                 link_flags.append("-Wl,-rpath," + str(library))
             return (
                 ["-Xpreprocessor", "-fopenmp", "-I" + str(include)],
                 link_flags,
-                str(prefix),
+                str(runtime) + "|pinned-install-name",
             )
     if requested in {"1", "true", "yes", "on", "required"}:
         raise RuntimeError(
@@ -201,12 +210,12 @@ def _compile_extension():
         return None
 
     source = Path(__file__).with_name("davidson.cpp")
-    core_header = Path(__file__).with_name("dmrg_linalg_core.hpp")
+    core_header = Path(__file__).resolve().parents[1] / "linalg" / "davidson.hpp"
     if not source.exists():
         CPP_DAVIDSON_BUILD_ERROR = f"source file not found: {source}"
         return None
     build_dir = Path(
-        os.environ.get("PYQED_MPS_CPP_BUILD", "/private/tmp/pyqed-mps-cpp")
+        os.environ.get("PYQED_MPS_CPP_BUILD", Path(tempfile.gettempdir()) / "pyqed-mps-cpp")
     )
     build_dir.mkdir(parents=True, exist_ok=True)
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
@@ -284,6 +293,15 @@ def _compile_extension():
         cmd.extend(["-undefined", "dynamic_lookup", "-framework", "Accelerate"])
     try:
         subprocess.run(cmd, check=True, capture_output=True, text=True)
+        if sys.platform == "darwin":
+            for flag in openmp_link_flags:
+                runtime = Path(flag)
+                if runtime.is_absolute() and runtime.name == "libomp.dylib":
+                    identity = subprocess.run(["otool", "-D", str(runtime)],
+                        check=True, capture_output=True, text=True).stdout
+                    subprocess.run(["install_name_tool", "-change",
+                        identity.splitlines()[-1].strip(), str(runtime), str(ext_path)],
+                        check=True, capture_output=True, text=True)
         stamp_path.write_text(compile_signature)
         try:
             fail_stamp_path.unlink()
@@ -349,6 +367,7 @@ def _initialize():
     global AbelianTDVPTwoSiteHeffPlan
     global AbelianEnvironmentAdvancePlan
     global BlockTable
+    global BosonicGrowthAction
     global RenormalizedTable
     global SparseRenormalizedTable
     global GroupedRenormalizedTable
@@ -421,12 +440,19 @@ def _initialize():
         os.environ.get("PYQED_MPS_FORCE_CPP_DAVIDSON_REBUILD", "0")
     )
     stale_extension = bool(
-        source.exists()
-        and extension_path is not None
+        extension_path is not None
         and extension_path.exists()
-        and source.stat().st_mtime_ns > extension_path.stat().st_mtime_ns
+        and any(
+            dependency.exists()
+            and dependency.stat().st_mtime_ns > extension_path.stat().st_mtime_ns
+            for dependency in (
+                source,
+                source.parent.parent / "linalg" / "davidson.hpp",
+            )
+        )
     )
-    if force_rebuild or stale_extension:
+    auto_build = _enabled(os.environ.get("PYQED_MPS_AUTO_CPP_DAVIDSON", "0"))
+    if force_rebuild or (auto_build and stale_extension):
         module = _compile_extension()
     if module is None:
         try:
@@ -434,7 +460,7 @@ def _initialize():
         except Exception:
             module = None
     if module is None:
-        if not _enabled(os.environ.get("PYQED_MPS_AUTO_CPP_DAVIDSON", "1")):
+        if not auto_build:
             CPP_DAVIDSON_BUILD_ERROR = "auto build disabled"
             return
         module = _compile_extension()
@@ -554,6 +580,7 @@ def _initialize():
         None,
     )
     BlockTable = getattr(module, "BlockTable", None)
+    BosonicGrowthAction = getattr(module, "BosonicGrowthAction", None)
     RenormalizedTable = getattr(module, "RenormalizedTable", BlockTable)
     SparseRenormalizedTable = getattr(module, "SparseRenormalizedTable", None)
     GroupedRenormalizedTable = getattr(module, "GroupedRenormalizedTable", None)

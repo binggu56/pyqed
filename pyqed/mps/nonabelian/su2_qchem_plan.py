@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
+from functools import lru_cache
 
 import numpy as np
 
@@ -1285,7 +1286,9 @@ def pack_rank_coupled_factor_table_from_boundary(
     rep = str(representation)
     family_side = "right" if rep == "rank_coupled_left_factor_by_ket" else "left"
     metadata_key = (id(W), rep, str(family_side))
-    metadata = _RANK_COUPLED_FACTOR_METADATA_CACHE.get(metadata_key)
+    cached_metadata = _RANK_COUPLED_FACTOR_METADATA_CACHE.get(metadata_key)
+    metadata = (cached_metadata[1] if cached_metadata is not None
+                and cached_metadata[0] is W else None)
     if metadata is None:
         w_blocks_by_in = group_rank_coupled_reduced_blocks_by_input(W)
         family_by_middle = _symbolic_transition_families_by_channel(W, side=family_side)
@@ -1330,7 +1333,7 @@ def pack_rank_coupled_factor_table_from_boundary(
             family_labels,
             family_index,
         )
-        _RANK_COUPLED_FACTOR_METADATA_CACHE[metadata_key] = metadata
+        _RANK_COUPLED_FACTOR_METADATA_CACHE[metadata_key] = (W, metadata)
         if len(_RANK_COUPLED_FACTOR_METADATA_CACHE) > 128:
             _RANK_COUPLED_FACTOR_METADATA_CACHE.clear()
     if len(metadata) == 2:
@@ -1838,6 +1841,9 @@ class PackedSU2QChemCompiledTerms:
         self._diag_match_cache = None
         self._block_matrix_cache = {}
         self._entry_kernel_group_cache = None
+        self._stream_factor_cache = {}
+        self._stream_factor_cache_nbytes = 0
+        self._stream_factor_cache_keys = None
         self._cpp_factor_route_args = None
         self._cpp_factor_route_key = None
         self._cpp_factor_routes_installed = False
@@ -2251,6 +2257,48 @@ class PackedSU2QChemCompiledTerms:
             )
         )
 
+    def _stream_factor(self, table, entry):
+        """Reuse immutable local factors within an 8 MiB payload budget.
+
+        The compiled operator owns fixed boundary tables for its lifetime.
+        Admission favors frequent, small factors, avoiding cache churn;
+        uncached factors continue to use the exact bounded streaming path.
+        """
+        if table.factor_pool.n_arrays:
+            return table.factor(entry)
+        if self._stream_factor_cache_keys is None:
+            candidates = []
+            for source, indices in ((self.plan.left_factor_table, self.left_indices),
+                                    (self.plan.right_factor_table, self.right_indices)):
+                if source.factor_pool.n_arrays:
+                    continue
+                ids, first, counts = np.unique(
+                    source.factor_indices[indices], return_index=True, return_counts=True)
+                boundary = getattr(source, 'factor_boundary_pool', None)
+                operator = getattr(source, 'factor_w_pool', None)
+                itemsize = (np.result_type(boundary.data.dtype, operator.data.dtype).itemsize
+                            if boundary is not None and operator is not None else 16)
+                for factor_id, index, count in zip(ids, first, counts):
+                    size = int(np.prod(source.factor_shape(int(indices[index])))) * itemsize
+                    candidates.append((float(count)/max(size, 1), size,
+                                       (id(source), int(factor_id))))
+            remaining = 8 * 1024**2
+            self._stream_factor_cache_keys = set()
+            for _, size, candidate in sorted(candidates, key=lambda row: -row[0]):
+                if size <= remaining:
+                    self._stream_factor_cache_keys.add(candidate)
+                    remaining -= size
+        key = (id(table), int(table.factor_indices[int(entry)]))
+        cached = self._stream_factor_cache.get(key)
+        if cached is not None:
+            return cached
+        factor = table.factor(entry)
+        if (key in self._stream_factor_cache_keys
+                and self._stream_factor_cache_nbytes + factor.nbytes <= 8 * 1024**2):
+            self._stream_factor_cache[key] = factor
+            self._stream_factor_cache_nbytes += factor.nbytes
+        return factor
+
     def _apply_packed_streaming(self, vector, *, base_dtype):
         """Apply packed factor routes in bounded batches without dense kernels."""
 
@@ -2282,7 +2330,7 @@ class PackedSU2QChemCompiledTerms:
                 left_stack = np.ascontiguousarray(
                     np.stack(
                         [
-                            left_table.factor(int(idx))
+                            self._stream_factor(left_table, int(idx))
                             for idx in left_indices[start:stop]
                         ],
                         axis=0,
@@ -2291,7 +2339,7 @@ class PackedSU2QChemCompiledTerms:
                 right_stack = np.ascontiguousarray(
                     np.stack(
                         [
-                            right_table.factor(int(idx))
+                            self._stream_factor(right_table, int(idx))
                             for idx in right_indices[start:stop]
                         ],
                         axis=0,
@@ -2356,6 +2404,17 @@ class PackedSU2QChemCompiledTerms:
             return result
         left_pool = self.plan.left_factor_table.factor_pool
         right_pool = self.plan.right_factor_table.factor_pool
+        # Split factor tables store primitive rank-3/4 arrays and reconstruct
+        # rank-5 entries through their structured API. The raw-pool kernel
+        # cannot consume those primitive entries; use the reduced streaming path.
+        for table, pool in ((self.plan.left_factor_table, left_pool),
+                            (self.plan.right_factor_table, right_pool)):
+            indices = np.asarray(table.factor_indices)
+            ranks = np.diff(pool.shape_offsets)
+            if np.any(indices < 0) or np.any(indices >= ranks.size):
+                return None
+            if np.any(ranks[indices] != 5):
+                return None
         if np.iscomplexobj(left_pool.data) or np.iscomplexobj(right_pool.data):
             return None
         try:
@@ -2435,6 +2494,16 @@ class PackedSU2QChemCompiledTerms:
 
         left_family_masks = entry_family_masks(left)
         right_family_masks = entry_family_masks(right)
+        # Complex storage does not imply a complex operator. Convert exact
+        # real payloads locally, without changing shared pools or dropping
+        # small physical imaginary components.
+        from .environment import _real64_contiguous_or_none
+        def real_payload(pool):
+            values = np.asarray(pool.data)
+            if np.iscomplexobj(values) and np.any(values.imag):
+                return None
+            return _real64_contiguous_or_none(values)
+
         if has_raw_sources:
             raw_tables = (
                 left.factor_boundary_pool,
@@ -2442,7 +2511,8 @@ class PackedSU2QChemCompiledTerms:
                 right.factor_boundary_pool,
                 right.factor_w_pool,
             )
-            if any(np.iscomplexobj(pool.data) for pool in raw_tables):
+            payloads = {id(pool): real_payload(pool) for pool in raw_tables}
+            if any(values is None for values in payloads.values()):
                 return False
             topology_revision = _stable_array_revision(
                 self.in_indices,
@@ -2479,9 +2549,9 @@ class PackedSU2QChemCompiledTerms:
                 right.factor_w_pool.data,
             )
         else:
+            payloads = {id(pool): real_payload(pool) for pool in (left_pool, right_pool)}
             if (
-                np.iscomplexobj(left_pool.data)
-                or np.iscomplexobj(right_pool.data)
+                any(values is None for values in payloads.values())
                 or len(left_pool.offsets) < 2
                 or len(right_pool.offsets) < 2
                 or not np.asarray(left_pool.data).size
@@ -2522,11 +2592,11 @@ class PackedSU2QChemCompiledTerms:
                     boundary_pool.offsets,
                     boundary_pool.shape_offsets,
                     boundary_pool.shapes,
-                    boundary_pool.data,
+                    payloads[id(boundary_pool)],
                     w_pool.offsets,
                     w_pool.shape_offsets,
                     w_pool.shapes,
-                    w_pool.data,
+                    payloads[id(w_pool)],
                 )
 
             try:
@@ -2548,7 +2618,7 @@ class PackedSU2QChemCompiledTerms:
                     left_family_masks,
                     right_family_masks,
                 )
-            except (TypeError, ValueError, RuntimeError):
+            except (TypeError, ValueError, RuntimeError, IndexError):
                 owner.clear_factor_routes()
                 return False
             left.release_materialized_factors()
@@ -2566,12 +2636,12 @@ class PackedSU2QChemCompiledTerms:
                 left_pool.offsets,
                 left_pool.shape_offsets,
                 left_pool.shapes,
-                left_pool.data,
+                payloads[id(left_pool)],
                 right.factor_indices,
                 right_pool.offsets,
                 right_pool.shape_offsets,
                 right_pool.shapes,
-                right_pool.data,
+                payloads[id(right_pool)],
                 int(self.total_dim),
                 int(topology_revision),
                 int(numeric_revision),
@@ -4564,6 +4634,58 @@ class CppReducedMetricCompiledTerms:
         packed_apply.cpp_metric_key = self._cpp_metric_key
         return packed_apply
 
+def _route_sector_pair(sector):
+    charge = getattr(sector, "packed_charge", getattr(sector, "charge", None))
+    if charge is None and hasattr(sector, "labels"):
+        labels = tuple(str(label).lower() for label in sector.labels)
+        for label in ("charge", "n", "particle_number"):
+            if label in labels:
+                charge = sector.components[labels.index(label)]
+                break
+    irrep = getattr(sector, "irrep", None)
+    two_j = getattr(irrep, "two_j", None)
+    if two_j is None:
+        two_j = getattr(sector, "two_j", None)
+    if two_j is None and hasattr(sector, "labels"):
+        labels = tuple(str(label).lower() for label in sector.labels)
+        if "su2" in labels:
+            component = sector.components[labels.index("su2")]
+            two_j = getattr(component, "two_j", component)
+    if charge is None or two_j is None:
+        raise ValueError(
+            f"Cannot encode SU(2) sector {sector!r} for metric routes."
+        )
+    return int(charge), int(two_j)
+
+
+@lru_cache(maxsize=64)
+def _contextual_basis_arrays(entries, left_ids, right_ids):
+    """Pack immutable fusion topology shared by Hamiltonian and norm routes.
+
+    Keys include offsets, multiplicities and boundary codec IDs. Numerical
+    environments are deliberately excluded and are installed on every update.
+    """
+    arrays = (
+        np.asarray([offset for key, shape, offset in entries], dtype=np.int64),
+        np.asarray([shape for key, shape, offset in entries], dtype=np.int64),
+        np.asarray([[v for sector in key for v in _route_sector_pair(sector)]
+                    for key, shape, offset in entries], dtype=np.int64),
+        np.asarray(left_ids, dtype=np.int64),
+        np.asarray(right_ids, dtype=np.int64),
+    )
+    return arrays
+
+
+def _pack_contextual_basis(basis, left_boundary, right_boundary):
+    entries = tuple(basis)
+    signature = tuple((entry.key, entry.shape, int(entry.offset)) for entry in entries)
+    left_ids = tuple(left_boundary.sector_codec.index[e.key[0]] for e in entries)
+    right_ids = tuple(right_boundary.sector_codec.index[e.key[4]] for e in entries)
+    # Avoid retaining exceptionally large graph layouts in the global cache.
+    pack = (_contextual_basis_arrays if len(entries) <= 4096
+            else _contextual_basis_arrays.__wrapped__)
+    return pack(signature, left_ids, right_ids)
+
 
 def _build_cpp_reduced_metric_terms(
     basis,
@@ -4643,64 +4765,10 @@ def _build_cpp_reduced_metric_terms(
                 route_count=int(result["metric_route_count"]),
             )
 
-    def sector_pair(sector):
-        charge = getattr(sector, "charge", None)
-        if charge is None and hasattr(sector, "labels"):
-            labels = tuple(str(label).lower() for label in sector.labels)
-            for label in ("charge", "n", "particle_number"):
-                if label in labels:
-                    charge = sector.components[labels.index(label)]
-                    break
-        irrep = getattr(sector, "irrep", None)
-        two_j = getattr(irrep, "two_j", None)
-        if two_j is None:
-            two_j = getattr(sector, "two_j", None)
-        if two_j is None and hasattr(sector, "labels"):
-            labels = tuple(str(label).lower() for label in sector.labels)
-            if "su2" in labels:
-                component = sector.components[labels.index("su2")]
-                two_j = getattr(component, "two_j", component)
-        if charge is None or two_j is None:
-            raise ValueError(
-                f"Cannot encode SU(2) sector {sector!r} for metric routes."
-            )
-        return int(charge), int(two_j)
-
-    entries = tuple(basis)
     try:
-        basis_offsets = np.asarray(
-            [int(entry.offset) for entry in entries],
-            dtype=np.int64,
-        )
-        basis_shapes = np.asarray(
-            [tuple(int(dim) for dim in entry.shape) for entry in entries],
-            dtype=np.int64,
-        )
-        basis_quantum_numbers = np.asarray(
-            [
-                [
-                    value
-                    for sector in entry.key
-                    for value in sector_pair(sector)
-                ]
-                for entry in entries
-            ],
-            dtype=np.int64,
-        )
-        left_sector_ids = np.asarray(
-            [
-                left_boundary.sector_codec.index[entry.key[0]]
-                for entry in entries
-            ],
-            dtype=np.int64,
-        )
-        right_sector_ids = np.asarray(
-            [
-                right_boundary.sector_codec.index[entry.key[4]]
-                for entry in entries
-            ],
-            dtype=np.int64,
-        )
+        (basis_offsets, basis_shapes, basis_quantum_numbers,
+         left_sector_ids, right_sector_ids) = _pack_contextual_basis(
+            basis, left_boundary, right_boundary)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -4751,6 +4819,7 @@ def build_contextual_channel_compiled_terms(
     *,
     bond,
     moving_environment,
+    retain_half_factors=False,
 ):
     """Compile fusion-channel-resolved NC factors into raw C++ routes."""
 
@@ -4797,6 +4866,7 @@ def build_contextual_channel_compiled_terms(
     )
     if (
         cpp_route_builder is not None
+        and not retain_half_factors
         and not fully_reduced_metric
         and not np.iscomplexobj(left_boundary.block_pool.data)
         and not np.iscomplexobj(right_boundary.block_pool.data)
@@ -4897,63 +4967,10 @@ def build_contextual_channel_compiled_terms(
                 compiled.contextual_channel_resolved = True
                 return compiled
 
-        def sector_pair(sector):
-            charge = getattr(sector, "charge", None)
-            if charge is None and hasattr(sector, "labels"):
-                labels = tuple(str(label).lower() for label in sector.labels)
-                for label in ("charge", "n", "particle_number"):
-                    if label in labels:
-                        charge = sector.components[labels.index(label)]
-                        break
-            irrep = getattr(sector, "irrep", None)
-            two_j = getattr(irrep, "two_j", None)
-            if two_j is None:
-                two_j = getattr(sector, "two_j", None)
-            if two_j is None and hasattr(sector, "labels"):
-                labels = tuple(str(label).lower() for label in sector.labels)
-                if "su2" in labels:
-                    component = sector.components[labels.index("su2")]
-                    two_j = getattr(component, "two_j", component)
-            if charge is None or two_j is None:
-                raise ValueError(
-                    f"Cannot encode SU(2) sector {sector!r} for C++ routes."
-                )
-            return int(charge), int(two_j)
-
         try:
-            basis_offsets = np.asarray(
-                [int(entry.offset) for entry in entries],
-                dtype=np.int64,
-            )
-            basis_shapes = np.asarray(
-                [tuple(int(dim) for dim in entry.shape) for entry in entries],
-                dtype=np.int64,
-            )
-            basis_quantum_numbers = np.asarray(
-                [
-                    [
-                        value
-                        for sector in entry.key
-                        for value in sector_pair(sector)
-                    ]
-                    for entry in entries
-                ],
-                dtype=np.int64,
-            )
-            left_sector_ids = np.asarray(
-                [
-                    left_boundary.sector_codec.index[entry.key[0]]
-                    for entry in entries
-                ],
-                dtype=np.int64,
-            )
-            right_sector_ids = np.asarray(
-                [
-                    right_boundary.sector_codec.index[entry.key[4]]
-                    for entry in entries
-                ],
-                dtype=np.int64,
-            )
+            (basis_offsets, basis_shapes, basis_quantum_numbers,
+             left_sector_ids, right_sector_ids) = _pack_contextual_basis(
+                basis, left_boundary, right_boundary)
         except (KeyError, TypeError, ValueError):
             basis_quantum_numbers = None
         if basis_quantum_numbers is not None:
@@ -5036,6 +5053,9 @@ def build_contextual_channel_compiled_terms(
                 family_term_counts=family_counts,
             )
             compiled.contextual_channel_resolved = True
+            compiled.one_sided_factors = lambda: build_contextual_channel_compiled_terms(
+                basis, W1, W2, left_boundary, right_boundary, bond=bond,
+                moving_environment=moving_environment, retain_half_factors=True)
             return compiled
 
     def boundary_lookup(table):
@@ -5061,6 +5081,8 @@ def build_contextual_channel_compiled_terms(
 
     left_lookup = boundary_lookup(left_boundary)
     right_lookup = boundary_lookup(right_boundary)
+    left_sector_pairs = {(bra, ket) for bra, ket, _channel in left_lookup}
+    right_sector_pairs = {(bra, ket) for bra, ket, _channel in right_lookup}
     def owned_core_cache(W):
         cache = getattr(W, "_contextual_angular_core_cache", None)
         if cache is None:
@@ -5076,6 +5098,7 @@ def build_contextual_channel_compiled_terms(
     left_factor_ids, right_factor_ids = {}, {}
     left_factor_families, right_factor_families = [], []
     in_indices, out_indices, left_indices, right_indices = [], [], [], []
+    middle_channels = []
 
     def contextual_families_by_channel(W, *, side):
         families = _symbolic_transition_families_by_channel(W, side=side)
@@ -5232,63 +5255,59 @@ def build_contextual_channel_compiled_terms(
         family_sets[int(found)].update(str(name) for name in families)
         return int(found)
 
+    # A half depends on its three sector pairs, not on the opposite site.
+    # Resolve its boundary/core factors once before joining the MPO channel.
+    half_routes = {}, {}
+
+    def half_route(sectors, *, left):
+        cache = half_routes[0 if left else 1]
+        if sectors in cache:
+            return cache[sectors]
+        W, site = (W1, bond) if left else (W2, bond + 1)
+        core_cache = left_core_cache if left else right_core_cache
+        key = angular_core_key(sectors, left=left)
+        cores = core_cache.get(key)
+        if cores is None:
+            cores = build_core(W, site, sectors, left=left)
+            core_cache[key] = cores
+        lookup = left_lookup if left else right_lookup
+        arrays, ids = (left_w_arrays, left_w_ids) if left else (right_w_arrays, right_w_ids)
+        pairs, pair_ids, families = ((left_factor_pairs, left_factor_ids, left_factor_families)
+                                    if left else (right_factor_pairs, right_factor_ids, right_factor_families))
+        family_map = left_family_by_middle if left else right_family_by_middle
+        bra, ket = sectors[:2] if left else sectors[-2:]
+        grouped = {}
+        for (source, target), block in cores.items():
+            boundary_channel, middle = (source, target) if left else (target, source)
+            boundary_id = lookup.get((bra, ket, int(boundary_channel)))
+            if boundary_id is None:
+                continue
+            w_id = core_id(block, arrays, ids)
+            fid = factor_id((int(boundary_id), w_id), pairs, pair_ids, families,
+                            family_map.get(int(middle), ()))
+            grouped.setdefault(int(middle), []).append(fid)
+        cache[sectors] = grouped
+        return grouped
+
     for in_idx, in_entry in enumerate(basis):
         q_lk, q_p1k, q_mk, q_p2k, q_rk = in_entry.key
         for out_idx, out_entry in enumerate(basis):
             q_lb, q_p1b, q_mb, q_p2b, q_rb = out_entry.key
-            left_key = (q_lb, q_lk, q_p1b, q_p1k, q_mb, q_mk)
-            left_cache_key = angular_core_key(left_key, left=True)
-            left_cores = left_core_cache.get(left_cache_key)
-            if left_cores is None:
-                left_cores = build_core(W1, bond, left_key, left=True)
-                left_core_cache[left_cache_key] = left_cores
-            if not left_cores:
+            if ((q_lb, q_lk) not in left_sector_pairs
+                    or (q_rb, q_rk) not in right_sector_pairs):
                 continue
-            right_key = (q_mb, q_mk, q_p2b, q_p2k, q_rb, q_rk)
-            right_cache_key = angular_core_key(right_key, left=False)
-            right_cores = right_core_cache.get(right_cache_key)
-            if right_cores is None:
-                right_cores = build_core(W2, bond + 1, right_key, left=False)
-                right_core_cache[right_cache_key] = right_cores
-            if not right_cores:
+            left = half_route((q_lb, q_lk, q_p1b, q_p1k, q_mb, q_mk), left=True)
+            if not left:
                 continue
-
-            right_by_middle = {}
-            for (middle, right_channel), block in right_cores.items():
-                boundary_id = right_lookup.get(
-                    (q_rb, q_rk, int(right_channel))
-                )
-                if boundary_id is None:
-                    continue
-                w_id = core_id(block, right_w_arrays, right_w_ids)
-                rid = factor_id(
-                    (int(boundary_id), w_id),
-                    right_factor_pairs,
-                    right_factor_ids,
-                    right_factor_families,
-                    right_family_by_middle.get(int(middle), ()),
-                )
-                right_by_middle.setdefault(int(middle), []).append(rid)
-            for (left_channel, middle), block in left_cores.items():
-                boundary_id = left_lookup.get(
-                    (q_lb, q_lk, int(left_channel))
-                )
-                matching_right = right_by_middle.get(int(middle), ())
-                if boundary_id is None or not matching_right:
-                    continue
-                w_id = core_id(block, left_w_arrays, left_w_ids)
-                lid = factor_id(
-                    (int(boundary_id), w_id),
-                    left_factor_pairs,
-                    left_factor_ids,
-                    left_factor_families,
-                    left_family_by_middle.get(int(middle), ()),
-                )
-                for rid in matching_right:
-                    in_indices.append(int(in_idx))
-                    out_indices.append(int(out_idx))
-                    left_indices.append(int(lid))
-                    right_indices.append(int(rid))
+            right = half_route((q_mb, q_mk, q_p2b, q_p2k, q_rb, q_rk), left=False)
+            for middle, lids in left.items():
+                for lid in lids:
+                    for rid in right.get(middle, ()):
+                        in_indices.append(in_idx)
+                        out_indices.append(out_idx)
+                        left_indices.append(lid)
+                        right_indices.append(rid)
+                        middle_channels.append(middle)
 
     # An empty route table is a valid zero operator in the requested reduced
     # sector, not a failed contextual compilation.  This occurs, for example,
@@ -5377,7 +5396,7 @@ def build_contextual_channel_compiled_terms(
         right_factor_families,
     )
     fallback_owner = (
-        None if fully_reduced_metric else moving_environment
+        None if fully_reduced_metric or retain_half_factors else moving_environment
     )
     plan = SU2QChemSweepPlan(
         bond=int(bond),
@@ -5398,5 +5417,6 @@ def build_contextual_channel_compiled_terms(
         su2_moving_environment=fallback_owner,
         hermitianize_routes=fallback_owner is not None,
     )
+    compiled.middle_channels = np.asarray(middle_channels, dtype=np.int64)
     compiled.contextual_channel_resolved = True
     return compiled

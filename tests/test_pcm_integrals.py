@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -114,3 +116,53 @@ def test_compiled_pcm_rys_surface_integrals_match_python_fallback(monkeypatch):
     fallback = pcm_integrals.surface_charge_ao_coulomb(mol, coords, exponents)
 
     np.testing.assert_allclose(compiled, fallback, atol=1e-10, rtol=1e-10)
+
+
+def test_surface_pair_contractions_mixed_shells(monkeypatch):
+    if pcm_integrals._rys_cy is None:
+        pytest.skip("Compiled PCM Rys kernel is not available.")
+    # Vary the site width independently of the AO pair and include both d-shell types.
+    basis = [
+        pcm_integrals.ContractedGaussian(origin=[0.1*i, 0.2, -0.3], shell=shell,
+                                        exps=[0.4, 1.7], coefs=[0.8, -0.2])
+        for i, shell in enumerate([(0, 0, 0), (0, 1, 0), (2, 0, 0), (0, 1, 1)])
+    ]
+    mol = SimpleNamespace(_bas_cart=basis)
+    coords = np.array([[0., 0.2, -0.3], [0.7, -1., 0.5], [-2., 1., 3.]])
+    exps = np.array([0.2, 1.6, 20.])
+    compiled = pcm_integrals.surface_charge_ao_coulomb(mol, coords, exps)
+    monkeypatch.setattr(pcm_integrals, "_rys_cy", None)
+    reference = pcm_integrals.surface_charge_ao_coulomb(mol, coords, exps)
+    np.testing.assert_allclose(compiled, reference, atol=1e-11, rtol=1e-11)
+
+
+@pytest.mark.parametrize("method", ["C-PCM", "COSMO", "IEF-PCM", "SS(V)PE"])
+def test_cached_charge_solve_matches_forward_and_adjoint(method):
+    mol = Molecule(atom="H 0 0 0; H 0 0 1.4", unit="bohr", basis="sto-3g")
+    mol.build(eri="s8")
+    pcm = PCM(mol)
+    pcm.method = method
+    pcm.lebedev_order = 3
+    for eps in (80.0, 2.0):
+        pcm.eps = eps
+        pcm.build()
+        data = pcm._intermediates
+        if method in ("C-PCM", "COSMO"):
+            assert data["D"] is None and data["R"] is None
+            denominator = eps + 0.5 if method == "COSMO" else eps
+            rhs = -(eps - 1) / denominator * np.eye(len(data["K"]))
+        else:
+            rhs = data["R"]
+        response = np.linalg.solve(data["K"], rhs)
+        v = np.random.default_rng(9).normal(size=(3, len(response)))
+        for potential in (v, 0.5 * v):
+            q, q_sym = pcm._surface_charges(potential)
+            np.testing.assert_allclose(q, potential @ response.T, atol=1e-12)
+            np.testing.assert_allclose(q_sym, potential @ ((response + response.T) / 2), atol=1e-12)
+
+        tensor = pcm._surface_coulomb_tensor()
+        dms = np.random.default_rng(7).normal(size=(4, mol.nao, mol.nao))[::2]
+        potentials = np.einsum("nij,ijL->nL", dms, tensor)
+        charges = potentials @ ((response + response.T) / 2)
+        expected = np.einsum("nL,ijL->nij", charges, tensor)
+        np.testing.assert_allclose(pcm._B_dot_x(dms), expected, atol=1e-12, rtol=0)

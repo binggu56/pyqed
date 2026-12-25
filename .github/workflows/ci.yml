@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, bg, stable]
+    branches: [main, bg, stable, "release/**"]
   pull_request:
   workflow_dispatch:
 
@@ -31,7 +31,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -45,6 +45,17 @@ jobs:
           tests/test_release_smoke.py
           tests/test_superoperator_lindblad.py
           tests/test_integrate.py
+          tests/test_legendre_dvr.py
+          tests/test_check_install.py
+          tests/test_build_setup.py
+          tests/test_nusol_feast_security.py
+          tests/test_integral_memory.py
+          tests/test_rhf_occupations.py
+          tests/test_rhf_multiplet_scf.py
+          tests/test_ri_projected_fallback.py
+          tests/test_casci_overlap_transform.py
+          tests/test_casci_spin_dispatch.py
+          tests/test_caspt2_integrals.py
 
   native-extensions:
     name: All extension groups
@@ -55,7 +66,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -78,11 +89,11 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     env:
       PYQED_BUILD_EXTENSIONS: "1"
-      PYQED_EXTENSION_GROUPS: qchem
+      PYQED_EXTENSION_GROUPS: qchem,mps
 
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -92,18 +103,26 @@ jobs:
           PYQED_BUILD_EXTENSIONS=0 python -m pip install -e ".[test]"
           python setup.py build_ext --inplace
           python -c 'from pyqed.qchem import _casscf_cpp; assert _casscf_cpp is not None'
-          python -m pytest -q tests/test_casci.py -k native_rhf_davidson
+          python -m pytest -q tests/test_casci.py -k "native_rhf_davidson or biorthogonal_ci_overlap_candidate"
+          python -m pytest -q \
+            tests/test_rhf_factor_hessian.py::test_factor_hessian \
+            tests/test_casscf_ci_reuse.py tests/test_casscf_streamed_trials.py \
+            tests/test_casscf_pcm.py::test_native_sa_casscf_pcm_attachment \
+            tests/test_caspt2.py::test_single_state_caspt2_accepts_csf_coefficients \
+            tests/test_multiplet_dmrg.py::test_multiplet_dmrg_rdms_match_ci \
+            tests/test_hubbard_su2_dmrg.py::test_owned_reduced_sweeps_match_ed_and_export_current_state \
+            tests/test_qchem_su2_dmrgscf.py::test_dmrgscf_defaults_to_fully_reduced_su2
 
   distribution:
     name: Wheel and source distribution
     runs-on: ubuntu-latest
     env:
       PYQED_BUILD_EXTENSIONS: "1"
-      PYQED_EXTENSION_GROUPS: qchem
+      PYQED_EXTENSION_GROUPS: qchem,mps
 
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -111,8 +130,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install build twine
-          python -m build
-          python -m twine check dist/*
+          PYQED_BUILD_EXTENSIONS=0 python -m build --sdist
+          python tools/check_sdist.py dist/*.tar.gz
+          python -m pip wheel --no-cache-dir --no-deps --wheel-dir dist dist/*.tar.gz
+          python -m twine check --strict dist/*
       - name: Install and test the wheel in isolation
         run: |
           python -m venv /tmp/pyqed-wheel
@@ -120,7 +141,8 @@ jobs:
           /tmp/pyqed-wheel/bin/python -m pip install dist/*.whl
           cd /tmp
           /tmp/pyqed-wheel/bin/python "$GITHUB_WORKSPACE/examples/quickstart.py"
-          /tmp/pyqed-wheel/bin/python -c 'from importlib.metadata import version; from pathlib import Path; import pyqed; from pyqed.qchem import _casscf_cpp; from pyqed.qchem.basis import _basis_path; assert pyqed.__version__ == version("pyqed"); assert _casscf_cpp is not None; assert Path(_basis_path("sto-3g")).is_file()'
+          /tmp/pyqed-wheel/bin/python -m pyqed.qchem.check_install
+          /tmp/pyqed-wheel/bin/python "$GITHUB_WORKSPACE/tools/check_candidate.py"
       - name: Install and test the source distribution in isolation
         run: |
           python -m venv /tmp/pyqed-sdist
@@ -128,6 +150,8 @@ jobs:
           /tmp/pyqed-sdist/bin/python -m pip install dist/*.tar.gz
           cd /tmp
           /tmp/pyqed-sdist/bin/python "$GITHUB_WORKSPACE/examples/quickstart.py"
+          /tmp/pyqed-sdist/bin/python -m pyqed.qchem.check_install
+          /tmp/pyqed-sdist/bin/python "$GITHUB_WORKSPACE/tools/check_candidate.py"
 
   docs:
     name: Documentation
@@ -135,7 +159,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip

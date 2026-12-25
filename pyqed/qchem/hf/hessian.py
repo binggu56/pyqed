@@ -4,8 +4,13 @@
 Native RHF analytic Hessian from builtin derivative integrals.
 """
 
+from pyqed.parallel import resolve_workers
+
 import numpy as np
+from copy import deepcopy
 from scipy.optimize import linear_sum_assignment
+from scipy.sparse.linalg import LinearOperator, gmres, gcrotmk
+from time import perf_counter
 
 from pyqed.qchem.basis_derivatives import (
     compact_eri_veff,
@@ -13,9 +18,44 @@ from pyqed.qchem.basis_derivatives import (
     eri_derivative_veff_scalar,
     eri_derivatives,
     one_electron_derivatives,
+    contracted_one_electron_curvature,
     position_derivatives,
 )
 from pyqed.units import amu_to_au
+
+
+def _rhf_gradient(mf):
+    """Stationary RHF gradient, retaining the reference ERI representation."""
+    from pyqed.qchem.eri_response import CoulombIntegrals
+    mol = mf.mol
+    dm = mf.make_rdm1()
+    weighted = (mf.mo_coeff * (mf.mo_occ * mf.mo_energy)) @ mf.mo_coeff.T
+    gradient = np.einsum('axij,ij->ax',
+        one_electron_derivatives(mol, 'hcore', order=1), dm)
+    gradient -= np.einsum('axij,ij->ax',
+        one_electron_derivatives(mol, 'overlap', order=1), weighted)
+    gradient += CoulombIntegrals(mol).contract_derivatives(
+        [[(0.5, dm, dm)]], exchange_fraction=0.5)[0]
+    coords, charges = mol.atom_coords(), mol.atom_charges()
+    for a in range(mol.natom):
+        for b in range(mol.natom):
+            if a != b:
+                delta = coords[a] - coords[b]
+                gradient[a] -= charges[a]*charges[b]*delta/np.linalg.norm(delta)**3
+    return gradient
+
+
+def _displaced_rhf_gradient(reference, coords):
+    # Each displacement starts from the same density; never mutate the caller.
+    scanner = deepcopy(reference).as_scanner()
+    scanner(coords)
+    if not scanner.mf.converged:
+        raise RuntimeError('Displaced RHF did not converge; Hessian discarded.')
+    original = getattr(reference.mol, 'eri_factors', None)
+    displaced = getattr(scanner.mol, 'eri_factors', None)
+    if original is not None and (displaced is None or len(original) != len(displaced)):
+        raise RuntimeError('RI/CD rank changed across a Hessian displacement.')
+    return _rhf_gradient(scanner.mf)
 
 
 def _nuclear_hessian(mol):
@@ -57,13 +97,58 @@ def _eri_veff(eri, dm, *index):
     return _veff_from_eri(block, dm)
 
 
+def _fitted_orbital_matrix(factors, co, cv, hybrid, *, mo_factors=None):
+    """Occupied–virtual response to J - hybrid K/2, in auxiliary blocks."""
+    from ..basis import PackedRIFactors, mo_pair_factors
+
+    no, nv = co.shape[1], cv.shape[1]
+    size = no * nv
+    if mo_factors is not None:
+        # GW already has the factors in this occupied-first orbital frame.
+        rank = len(mo_factors)
+        vo = mo_factors[:, no:, :no].reshape(rank, size)
+        coulomb = vo.T @ vo
+        response = 4 * coulomb
+        if hybrid:
+            blocks = response.reshape(nv, no, nv, no)
+            blocks -= hybrid * coulomb.reshape(nv, no, nv, no).swapaxes(1, 3)
+            vv = mo_factors[:, no:, no:].reshape(rank, nv*nv)
+            oo = mo_factors[:, :no, :no].reshape(rank, no*no)
+            blocks -= hybrid * (vv.T @ oo).reshape(nv, nv, no, no).swapaxes(1, 2)
+        return response
+    matrix = np.zeros((size, size))
+    blocks = matrix.reshape(nv, no, nv, no)
+    rows = factors.pair_factors if isinstance(factors, PackedRIFactors) else factors
+    for start in range(0, len(rows), 32):
+        block = rows[start:start + 32]
+        vo = mo_pair_factors(block, cv, co)
+        pairs = vo.reshape(len(block), size)
+        matrix += 4 * (pairs.T @ pairs)
+        if hybrid:
+            vv = mo_pair_factors(block, cv, cv)
+            oo = mo_pair_factors(block, co, co)
+            blocks -= hybrid * np.einsum('Pab,Pij->aibj', vv, oo, optimize=True)
+            blocks -= hybrid * np.einsum('Paj,Pbi->aibj', vo, vo, optimize=True)
+    return matrix
+
+
 class RHFHessian:
     """
-    Analytic Cartesian Hessian for native ``pyqed.qchem.hf.RHF``.
+    Cartesian Hessian for native ``pyqed.qchem.hf.RHF``.
 
     The implementation uses PyQED's builtin derivative integral layer for all
-    explicit one- and two-electron nuclear derivatives.  The CPHF equations are
-    solved as a dense occupied-virtual linear system.
+    explicit one- and two-electron nuclear derivatives. First-order CPHF equations are
+    solved matrix-free by default; a dense solve is an explicit reference.
+    Uses SciPy's gap-preconditioned GCROT(m,k), carrying response vectors and
+    their images across RHSs in one call (Hicken and Zingg, SIAM J. Sci.
+    Comput. 32, 1672--1694, 2010, doi:10.1137/090754674; Parks et al.,
+    SIAM J. Sci. Comput. 28, 1651--1674, 2006, doi:10.1137/040607277).
+    This adapts the solver to the existing RHF response operator. No response
+    terms are omitted. True residuals are checked; restarts do not guarantee
+    convergence and failure raises without a dense fallback.
+    Second-order orbital response retains its dense reference solve.
+    RI/CD references support analytic fixed-auxiliary curvature; see
+    :mod:`.factor_curvature` for references and screening/rank restrictions.
     """
 
     def __init__(self, mf):
@@ -85,9 +170,11 @@ class RHFHessian:
             raise NotImplementedError(
                 "Native RHF Hessian requires a builtin RHF reference, not density_fit=True."
             )
-        if getattr(self.base, "low_rank_jk", False) or getattr(self.base, "cholesky_jk", False):
+        factor_jk = (getattr(self.base, 'low_rank_jk', False)
+                     or getattr(self.base, 'cholesky_jk', False))
+        if factor_jk and getattr(self.mol, 'eri_factors', None) is None:
             raise NotImplementedError(
-                "Native RHF Hessian currently requires the exact builtin J/K reference."
+                'Factorized RHF Hessians require molecule RI/CD factor provenance.'
             )
 
     @property
@@ -145,10 +232,60 @@ class RHFHessian:
         v1 = self.base.get_veff(dm1)
         return mo_coeff.T @ v1 @ cocc, dm1, v1
 
-    def _build_cphf_matrix(self, mo_coeff, cocc, occidx, viridx, e_occ, e_vir):
+    def _occupied_response(self, u, mo_coeff, cocc, factors, occidx):
+        """Apply RHF response in MO space using reusable three-index factors."""
+        if factors is None:
+            v, dm, _ = self._response_veff_mo(u,mo_coeff,cocc)
+            return v,dm
+        v = np.zeros_like(u)
+        for start in range(0,len(factors),32):
+            b = factors[start:start+32]
+            bo = b[:,:,occidx]
+            bu = b@u
+            rho = 4*np.einsum('Ppi,pi->P',bo,u)
+            v += np.einsum('P,Ppi->pi',rho,bo)
+            v -= np.einsum('Ppi,Pij->pj',bu,b[:,occidx][:,:,occidx],optimize=True)
+            v -= np.einsum('Ppi,Pji->pj',bo,bu[:,occidx],optimize=True)
+        c1 = mo_coeff@u
+        return v,2*(c1@cocc.T+cocc@c1.T)
+
+    def _occupied_responses(self, amplitudes, mo_coeff, cocc, factors, occidx):
+        """Batch perturbations with a bounded 32 MiB contraction workspace."""
+        if factors is None:
+            pairs = [self._occupied_response(u,mo_coeff,cocc,factors,occidx)
+                     for u in amplitudes]
+            return tuple(np.asarray(a) for a in zip(*pairs))
+        result = np.zeros_like(amplitudes)
+        nmo,nocc = amplitudes.shape[1:]
+        batch = max(1,min(8,32*1024**2//max(1,3*32*nmo*nocc*8)))
+        for start in range(0,len(factors),32):
+            b = factors[start:start+32]
+            bo = b[:,:,occidx]
+            boo = bo[:,occidx]
+            for x in range(0,len(amplitudes),batch):
+                u = amplitudes[x:x+batch]
+                bu = b[None]@u[:,None]
+                rho = 4*np.einsum('Ppi,xpi->xP',bo,u,optimize=True)
+                v = np.einsum('xP,Ppi->xpi',rho,bo,optimize=True)
+                v -= np.einsum('xPpi,Pij->xpj',bu,boo,optimize=True)
+                v -= np.einsum('Ppi,xPji->xpj',bo,bu[:,:,occidx],optimize=True)
+                result[x:x+batch] += v
+        c1 = mo_coeff@amplitudes
+        dm = 2*(c1@cocc.T+cocc@c1.transpose(0,2,1))
+        return result,dm
+
+    def _build_cphf_matrix(self, mo_coeff, cocc, occidx, viridx, e_occ, e_vir, *, mo_factors=None):
         nocc = occidx.size
         nvir = viridx.size
         nvar = nvir * nocc
+        factors = getattr(self.base, 'eri_factors', None)
+        if factors is None:
+            factors = getattr(self.mol, 'eri_factors', None)
+        if factors is not None:
+            amat = -_fitted_orbital_matrix(factors, cocc, mo_coeff[:, viridx], 1.0,
+                                           mo_factors=mo_factors)
+            amat.flat[::nvar+1] += (e_occ[None,:]-e_vir[:,None]).ravel()
+            return amat
         amat = np.zeros((nvar, nvar), dtype=float)
         for col, (bpos, j) in enumerate(np.ndindex(nvir, nocc)):
             trial = np.zeros((mo_coeff.shape[1], nocc), dtype=float)
@@ -159,7 +296,208 @@ class RHFHessian:
             amat[row, col] += e_occ[j] - e_vir[bpos]
         return amat
 
-    def _cphf_orbital_columns(self, f1, s1):
+    def _solve_orbital_system(
+        self,
+        rhs,
+        mo_coeff,
+        cocc,
+        occidx,
+        viridx,
+        e_occ,
+        e_vir,
+        factors,
+        *,
+        solver="matrix_free",
+        tolerance=1e-11,
+        maxiter=100,
+        restart=40,
+        recycle=20,
+        orbital_solver=None,
+    ):
+        """Bounded recycled Krylov solve for the unchanged RHF equations.
+
+        See class references for SciPy's flexible GCROT(m,k) adaptation.
+        Retains at most ``recycle`` pairs plus the latest solution; oldest
+        vectors are evicted. A*x from the true-residual check is reused.
+        The cache lives only for this RHS batch: never across geometries or
+        response operators. ``recycle=0`` uses independent SciPy GMRES
+        (Saad and Schultz, SIAM J. Sci. Stat. Comput. 7, 856--869, 1986,
+        doi:10.1137/0907058), as in molecular LDA/periodic response.
+        This adapts the linear solver, not the
+        response model: overlap driving and all RHF Coulomb/exchange terms are
+        retained. Restarts have no general convergence guarantee; failure or
+        a failed unpreconditioned residual check raises, without dense fallback.
+        RHSs are serial; integral actions use the molecule's worker budget.
+        """
+        if orbital_solver is not None:
+            # The caller fingerprints the reference before supplying this
+            # shared factorization. Its solve checks the physical residual.
+            value = orbital_solver.solve(rhs, transpose=False)
+            self.cphf_info = dict(converged=True, algorithm='shared orbital factorization',
+                                 max_residual=float(np.max(orbital_solver.residuals, initial=0.)))
+            return value
+        if solver not in ("matrix_free", "dense"):
+            raise ValueError("CPHF solver must be matrix_free or dense.")
+        if not np.isfinite(tolerance) or tolerance <= 0:
+            raise ValueError("CPHF tolerance must be finite and positive.")
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 1
+            for v in (maxiter, restart)
+        ):
+            raise ValueError("CPHF maxiter and restart must be positive integers.")
+        if (
+            isinstance(recycle, bool)
+            or not isinstance(recycle, (int, np.integer))
+            or recycle < 0
+        ):
+            raise ValueError("CPHF recycle must be a nonnegative integer.")
+        started = perf_counter()
+        gap = (e_occ[None, :] - e_vir[:, None]).ravel()
+        size = gap.size
+        flat = rhs.reshape(len(rhs), size)
+        if not np.all(np.isfinite(flat)) or not np.all(np.isfinite(gap)):
+            raise ValueError("CPHF driving terms and orbital gaps must be finite.")
+        restart = min(restart, size)
+        recycle = min(recycle, size)
+        counts, residuals, actions_per_rhs = [], [], []
+        recycled = []
+        max_recycled = 0
+        calls = 0
+
+        def action(vector):
+            nonlocal calls
+            calls += 1
+            trial = np.zeros((mo_coeff.shape[1], len(occidx)))
+            trial[viridx] = vector.reshape(len(viridx), len(occidx))
+            response, _ = self._occupied_response(
+                trial, mo_coeff, cocc, factors, occidx
+            )
+            return gap * vector - response[viridx].ravel()
+
+        self.cphf_info = dict(
+            solver=solver,
+            converged=False,
+            dimension=size,
+            nrhs=len(rhs),
+            iterations=counts,
+            residual_norms=residuals,
+        )
+        if size == 0:
+            solution = np.zeros_like(flat)
+            counts.extend([0] * len(rhs))
+            residuals.extend([0.0] * len(rhs))
+        elif solver == "dense":
+            matrix = self._build_cphf_matrix(
+                mo_coeff, cocc, occidx, viridx, e_occ, e_vir
+            )
+            solution = np.linalg.solve(matrix, flat.T).T
+            counts.extend([0] * len(rhs))
+        else:
+            if np.min(abs(gap)) < 1e-12:
+                raise ValueError("Singular CPHF orbital-gap preconditioner.")
+            operator = LinearOperator((size, size), matvec=action, dtype=float)
+            preconditioner = LinearOperator(
+                (size, size), matvec=lambda v: v / gap, dtype=float
+            )
+            solution = np.empty_like(flat)
+            for index, b in enumerate(flat):
+                history = []
+                before = calls
+                if np.linalg.norm(b) <= 1e-13:
+                    value, status = np.zeros_like(b), 0
+                elif recycle:
+                    value, status = gcrotmk(
+                        operator,
+                        b,
+                        M=preconditioner,
+                        rtol=tolerance,
+                        atol=1e-13,
+                        m=restart,
+                        k=recycle,
+                        maxiter=maxiter,
+                        CU=recycled,
+                        callback=lambda _: history.append(None),
+                    )
+                    max_recycled = max(max_recycled, len(recycled))
+                else:
+                    value, status = gmres(
+                        operator,
+                        b,
+                        M=preconditioner,
+                        rtol=tolerance,
+                        atol=1e-13,
+                        restart=restart,
+                        maxiter=maxiter,
+                        callback=history.append,
+                        callback_type="pr_norm",
+                    )
+                counts.append(len(history))
+                image = action(value)
+                residual = float(np.linalg.norm(image - b))
+                # The true-residual check already supplies A*x for the saved solution.
+                for j, (cached_image, saved) in enumerate(recycled):
+                    if cached_image is None and np.array_equal(saved, value):
+                        recycled[j] = (image, saved)
+                # Zero cached columns make QR rank detection ill-defined (0/0).
+                recycled[:] = [
+                    (c, u)
+                    for c, u in recycled
+                    if np.linalg.norm(u) > 0 and (c is None or np.linalg.norm(c) > 0)
+                ]
+                residuals.append(residual)
+                actions_per_rhs.append(calls - before)
+                if (
+                    status
+                    or not np.all(np.isfinite(value))
+                    or not np.isfinite(residual)
+                    or residual > max(1e-13, tolerance * np.linalg.norm(b)) * 2
+                ):
+                    raise RuntimeError(
+                        f"CPHF iterative solve failed for RHS {index}: status={status}, residual={residual:g}."
+                    )
+                solution[index] = value
+        if solver == "dense" and size:
+            for value, b in zip(solution, flat):
+                residual = float(np.linalg.norm(action(value) - b))
+                residuals.append(residual)
+                if (
+                    not np.all(np.isfinite(value))
+                    or not np.isfinite(residual)
+                    or residual > max(1e-13, tolerance * np.linalg.norm(b)) * 2
+                ):
+                    raise RuntimeError(
+                        "Dense CPHF reference failed its residual check."
+                    )
+        self.cphf_info.update(
+            converged=True,
+            algorithm=(
+                "GCROT(m,k)"
+                if solver == "matrix_free" and recycle
+                else "GMRES" if solver == "matrix_free" else "dense"
+            ),
+            recycle=recycle if solver == "matrix_free" else 0,
+            recycled_vectors=max_recycled,
+            recycled_pair_bytes=2 * max_recycled * size * 8,
+            actions_per_rhs=actions_per_rhs,
+            iteration_kind=(
+                "direct"
+                if solver == "dense"
+                else "outer callbacks" if recycle else "inner iterations"
+            ),
+            operator_calls=calls,
+            seconds=perf_counter() - started,
+            restart=restart,
+            dense_matrix_bytes=size * size * 8,
+            krylov_basis_bytes=(
+                ((2 * (restart + recycle) + 1) if recycle else (restart + 1)) * size * 8
+                if solver == "matrix_free"
+                else 0
+            ),
+            max_residual=max(residuals, default=0.0),
+        )
+        return solution.reshape(rhs.shape)
+
+    def _cphf_orbital_columns(self, f1, s1, **solver_options):
         """Solve occupied MO response columns for arbitrary perturbations."""
         mo_coeff = np.asarray(self.base.mo_coeff, dtype=float)
         mo_energy = np.asarray(self.base.mo_energy, dtype=float)
@@ -190,9 +528,11 @@ class RHFHessian:
         s1_mo_all = np.empty((npert, nmo, nmo), dtype=float)
         rhs_all = np.zeros((npert, nvir, nocc), dtype=float)
         u_fixed_all = np.zeros_like(u_all)
-        amat = self._build_cphf_matrix(
-            mo_coeff, cocc, occidx, viridx, e_occ, e_vir
-        )
+        from ..basis import mo_pair_factors
+        factors = getattr(self.base,'eri_factors',None)
+        if factors is None:
+            factors = getattr(self.mol,'eri_factors',None)
+        response_factors = None if factors is None else mo_pair_factors(factors,mo_coeff)
 
         for x in range(npert):
             f1_mo = mo_coeff.T @ f1f[x] @ mo_coeff
@@ -201,20 +541,17 @@ class RHFHessian:
 
             u_fixed = np.zeros((nmo, nocc), dtype=float)
             u_fixed[occidx, :] = -0.5 * s1_mo[np.ix_(occidx, occidx)]
-            v_fixed, _dm_fixed, _ = self._response_veff_mo(
-                u_fixed, mo_coeff, cocc
-            )
-            rhs_all[x] = h_vo[viridx] + v_fixed[viridx]
+            rhs_all[x] = h_vo[viridx]
             u_fixed_all[x] = u_fixed
             h_vo_all[x] = h_vo
             s1_mo_all[x] = s1_mo
 
-        if nvir:
-            u_vo_all = np.linalg.solve(
-                amat, rhs_all.reshape(npert, -1).T
-            ).T.reshape(npert, nvir, nocc)
-        else:
-            u_vo_all = np.empty((npert, 0, nocc), dtype=float)
+        fixed_response, _ = self._occupied_responses(
+            u_fixed_all,mo_coeff,cocc,response_factors,occidx)
+        rhs_all += fixed_response[:,viridx]
+        u_vo_all = self._solve_orbital_system(
+            rhs_all, mo_coeff, cocc, occidx, viridx, e_occ, e_vir,
+            response_factors, **solver_options)
         u_all[:] = u_fixed_all
         u_all[:, viridx, :] = u_vo_all
         return {
@@ -228,20 +565,28 @@ class RHFHessian:
             "occidx": occidx,
             "viridx": viridx,
             "e_occ": e_occ,
+            "response_factors": response_factors,
         }
 
-    def solve_mo_response(self, fock_derivatives, overlap_derivatives):
+    def solve_mo_response(self, fock_derivatives, overlap_derivatives, **solver_options):
         """Return full RHF MO coefficient derivatives in canonical MO gauge.
 
         CPHF first determines the occupied response and therefore the relaxed
         first-order Fock matrix. The response of every canonical MO then follows
         from the differentiated generalized Fock eigenproblem. This includes
         occupied-occupied and virtual-virtual rotations needed by truncated
-        active spaces.
+        active spaces. ``solver='matrix_free'`` uses recycled GCROT(m,k);
+        ``solver='dense'`` selects the small-system reference. Controls are
+        ``tolerance=1e-11``, ``maxiter=100`` outer cycles, ``restart=40``
+        inner steps, and ``recycle=20`` retained pairs. Set ``recycle=0``
+        for independent GMRES. Reuse is restricted to this call's fixed operator.
+        See :meth:`_solve_orbital_system` for reference and restrictions.
+        ``cphf_info`` records iterations and true residuals.
         """
         response = self._first_order_mo_response_data(
             fock_derivatives,
             overlap_derivatives,
+            **solver_options,
         )
         full = response["full_response"]
         return full.reshape(
@@ -250,10 +595,10 @@ class RHFHessian:
             full.shape[-1],
         )
 
-    def _first_order_mo_response_data(self, fock_derivatives, overlap_derivatives):
+    def _first_order_mo_response_data(self, fock_derivatives, overlap_derivatives, **solver_options):
         self._require_scf()
         response = self._cphf_orbital_columns(
-            fock_derivatives, overlap_derivatives
+            fock_derivatives, overlap_derivatives, **solver_options
         )
         amplitudes = response["amplitudes"]
         overlap_mo = response["overlap_mo"]
@@ -346,6 +691,8 @@ class RHFHessian:
         first,
         fock_second_explicit,
         overlap_second,
+        pair=None,
+        orbital_solver=None,
     ):
         mo_coeff = first["mo_coeff"]
         mo_energy = first["mo_energy"]
@@ -360,12 +707,17 @@ class RHFHessian:
         e1_occ = first["occupied_energy_response"]
         e1 = first["orbital_energy_response"]
         ncoord, nmo, nocc = u_occ.shape
+        shape = (ncoord,ncoord) if pair is None else (1,1)
+        entries = ([(a,b,a,b) for a in range(ncoord) for b in range(ncoord)]
+                   if pair is None else [(0,0,*pair)])
+        if pair is not None and (len(pair) != 2 or any(x < 0 or x >= ncoord for x in pair)):
+            raise ValueError('Second-response pair indices are outside the first-response batch.')
         nvir = len(viridx)
         f2_explicit = np.asarray(fock_second_explicit, dtype=float).reshape(
-            ncoord, ncoord, self.mol.nao, self.mol.nao
+            *shape, self.mol.nao, self.mol.nao
         )
         s2 = np.asarray(overlap_second, dtype=float).reshape(
-            ncoord, ncoord, self.mol.nao, self.mol.nao
+            *shape, self.mol.nao, self.mol.nao
         )
         s2_mo = np.einsum(
             "pi,xypq,qj->xyij",
@@ -375,115 +727,104 @@ class RHFHessian:
             optimize=True,
         )
         e0_occ = np.diag(e_occ)
-        fixed = np.zeros((ncoord, ncoord, nmo, nocc), dtype=float)
-        rhs = np.zeros((ncoord, ncoord, nvir, nocc), dtype=float)
+        fixed = np.zeros((*shape, nmo, nocc), dtype=float)
+        rhs = np.zeros((*shape, nvir, nocc), dtype=float)
 
-        for x in range(ncoord):
-            for y in range(ncoord):
-                normalization = self._second_normalization(
-                    u_occ[x],
-                    u_occ[y],
-                    s1_mo[x],
-                    s1_mo[y],
-                    s2_mo[x, y],
-                    columns=occidx,
-                )
-                fixed[x, y, occidx] = -0.5 * normalization
-                c1x = mo_coeff @ u_occ[x]
-                c1y = mo_coeff @ u_occ[y]
-                c2_fixed = mo_coeff @ fixed[x, y]
-                dm2_fixed = 2.0 * (
-                    c2_fixed @ cocc.T
-                    + cocc @ c2_fixed.T
-                    + c1x @ c1y.T
-                    + c1y @ c1x.T
-                )
-                f2_known = f2_explicit[x, y] + self.base.get_veff(dm2_fixed)
-                f2_known_mo = mo_coeff.T @ f2_known @ mo_coeff
-                known = (
-                    f2_known_mo[:, occidx]
-                    + f1_mo[x] @ u_occ[y]
-                    + f1_mo[y] @ u_occ[x]
-                    - s2_mo[x, y][:, occidx] @ e0_occ
-                    - s1_mo[x] @ u_occ[y] @ e0_occ
-                    - s1_mo[x][:, occidx] @ e1_occ[y]
-                    - s1_mo[y] @ u_occ[x] @ e0_occ
-                    - u_occ[x] @ e1_occ[y]
-                    - s1_mo[y][:, occidx] @ e1_occ[x]
-                    - u_occ[y] @ e1_occ[x]
-                )
-                rhs[x, y] = known[viridx]
+        for a,b,x,y in entries:
+            normalization = self._second_normalization(
+                u_occ[x],
+                u_occ[y],
+                s1_mo[x],
+                s1_mo[y],
+                s2_mo[a, b],
+                columns=occidx,
+            )
+            fixed[a, b, occidx] = -0.5 * normalization
+            c1x = mo_coeff @ u_occ[x]
+            c1y = mo_coeff @ u_occ[y]
+            c2_fixed = mo_coeff @ fixed[a, b]
+            dm2_fixed = 2.0 * (
+                c2_fixed @ cocc.T
+                + cocc @ c2_fixed.T
+                + c1x @ c1y.T
+                + c1y @ c1x.T
+            )
+            f2_known = f2_explicit[a, b] + self.base.get_veff(dm2_fixed)
+            f2_known_mo = mo_coeff.T @ f2_known @ mo_coeff
+            known = (
+                f2_known_mo[:, occidx]
+                + f1_mo[x] @ u_occ[y]
+                + f1_mo[y] @ u_occ[x]
+                - s2_mo[a, b][:, occidx] @ e0_occ
+                - s1_mo[x] @ u_occ[y] @ e0_occ
+                - s1_mo[x][:, occidx] @ e1_occ[y]
+                - s1_mo[y] @ u_occ[x] @ e0_occ
+                - u_occ[x] @ e1_occ[y]
+                - s1_mo[y][:, occidx] @ e1_occ[x]
+                - u_occ[y] @ e1_occ[x]
+            )
+            rhs[a, b] = known[viridx]
 
         if nvir:
-            amat = self._build_cphf_matrix(
-                mo_coeff,
-                cocc,
-                occidx,
-                viridx,
-                e_occ,
-                mo_energy[viridx],
-            )
-            solved = np.linalg.solve(
-                amat,
-                rhs.reshape(ncoord * ncoord, -1).T,
-            ).T.reshape(ncoord, ncoord, nvir, nocc)
+            if orbital_solver is None:
+                amat = self._build_cphf_matrix(mo_coeff,cocc,occidx,viridx,e_occ,mo_energy[viridx])
+                orbital_solver = lambda rhs: np.linalg.solve(amat,rhs)
+            solved = orbital_solver(rhs.reshape(int(np.prod(shape)),-1).T).T.reshape(*shape,nvir,nocc)
         else:
-            solved = np.empty((ncoord, ncoord, 0, nocc), dtype=float)
+            solved = np.empty((*shape, 0, nocc), dtype=float)
 
         u2_occ = fixed
         u2_occ[:, :, viridx] = solved
         dm2 = np.empty(
-            (ncoord, ncoord, self.mol.nao, self.mol.nao),
+            (*shape, self.mol.nao, self.mol.nao),
             dtype=float,
         )
-        f2_total_mo = np.empty((ncoord, ncoord, nmo, nmo), dtype=float)
-        for x in range(ncoord):
-            for y in range(ncoord):
-                c1x = mo_coeff @ u_occ[x]
-                c1y = mo_coeff @ u_occ[y]
-                c2 = mo_coeff @ u2_occ[x, y]
-                dm2[x, y] = 2.0 * (
-                    c2 @ cocc.T
-                    + cocc @ c2.T
-                    + c1x @ c1y.T
-                    + c1y @ c1x.T
-                )
-                f2_total = f2_explicit[x, y] + self.base.get_veff(dm2[x, y])
-                f2_total_mo[x, y] = mo_coeff.T @ f2_total @ mo_coeff
+        f2_total_mo = np.empty((*shape, nmo, nmo), dtype=float)
+        for a,b,x,y in entries:
+            c1x = mo_coeff @ u_occ[x]
+            c1y = mo_coeff @ u_occ[y]
+            c2 = mo_coeff @ u2_occ[a, b]
+            dm2[a, b] = 2.0 * (
+                c2 @ cocc.T
+                + cocc @ c2.T
+                + c1x @ c1y.T
+                + c1y @ c1x.T
+            )
+            f2_total = f2_explicit[a, b] + self.base.get_veff(dm2[a, b])
+            f2_total_mo[a, b] = mo_coeff.T @ f2_total @ mo_coeff
 
         e0 = np.diag(mo_energy)
-        u2_full = np.empty((ncoord, ncoord, nmo, nmo), dtype=float)
-        for x in range(ncoord):
-            for y in range(ncoord):
-                normalization = self._second_normalization(
-                    u_full[x],
-                    u_full[y],
-                    s1_mo[x],
-                    s1_mo[y],
-                    s2_mo[x, y],
-                )
-                response = -0.5 * normalization
-                known = (
-                    f2_total_mo[x, y]
-                    + f1_mo[x] @ u_full[y]
-                    + f1_mo[y] @ u_full[x]
-                    - s2_mo[x, y] @ e0
-                    - s1_mo[x] @ u_full[y] @ e0
-                    - s1_mo[x] @ np.diag(e1[y])
-                    - s1_mo[y] @ u_full[x] @ e0
-                    - u_full[x] @ np.diag(e1[y])
-                    - s1_mo[y] @ np.diag(e1[x])
-                    - u_full[y] @ np.diag(e1[x])
-                )
-                for column in range(nmo):
-                    for row in range(nmo):
-                        if row == column:
-                            continue
-                        denominator = mo_energy[column] - mo_energy[row]
-                        if abs(denominator) < 1.0e-10:
-                            continue
-                        response[row, column] = known[row, column] / denominator
-                u2_full[x, y] = response
+        u2_full = np.empty((*shape, nmo, nmo), dtype=float)
+        for a,b,x,y in entries:
+            normalization = self._second_normalization(
+                u_full[x],
+                u_full[y],
+                s1_mo[x],
+                s1_mo[y],
+                s2_mo[a, b],
+            )
+            response = -0.5 * normalization
+            known = (
+                f2_total_mo[a, b]
+                + f1_mo[x] @ u_full[y]
+                + f1_mo[y] @ u_full[x]
+                - s2_mo[a, b] @ e0
+                - s1_mo[x] @ u_full[y] @ e0
+                - s1_mo[x] @ np.diag(e1[y])
+                - s1_mo[y] @ u_full[x] @ e0
+                - u_full[x] @ np.diag(e1[y])
+                - s1_mo[y] @ np.diag(e1[x])
+                - u_full[y] @ np.diag(e1[x])
+            )
+            for column in range(nmo):
+                for row in range(nmo):
+                    if row == column:
+                        continue
+                    denominator = mo_energy[column] - mo_energy[row]
+                    if abs(denominator) < 1.0e-10:
+                        continue
+                    response[row, column] = known[row, column] / denominator
+            u2_full[a, b] = response
 
         u2_full = 0.5 * (u2_full + u2_full.swapaxes(0, 1))
         return {
@@ -575,12 +916,14 @@ class RHFHessian:
         e1_all = np.zeros((npert, nocc, nocc), dtype=float)
         dm1_all = np.zeros((npert, self.mol.nao, self.mol.nao), dtype=float)
         w1_all = np.zeros_like(dm1_all)
+        total_response,total_density = self._occupied_responses(
+            u_all,mo_coeff,cocc,response['response_factors'],occidx)
 
         for x in range(npert):
             h_vo = h_vo_all[x]
             u = u_all[x]
 
-            v_total, dm1, _ = self._response_veff_mo(u, mo_coeff, cocc)
+            v_total, dm1 = total_response[x],total_density[x]
             hs = h_vo + v_total
             e1 = hs[occidx] + u[occidx] * (e_occ[:, None] - e_occ[None, :])
 
@@ -609,7 +952,63 @@ class RHFHessian:
         symmetrize=True,
         max_compact_eri2_bytes=512 * 1024**2,
         workers=None,
+        *,
+        method='analytic',
+        step=1e-3,
     ):
+        """Compute analytic curvature or explicit ``finite_difference``.
+
+        Analytic RI/CD differentiates auxiliary metrics and integral columns
+        twice, followed by CPHF relaxation. See :mod:`.factor_curvature` for
+        fidelity and restrictions. RI uses direct metric response and
+        contracted shell curvature;
+        CD second integral derivatives still use scalar evaluation.
+
+        The numerical route differences analytic stationary RHF gradients,
+        including moving RI auxiliary/metric response and local CD response.
+        It adapts the first-derivative formulations of Aquilante et al.,
+        JCP 129, 034106 (2008), doi:10.1063/1.2955755, and Dunlap,
+        PCCP 2, 2113 (2000), doi:10.1039/B000027M. This is not an analytic
+        second derivative: it has O(step**2) error and requires stable
+        CD pivot/rank and RI metric-rank choices across displacements.
+        ``workers`` parallelizes displacements on this route.
+        """
+        if method not in ('analytic', 'finite_difference'):
+            raise ValueError('Unknown Hessian method.')
+        if method == 'finite_difference':
+            self.hess = self.hess4 = None
+            self.cphf_amplitudes = self.first_order_density = None
+            self.first_order_energy_weighted_density = None
+            self.first_order_orbital_energy = self.dipole_derivative = None
+            if not getattr(self.base, 'converged', False):
+                raise ValueError('A converged RHF reference is required.')
+            if getattr(self.base, '_pyscf_mf', None) is not None or self.base.density_fit:
+                raise NotImplementedError('Use native molecule RI/CD factors, not external density fitting.')
+            if self.base.cholesky_jk and getattr(self.mol, 'eri_factors', None) is None:
+                raise NotImplementedError('Build the molecule with eri="cd" for factor-consistent response.')
+            count = resolve_workers(workers)
+            if not np.isfinite(step) or step <= 0 or int(count) != count or count < 1:
+                raise ValueError('step must be positive and workers a positive integer.')
+            self.coords = np.asarray(self.mol.atom_coords(), dtype=float)
+            points = []
+            for x in range(self._npert):
+                delta = np.zeros_like(self.coords)
+                delta.flat[x] = step
+                points.extend((self.coords + delta, self.coords - delta))
+            if count == 1:
+                gradients = [_displaced_rhf_gradient(self.base, q) for q in points]
+            else:
+                from joblib import Parallel, delayed, parallel_config
+                with parallel_config(backend='loky', inner_max_num_threads=1):
+                    gradients = Parallel(n_jobs=int(count))(
+                        delayed(_displaced_rhf_gradient)(self.base, q) for q in points)
+            raw = np.column_stack([(gradients[2*x]-gradients[2*x+1]).ravel()/(2*step)
+                                   for x in range(self._npert)])
+            self.asymmetry = float(np.max(abs(raw-raw.T)))
+            self.hess = (raw+raw.T)/2 if symmetrize else raw
+            self.hess4 = self.hess.reshape(self.mol.natom, 3, self.mol.natom, 3)
+            self.method = method
+            return self.hess
         self._require_scf()
 
         dm0 = np.asarray(self.base.make_rdm1(), dtype=float)
@@ -627,46 +1026,40 @@ class RHFHessian:
 
         s1 = one_electron_derivatives(self.mol, "overlap", order=1)
         h1 = one_electron_derivatives(self.mol, "hcore", order=1)
-        g1 = eri_derivatives(self.mol, order=1, compact=True)
-        s2 = one_electron_derivatives(self.mol, "overlap", order=2)
-        h2 = one_electron_derivatives(self.mol, "hcore", order=2)
-        g2_scalar = self._second_derivative_veff_scalar(
-            dm0,
-            max_compact_eri2_bytes,
-            workers=workers,
-        )
-
-        f1 = self._explicit_fock_derivatives(h1, g1, dm0)
+        factorized = getattr(self.mol, 'eri_factors', None) is not None
+        if factorized:
+            from .factor_curvature import FactorCurvature, RICurvature
+            if self.mol._builtin_build_info.get('ri') is not None:
+                g1_dm0,g2_scalar = RICurvature(self.mol).response(cocc*np.sqrt(mo_occ[occidx]))
+            else:
+                g1_dm0, g2_scalar = FactorCurvature(self.mol).response(dm0)
+        else:
+            g1 = eri_derivatives(self.mol, order=1, compact=True)
+        s2 = contracted_one_electron_curvature(self.mol,w0,"overlap")
+        h2 = contracted_one_electron_curvature(self.mol,dm0,"hcore")
+        if not factorized:
+            g2_scalar = self._second_derivative_veff_scalar(
+                dm0, max_compact_eri2_bytes, workers=workers)
+            g1_dm0 = compact_eri_veff_many(g1, dm0).reshape(self._npert,self.mol.nao,self.mol.nao)
+        f1 = h1 + g1_dm0.reshape(h1.shape)
         dm1, w1 = self._solve_cphf(f1, s1)
 
         natm = self.mol.natom
         npert = self._npert
         s1f = s1.reshape(npert, self.mol.nao, self.mol.nao)
         h1f = h1.reshape(npert, self.mol.nao, self.mol.nao)
-        s2f = s2.reshape(npert, npert, self.mol.nao, self.mol.nao)
-        h2f = h2.reshape(npert, npert, self.mol.nao, self.mol.nao)
         hnuc = _nuclear_hessian(self.mol).reshape(npert, npert)
-        g1_dm0 = compact_eri_veff_many(g1, dm0).reshape(npert, self.mol.nao, self.mol.nao)
-        g1_dm1 = np.asarray(
-            [
-                compact_eri_veff_many(g1, dm1_y).reshape(npert, self.mol.nao, self.mol.nao)
-                for dm1_y in dm1
-            ]
-        )
 
         hess = np.zeros((npert, npert), dtype=float)
         for x in range(npert):
             for y in range(npert):
-                value = np.einsum("pq,pq->", dm0, h2f[x, y], optimize=True)
+                value = h2[x,y]
                 value += np.einsum("pq,pq->", dm1[y], h1f[x], optimize=True)
                 value += 0.5 * g2_scalar[x, y]
-                value += 0.5 * np.einsum(
+                value += np.einsum(
                     "pq,pq->", dm1[y], g1_dm0[x], optimize=True
                 )
-                value += 0.5 * np.einsum(
-                    "pq,pq->", dm0, g1_dm1[y, x], optimize=True
-                )
-                value -= np.einsum("pq,pq->", w0, s2f[x, y], optimize=True)
+                value -= s2[x,y]
                 value -= np.einsum("pq,pq->", w1[y], s1f[x], optimize=True)
                 hess[x, y] = value + hnuc[x, y]
 
@@ -727,32 +1120,48 @@ class RHFHessian:
             optimize=True,
         )
 
-    def vibrational_analysis(
+    def harmonic_analysis(
         self,
         remove_translation_rotation=True,
         negative_imaginary=True,
         zero_tol=1e-7,
+        exclude=None,
+        verbose=0,
     ):
+        """Analyze curvature; ``exclude`` removes mass-weighted reaction tangents.
+
+        See :func:`pyqed.qchem.dft.hessian.analyze_hessian` for
+        mode units, the transverse projection reference and its limitations.
+        """
         if self.hess is None:
             raise ValueError("Run the Hessian calculation before requesting vibrational analysis.")
         try:
-            from pyqed.qchem.dft.hessian import analyze_cartesian_hessian
+            from pyqed.qchem.dft.hessian import analyze_hessian
         except ModuleNotFoundError as error:
             if error.name != "pyqed.qchem.dft":
                 raise
-            from pyqed.qchem.DFT.hessian import analyze_cartesian_hessian
+            from pyqed.qchem.DFT.hessian import analyze_hessian
 
-        return analyze_cartesian_hessian(
+        data = analyze_hessian(
             self.hess,
             self.coords,
             self.mol.atom_mass_list(),
             remove_translation_rotation=remove_translation_rotation,
             negative_imaginary=negative_imaginary,
             zero_tol=zero_tol,
+            exclude=exclude,
         )
+        if getattr(self.mol, "symmetry_info", None) is not None:
+            from pyqed.qchem.symmetry import assign_mode_irreps, print_irrep_table
+            if not self.mol.symmetry_info.group.linear:
+                labels, weights = assign_mode_irreps(self.mol, data["modes"])
+                data["mode_irreps"], data["mode_irrep_weights"] = labels, weights
+                if verbose:
+                    print_irrep_table("Mode", data["freq_cm1"], labels, unit="cm^-1")
+        return data
 
     def frequencies(self, unit="cm^-1", **kwargs):
-        data = self.vibrational_analysis(**kwargs)
+        data = self.harmonic_analysis(**kwargs)
         unit = unit.lower()
         if unit in ("cm^-1", "cm-1", "wavenumber", "wavenumbers"):
             return data["freq_cm1"]
@@ -787,7 +1196,7 @@ class RHFHessian:
             Selected frequencies in atomic units and Cartesian mode vectors.
         """
 
-        data = self.vibrational_analysis(**kwargs)
+        data = self.harmonic_analysis(**kwargs)
         omega = np.asarray(data["freq_au"], dtype=float)
         modes = np.asarray(data["modes"], dtype=float)
         valid = np.flatnonzero(np.isfinite(omega) & (omega > 0.0))

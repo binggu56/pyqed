@@ -33,7 +33,7 @@ from pyqed.symmetry import IrrepTensor
 
 def is_fully_reduced_su2_mps(state):
     """Return whether every site uses PyQED's fully reduced SU(2) layout."""
-    sites = list(getattr(state, "sites", state))
+    sites = list(getattr(state, "tensors", state))
     return bool(sites) and all(
         isinstance(site, IrrepTensor)
         and site.rank == 3
@@ -48,7 +48,7 @@ def _as_reduced_mps(state):
     if isinstance(state, MPS):
         return state.copy()
     return MPS.from_tensors(
-        list(getattr(state, "sites", state)),
+        list(getattr(state, "tensors", state)),
         center=getattr(state, "center", None),
         target_sector=getattr(state, "target_sector", None),
     )
@@ -360,7 +360,14 @@ def _orbital_circuit(one_particle_map, *, return_info=False):
     matrix = np.asarray(one_particle_map, dtype=complex)
     if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
         raise ValueError(f"Orbital map must be square, got {matrix.shape}.")
-    size = matrix.shape[0]
+    circuit, info = _cached_orbital_circuit(matrix.shape[0], matrix.tobytes())
+    return (circuit, dict(info)) if return_info else circuit
+
+
+@lru_cache(maxsize=128)
+def _cached_orbital_circuit(size, payload):
+    """Reuse immutable Gaussian gate plans for repeated exact orbital maps."""
+    matrix = np.frombuffer(payload, dtype=complex).reshape(size, size)
     identity = np.eye(size, dtype=complex)
     unitarity_residual = float(
         np.linalg.norm(matrix.conj().T @ matrix - identity, ord=2)
@@ -383,9 +390,9 @@ def _orbital_circuit(one_particle_map, *, return_info=False):
             + _adjacent_unitary_circuit(u)
         )
         factorization = "svd_givens"
-    if not return_info:
-        return circuit
-    return circuit, {
+    for operation in circuit:
+        operation[-1].setflags(write=False)
+    return tuple(circuit), {
         "factorization": factorization,
         "unitarity_residual": unitarity_residual,
         "unitarity_tolerance": unitarity_tolerance,
@@ -420,7 +427,7 @@ def apply_spatial_orbital_transform(
     """
     transformed = _as_reduced_mps(state)
     input_bond = max(
-        [1] + [len(site.qns[2]) for site in transformed.tensors[:-1]]
+        [1] + [sum(site.legs[2].dims.values()) for site in transformed.tensors[:-1]]
     )
     requested_max_bond = max_bond
     adaptive = False
@@ -534,13 +541,13 @@ def apply_spatial_orbital_transform(
             truncation_errors.append(error)
             gate_bonds.append(int(bond))
             gate_budgets.append(gate_budget)
-            gate_kept_bonds.append(len(transformed.tensors[bond].qns[2]))
+            gate_kept_bonds.append(sum(transformed.tensors[bond].legs[2].dims.values()))
             native_mix_calls += gate_native_mix_calls
             mix_batches += gate_mix_batches
             gate_count += 1
             peak_reduced_bond = max(
                 peak_reduced_bond,
-                *(len(site.qns[2]) for site in transformed.tensors[:-1]),
+                *(sum(site.legs[2].dims.values()) for site in transformed.tensors[:-1]),
             )
     if not return_info:
         return transformed

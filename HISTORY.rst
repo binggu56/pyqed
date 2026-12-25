@@ -2,8 +2,30 @@
 History
 =======
 
-Unreleased
-----------
+1.0.0rc1 (release candidate)
+----------------------------
+
+This candidate builds on 0.3.0. Test it in a fresh environment and rebuild
+compiled extensions when changing revisions.
+
+* RHF fills complete symmetry multiplets. Occupied orbitals precede virtual
+  orbitals, so use ``mo_occ`` to identify occupations. Added density restarts,
+  analytic RI and Cholesky Hessians, and fixes for integral scratch storage.
+* CASCI and CASSCF gain symmetry and spin-adapted reference support, packed
+  factor transformations, PCM updates and orbital response. CASPT2 includes
+  CSF reference handling and XMS gradient work. See the method guides for
+  restrictions on each variant and optional device support.
+* DMRG adds reduced SU(2) and spatial multiplet sweeps, controlled bond
+  expansion, checkpoint support, DMRGSCF improvements and Hubbard iDMRG.
+* Legendre DVR now uses the positive semidefinite kinetic form with
+  natural Neumann boundaries on a flat coordinate. Recheck results obtained
+  with the old kinetic operator. The inherited potential and Hamiltonian
+  methods work again. Krylov propagation validates the requested time grid.
+* Source builds include the qchem and MPS groups by default. Use Python
+  3.10–3.13. Import hierarchy solvers from ``pyqed.heom`` on every platform.
+* The distribution includes basis-set notices, omits incomplete scripts,
+  and checks the packaged Python modules and compiled extensions. NuSol
+  and image utilities handle file arguments more safely.
 
 0.3.0 (2026-09-02)
 ------------------

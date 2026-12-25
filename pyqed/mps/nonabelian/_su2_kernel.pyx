@@ -6,7 +6,10 @@ import hashlib
 import numpy as np
 import mmap as _mmap
 cimport numpy as cnp
+from scipy.linalg.cython_lapack cimport zgesvd, zgeqrf, zungqr, zheev
+from scipy.linalg.cython_blas cimport zgemm
 from cython.operator cimport dereference as deref
+from cython.parallel cimport prange
 from cpython.ref cimport PyObject
 from libc.stdint cimport int32_t, int64_t, uint64_t
 from libc.math cimport fabs
@@ -18,6 +21,60 @@ from libcpp.map cimport map as cpp_map
 from libcpp.string cimport string
 from libcpp.vector cimport vector
 
+
+cdef extern from "orbital_rank.hpp" namespace "pyqed::su2":
+    cdef enum OrbitalGroupCode "pyqed::su2::OrbitalGroup":
+        pass
+    cdef cppclass OrbitalRankData "pyqed::su2::OrbitalRank":
+        OrbitalRankData() except +
+        int32_t order
+        int32_t reflection
+        int32_t parity
+    vector[OrbitalRankData] fuse_orbital_ranks(OrbitalGroupCode, const OrbitalRankData&, const OrbitalRankData&) except +
+    int64_t orbital_dimension(OrbitalGroupCode, const OrbitalRankData&) except +
+    cpp_bool orbital_rank_allows(OrbitalGroupCode, const OrbitalRankData&, const OrbitalRankData&, const OrbitalRankData&) except +
+
+
+cdef OrbitalRankData _orbital_rank(object values) except *:
+    cdef OrbitalRankData rank
+    if len(values) != 3 or any(int(value) != value for value in values):
+        raise ValueError('An orbital rank requires integer (order, reflection, parity).')
+    rank.order,rank.reflection,rank.parity = values
+    return rank
+
+
+def orbital_rank_fusion(int group, left, right):
+    """Exact whole-irrep fusion in the NC engine (1=Coov, 2=Dooh, 3=SO3)."""
+    cdef vector[OrbitalRankData] ranks = fuse_orbital_ranks(
+        <OrbitalGroupCode>group,_orbital_rank(left),_orbital_rank(right))
+    cdef size_t i
+    return [(ranks[i].order,ranks[i].reflection,ranks[i].parity) for i in range(ranks.size())]
+
+
+def orbital_rank_dimension(int group, values):
+    """Number of structural rows; numerical truncation retains the whole irrep."""
+    return orbital_dimension(<OrbitalGroupCode>group,_orbital_rank(values))
+
+
+cdef void _factor_svd(char* jobu, char* jobv, int* m, int* n,
+                     cpp_complex[double]* a, int* lda, double* singular,
+                     cpp_complex[double]* u, int* ldu, cpp_complex[double]* vh, int* ldvh,
+                     cpp_complex[double]* work, int* lwork, double* rwork, int* info) noexcept nogil:
+    zgesvd(jobu, jobv, m, n, <double complex*>a, lda, singular,
+           <double complex*>u, ldu, <double complex*>vh, ldvh,
+           <double complex*>work, lwork, rwork, info)
+
+cdef void _factor_qr(int* m, int* n, cpp_complex[double]* a, int* lda,
+                    cpp_complex[double]* tau, cpp_complex[double]* work,
+                    int* lwork, int* info) noexcept nogil:
+    zgeqrf(m, n, <double complex*>a, lda, <double complex*>tau,
+           <double complex*>work, lwork, info)
+
+cdef void _factor_q(int* m, int* n, int* k, cpp_complex[double]* a, int* lda,
+                   cpp_complex[double]* tau, cpp_complex[double]* work,
+                   int* lwork, int* info) noexcept nogil:
+    zungqr(m, n, k, <double complex*>a, lda, <double complex*>tau,
+           <double complex*>work, lwork, info)
 
 cdef class _SU2RouteBuffers:
     """Lifetime owner for the direct NumPy route-construction buffers."""
@@ -537,6 +594,66 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         vector[CppNormalComplementaryComponentAction] component_actions
         uint64_t family_transition_counts[6]
 
+    cdef cppclass SpatialNCChannelData "pyqed::su2::SpatialNCChannel":
+        int32_t kind
+        int64_t first
+        int64_t second
+    cdef cppclass SpatialNCTransitionData "pyqed::su2::SpatialNCTransition":
+        int64_t source
+        int64_t target
+        int64_t primitive
+        double coefficient
+        uint64_t family_mask
+    cdef cppclass SpatialNCPrimitiveData "pyqed::su2::SpatialNCPrimitive":
+        vector[int64_t] word
+        cpp_bool right_parity
+        vector[double] values
+    cdef cppclass SpatialNCQuantumNumberData "pyqed::su2::SpatialNCQuantumNumber":
+        int64_t charge
+        int32_t two_j
+        OrbitalRankData orbital
+    cdef cppclass SpatialNCChannelExpansionData "pyqed::su2::SpatialNCChannelExpansion":
+        int64_t rank
+        int64_t copy
+        int64_t row
+        double value
+    cdef cppclass SpatialNCPhysicalExpansionData "pyqed::su2::SpatialNCPhysicalExpansion":
+        int64_t bra
+        int64_t ket
+        int64_t rank
+        int64_t bra_copy
+        int64_t ket_copy
+        int64_t row
+        cpp_complex[double] value
+    cdef cppclass SpatialNCCouplingData "pyqed::su2::SpatialNCCoupling":
+        int64_t left
+        int64_t local
+        int64_t right
+        vector[double] values
+    cdef cppclass SpatialNCReducedTransitionData "pyqed::su2::SpatialNCReducedTransition":
+        int64_t left
+        int64_t right
+        int64_t bra
+        int64_t ket
+        int64_t rank
+        int64_t left_copy
+        int64_t right_copy
+        int64_t bra_copy
+        int64_t ket_copy
+        cpp_complex[double] value
+        uint64_t family_mask
+
+    cdef cppclass SpatialNCSitePlanData "pyqed::su2::SpatialNCSitePlan":
+        int64_t physical_dimension
+        vector[SpatialNCPrimitiveData] primitives
+        vector[SpatialNCTransitionData] transitions
+        vector[SpatialNCReducedTransitionData] reduced_transitions
+    cdef cppclass SpatialNCScheduleData "pyqed::su2::SpatialNCSchedule":
+        vector[int64_t] shell_offsets
+        vector[vector[SpatialNCChannelData]] channels
+        vector[SpatialNCSitePlanData] sites
+        uint64_t integral_revision
+
     cdef cppclass CppSystem "pyqed::su2::System":
         CppSystem(
             const double* h1,
@@ -547,8 +664,16 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             int64_t two_s,
             const int64_t* orb_sym,
             double cutoff,
-            cpp_bool include_half,
+            cpp_bool include_half, cpp_bool onsite_only,
         ) except +
+        void configure_spatial_shells(const vector[int64_t]&) except +
+        void reduce_spatial_normal_complementary(OrbitalGroupCode,
+            const vector[SpatialNCQuantumNumberData]&,
+            const vector[vector[vector[SpatialNCChannelExpansionData]]]&,
+            const vector[vector[vector[SpatialNCPhysicalExpansionData]]]&,
+            const vector[SpatialNCCouplingData]&,
+            const vector[int64_t]&, const vector[int64_t]&) except + nogil
+        const SpatialNCScheduleData& spatial_normal_complementary_schedule() except +
         size_t n_sites() noexcept
         int64_t n_elec() noexcept
         int64_t two_s() noexcept
@@ -604,7 +729,7 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         ) except +
         const CppFamilyData& family(int family_id) except +
 
-    cdef cppclass CppDavidsonResult "pyqed::dmrg::DavidsonResult":
+    cdef cppclass CppDavidsonResult "pyqed::linalg::DavidsonResult":
         cpp_bool accepted
         double energy
         vector[cpp_complex[double]] vector
@@ -617,7 +742,7 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         uint64_t matvec_calls
         uint64_t norm_matvec_calls
 
-    cdef cppclass CppBlockDavidsonResult "pyqed::dmrg::BlockDavidsonResult":
+    cdef cppclass CppBlockDavidsonResult "pyqed::linalg::BlockDavidsonResult":
         cpp_bool accepted
         vector[double] energies
         vector[vector[cpp_complex[double]]] vectors
@@ -740,8 +865,56 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         double rdm1_seconds
         double rdm2_seconds
 
-    cdef cppclass CppMovingEnvironment "pyqed::su2::MovingEnvironment":
+    ctypedef void (*ComplexSVDLapack)(char*, char*, int*, int*, cpp_complex[double]*, int*,
+        double*, cpp_complex[double]*, int*, cpp_complex[double]*, int*,
+        cpp_complex[double]*, int*, double*, int*) noexcept nogil
+    ctypedef void (*ComplexQRLapack)(int*, int*, cpp_complex[double]*, int*, cpp_complex[double]*,
+        cpp_complex[double]*, int*, int*) noexcept nogil
+    ctypedef void (*ComplexGenerateQLapack)(int*, int*, int*, cpp_complex[double]*, int*,
+        cpp_complex[double]*, cpp_complex[double]*, int*, int*) noexcept nogil
+
+    cdef cppclass SectorDecompositionCore "pyqed::su2::SectorDecomposition":
+        SectorDecompositionCore() except +
+        void set_factorization_functions(ComplexSVDLapack, ComplexQRLapack, ComplexGenerateQLapack) noexcept
+        CppBlockSVDResult factorized_blockwise_svd(
+            const cpp_complex[double]* left, size_t n_left, const int64_t* left_offsets,
+            const cpp_complex[double]* right, size_t n_right, const int64_t* right_offsets,
+            const int64_t* rows, const int64_t* bonds, const int64_t* cols,
+            const int64_t* state_weights, size_t n_blocks,
+            double cutoff, int64_t max_bond, const string& max_bond_mode,
+            cpp_bool retain_sector_topology,
+        ) except +
+        CppBlockSVDResult blockwise_svd(
+            const cpp_complex[double]* values,
+            size_t n_values,
+            const int64_t* value_offsets,
+            const int64_t* rows,
+            const int64_t* cols,
+            const int64_t* state_weights,
+            size_t n_blocks,
+            double cutoff,
+            int64_t max_bond,
+            const string& max_bond_mode,
+            cpp_bool retain_sector_topology,
+        ) except +
+
+    cdef cppclass CppMovingEnvironment "pyqed::su2::MovingEnvironment"(SectorDecompositionCore):
         CppMovingEnvironment(const CppSystem* system) except +
+        void install_spatial_nc_boundary(const string&,int64_t,const vector[cpp_complex[double]]&,
+            const vector[int64_t]&,const vector[int64_t]&,const vector[int64_t]&) except +
+        void advance_spatial_nc_boundary(const string&,int64_t,int64_t,int64_t,
+            const vector[vector[int64_t]]&,const vector[double]&,
+            const vector[cpp_complex[double]]&,const vector[int64_t]&,const vector[int64_t]&,
+            const vector[cpp_complex[double]]&,const vector[int64_t]&,const vector[int64_t]&,
+            const vector[int64_t]&,const vector[int64_t]&,const vector[int64_t]&) except + nogil
+        void install_spatial_nc_local_plan(const string&,int64_t,const vector[vector[int64_t]]&,
+            const vector[double]&,const vector[int64_t]&,const vector[int64_t]&) except +
+        void release_spatial_nc_local_plan(const string&) noexcept
+        void spatial_nc_local_matvec(const string&,const cpp_complex[double]*,cpp_complex[double]*,size_t) except + nogil
+        void spatial_nc_local_diagonal(const string&,cpp_complex[double]*,size_t) except + nogil
+        CppDavidsonResult spatial_nc_local_solve(const string&,const vector[int64_t]&,
+            const vector[double]&,const vector[cpp_complex[double]]&,
+            const vector[cpp_complex[double]]&,double) except + nogil
         void set_num_threads(int n_threads) except +
         int num_threads() noexcept
         cpp_bool openmp_available() noexcept
@@ -829,6 +1002,8 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             uint64_t numeric_revision,
             const double* route_coefficients,
             cpp_bool metric_boundary,
+            cpp_bool accumulate_output,
+            cpp_bool finalize_update,
         ) except +
         cpp_bool advance_boundary_complex(
             const string& side,
@@ -1296,6 +1471,7 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             size_t workspace_basis_arrays,
             cpp_bool accept_unconverged,
         ) except +
+        vector[double] active_pair_expectation() except +
         cpp_bool active_bond_complementary_action_ready(
             const string& key,
             size_t dimension,
@@ -1350,6 +1526,13 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             const cpp_complex[double]* input,
             cpp_complex[double]* output,
             size_t dimension,
+        ) except +
+        void factor_route_projected_matmat(
+            const string& key,
+            const cpp_complex[double]* input,
+            cpp_complex[double]* output,
+            size_t dimension,
+            size_t vectors,
         ) except +
         void factor_route_projected_real_matvec(
             const string& key,
@@ -1478,19 +1661,6 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             int restart_dimension,
             cpp_bool accept_unconverged,
         ) except +
-        CppBlockSVDResult blockwise_svd(
-            const cpp_complex[double]* values,
-            size_t n_values,
-            const int64_t* value_offsets,
-            const int64_t* rows,
-            const int64_t* cols,
-            const int64_t* state_weights,
-            size_t n_blocks,
-            double cutoff,
-            int64_t max_bond,
-            const string& max_bond_mode,
-            cpp_bool retain_sector_topology,
-        ) except +
         CppActiveBondSplitResult split_active_bond_solution(
             double cutoff,
             int64_t max_bond,
@@ -1506,7 +1676,7 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
             int64_t n_sites,
         ) except +
         void begin_half_sweep(const string& direction, int64_t n_sites) except +
-        void prepare_owned_half_sweep() except +
+        void prepare_owned_half_sweep(int64_t target_bond) except +
         int owned_half_sweep_readiness_code() noexcept
         cpp_bool owned_half_sweep_ready() noexcept
         vector[CppOwnedHalfSweepBondResult] execute_owned_half_sweep(
@@ -1580,6 +1750,8 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         uint64_t boundary_update_topology_builds() noexcept
         uint64_t boundary_update_calls() noexcept
         uint64_t boundary_update_routes() noexcept
+        double boundary_prepare_seconds() noexcept
+        uint64_t boundary_recoupling_cache_hits() noexcept
         double boundary_update_seconds() noexcept
         size_t normal_complementary_boundary_action_count() noexcept
         size_t normal_complementary_boundary_action_bytes() noexcept
@@ -1593,6 +1765,12 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         double half_sweep_executor_seconds() noexcept
         uint64_t owned_half_sweep_calls() noexcept
         uint64_t owned_half_sweep_bonds() noexcept
+        double owned_prepare_seconds() noexcept
+        uint64_t boundary_update_parallel_calls() noexcept
+        uint64_t route_prepare_parallel_calls() noexcept
+        double owned_solve_seconds() noexcept
+        double owned_split_seconds() noexcept
+        double owned_environment_seconds() noexcept
         double owned_half_sweep_seconds() noexcept
         uint64_t aborted_half_sweeps() noexcept
         uint64_t bond_steps() noexcept
@@ -1656,6 +1834,10 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         uint64_t complementary_execution_graph_hits() noexcept
         size_t contextual_route_plan_count() noexcept
         size_t contextual_route_plan_bytes() noexcept
+        size_t preparation_cache_bytes() noexcept
+        size_t boundary_update_workspace_bytes() noexcept
+        uint64_t boundary_update_product_cache_hits() noexcept
+        size_t peak_boundary_product_cache_bytes() noexcept
         size_t contextual_route_index_bytes() noexcept
         size_t contextual_route_core_value_bytes() noexcept
         size_t contextual_compiled_schedule_bytes() noexcept
@@ -1689,6 +1871,8 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         double raw_batch_right_prepare_seconds() noexcept
         double raw_batch_fallback_prepare_seconds() noexcept
         double raw_channel_first_stage_seconds() noexcept
+        uint64_t channel_workspace_builds() noexcept
+        uint64_t channel_workspace_reuses() noexcept
         double raw_wave_batch_seconds() noexcept
         double raw_shared_left_output_seconds() noexcept
         double raw_grouped_output_seconds() noexcept
@@ -1759,6 +1943,12 @@ cdef extern from "su2_dmrg_engine.hpp" namespace "pyqed::su2":
         size_t peak_raw_output_fusion_workspace_bytes() noexcept
         uint64_t raw_output_fusion_gemm_calls() noexcept
         uint64_t raw_output_fusion_copied_elements() noexcept
+        size_t peak_output_panel_cache_bytes() noexcept
+        size_t peak_operator_panel_cache_bytes() noexcept
+        uint64_t operator_panel_cache_hits() noexcept
+        uint64_t direct_product_cache_hits() noexcept
+        size_t peak_direct_product_cache_bytes() noexcept
+        uint64_t output_schedule_reuses() noexcept
         size_t peak_persistent_output_batch_count() noexcept
         size_t peak_persistent_output_task_count() noexcept
         size_t peak_persistent_output_group_count() noexcept
@@ -1931,11 +2121,212 @@ cdef class _SU2ComplexBoundaryBuffer:
             self._handle = NULL
 
 
+
+cdef object _sector_svd(
+    SectorDecompositionCore* engine,
+    object matrices,
+    object state_weights,
+    double cutoff=1.0e-10,
+    object max_bond=None,
+    object max_bond_mode="reduced",
+    bint retain_sector_topology=False,
+    object right_factors=None,
+):
+    """Split/truncate reduced sectors; optional site factors avoid their pair product."""
+
+    cdef list packed_matrices = []
+    cdef list packed_right = []
+    cdef cnp.ndarray[cnp.complex128_t, ndim=1, mode="c"] right_input
+    cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] right_offsets, final_cols, bonds
+    cdef object value
+    cdef cnp.ndarray matrix
+    cdef Py_ssize_t n_blocks
+    cdef Py_ssize_t block
+    cdef Py_ssize_t cursor = 0
+    cdef Py_ssize_t size
+    cdef Py_ssize_t rank
+    cdef cnp.ndarray[cnp.complex128_t, ndim=1, mode="c"] packed_values
+    cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] offsets
+    cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] rows
+    cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] cols
+    cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] weights
+    cdef int64_t max_bond_value
+    cdef string mode = str(max_bond_mode).encode()
+    cdef CppBlockSVDResult result
+    cdef cnp.ndarray[cnp.complex128_t, ndim=1, mode="c"] left_values
+    cdef cnp.ndarray[cnp.double_t, ndim=1, mode="c"] singular_values
+    cdef cnp.ndarray[cnp.complex128_t, ndim=1, mode="c"] right_values
+    cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] kept_indices
+    cdef list left = []
+    cdef list singular = []
+    cdef list right = []
+    cdef list kept = []
+    cdef Py_ssize_t begin
+    cdef Py_ssize_t end
+
+    # SciPy exposes its compiled LAPACK ABI on macOS, Linux, and Windows.
+    engine.set_factorization_functions(&_factor_svd, &_factor_qr, &_factor_q)
+    for value in matrices:
+        matrix = np.ascontiguousarray(value, dtype=np.complex128)
+        if matrix.ndim != 2 or matrix.shape[0] <= 0 or matrix.shape[1] <= 0:
+            raise ValueError("blockwise_svd expects nonempty rank-2 matrices.")
+        packed_matrices.append(matrix)
+    n_blocks = len(packed_matrices)
+    if n_blocks == 0:
+        raise ValueError("blockwise_svd requires at least one matrix.")
+    weights = np.ascontiguousarray(state_weights, dtype=np.int64).reshape(-1)
+    if weights.size != n_blocks or np.any(weights <= 0):
+        raise ValueError("state_weights must contain one positive value per block.")
+    rows = np.empty(n_blocks, dtype=np.int64)
+    cols = np.empty(n_blocks, dtype=np.int64)
+    offsets = np.empty(n_blocks + 1, dtype=np.int64)
+    offsets[0] = 0
+    for block in range(n_blocks):
+        matrix = packed_matrices[block]
+        rows[block] = matrix.shape[0]
+        cols[block] = matrix.shape[1]
+        cursor += matrix.size
+        offsets[block + 1] = cursor
+    packed_values = np.empty(cursor, dtype=np.complex128)
+    cursor = 0
+    for block in range(n_blocks):
+        matrix = packed_matrices[block]
+        size = matrix.size
+        memcpy(
+            <void*>(<cnp.complex128_t*>cnp.PyArray_DATA(packed_values) + cursor),
+            <const void*>cnp.PyArray_DATA(matrix),
+            size * sizeof(cpp_complex[double]),
+        )
+        cursor += size
+    max_bond_value = -1 if max_bond is None else int(max_bond)
+    if right_factors is None:
+        result = engine.blockwise_svd(
+            <const cpp_complex[double]*>cnp.PyArray_DATA(packed_values),
+            <size_t>packed_values.size,
+            <const int64_t*>cnp.PyArray_DATA(offsets),
+            <const int64_t*>cnp.PyArray_DATA(rows),
+            <const int64_t*>cnp.PyArray_DATA(cols),
+            <const int64_t*>cnp.PyArray_DATA(weights),
+            <size_t>n_blocks,
+            cutoff,
+            max_bond_value,
+            mode,
+            <cpp_bool>retain_sector_topology,
+        )
+    else:
+        if len(right_factors) != n_blocks:
+            raise ValueError('Site factor counts do not match')
+        right_offsets = np.zeros(n_blocks + 1, dtype=np.int64)
+        final_cols = np.empty(n_blocks, dtype=np.int64)
+        bonds = cols.copy()
+        for block in range(n_blocks):
+            matrix = np.ascontiguousarray(right_factors[block], dtype=np.complex128)
+            if matrix.ndim != 2 or matrix.shape[0] != bonds[block] or matrix.shape[1] <= 0:
+                raise ValueError('Invalid right site factor dimensions')
+            packed_right.append(matrix)
+            final_cols[block] = matrix.shape[1]
+            right_offsets[block + 1] = right_offsets[block] + matrix.size
+        right_input = np.concatenate([value.ravel() for value in packed_right])
+        result = engine.factorized_blockwise_svd(
+            <const cpp_complex[double]*>cnp.PyArray_DATA(packed_values),
+            <size_t>packed_values.size, <const int64_t*>cnp.PyArray_DATA(offsets),
+            <const cpp_complex[double]*>cnp.PyArray_DATA(right_input),
+            <size_t>right_input.size, <const int64_t*>cnp.PyArray_DATA(right_offsets),
+            <const int64_t*>cnp.PyArray_DATA(rows),
+            <const int64_t*>cnp.PyArray_DATA(bonds),
+            <const int64_t*>cnp.PyArray_DATA(final_cols),
+            <const int64_t*>cnp.PyArray_DATA(weights), <size_t>n_blocks,
+            cutoff, max_bond_value, mode, <cpp_bool>retain_sector_topology)
+        cols = final_cols
+    left_values = np.empty(result.left_values.size(), dtype=np.complex128)
+    singular_values = np.empty(result.singular_values.size(), dtype=np.float64)
+    right_values = np.empty(result.right_values.size(), dtype=np.complex128)
+    kept_indices = np.empty(result.kept_indices.size(), dtype=np.int64)
+    if result.left_values.size():
+        memcpy(
+            <void*>cnp.PyArray_DATA(left_values),
+            <const void*>result.left_values.data(),
+            result.left_values.size() * sizeof(cpp_complex[double]),
+        )
+    if result.singular_values.size():
+        memcpy(
+            <void*>cnp.PyArray_DATA(singular_values),
+            <const void*>result.singular_values.data(),
+            result.singular_values.size() * sizeof(double),
+        )
+    if result.right_values.size():
+        memcpy(
+            <void*>cnp.PyArray_DATA(right_values),
+            <const void*>result.right_values.data(),
+            result.right_values.size() * sizeof(cpp_complex[double]),
+        )
+    if result.kept_indices.size():
+        memcpy(
+            <void*>cnp.PyArray_DATA(kept_indices),
+            <const void*>result.kept_indices.data(),
+            result.kept_indices.size() * sizeof(int64_t),
+        )
+    for block in range(n_blocks):
+        rank = result.singular_offsets[block + 1] - result.singular_offsets[block]
+        begin = result.left_offsets[block]
+        end = result.left_offsets[block + 1]
+        left.append(left_values[begin:end].reshape((rows[block], rank)))
+        begin = result.singular_offsets[block]
+        end = result.singular_offsets[block + 1]
+        singular.append(singular_values[begin:end])
+        begin = result.right_offsets[block]
+        end = result.right_offsets[block + 1]
+        right.append(right_values[begin:end].reshape((rank, cols[block])))
+        begin = result.kept_offsets[block]
+        end = result.kept_offsets[block + 1]
+        kept.append(kept_indices[begin:end])
+    return {
+        "kind": "cpp_su2_blockwise_svd",
+        "left": left,
+        "singular_values": singular,
+        "right": right,
+        "kept_indices": kept,
+        "truncation_error": float(result.truncation_error),
+        "full_squared_norm": float(result.full_squared_norm),
+        "kept_squared_norm": float(result.kept_squared_norm),
+    }
+
+
+cdef class SectorDecomposition:
+    """Reusable compiled QR/SVD/truncation workspace for reduced site factors."""
+    cdef SectorDecompositionCore* _engine
+
+    def __cinit__(self):
+        self._engine = new SectorDecompositionCore()
+
+    def __dealloc__(self):
+        del self._engine
+
+    def blockwise_svd(self, matrices, state_weights, cutoff=1e-10, max_bond=None,
+                      max_bond_mode="reduced", retain_sector_topology=False, right_factors=None):
+        return _sector_svd(self._engine, matrices, state_weights, cutoff, max_bond,
+                           max_bond_mode, retain_sector_topology, right_factors)
+
+
 cdef class SU2MovingEnvironment:
-    """Persistent C++ owner for active integrals and packed SU(2) sweep state."""
+    """Persistent owner for active integrals and packed SU(2) sweep state.
+
+    ``PYQED_SU2_TASKED_OUTPUT=1`` opts into finer contraction tasks with
+    thread-private outputs when they outnumber output-affinity tasks by >2x.
+    This adapts the Tasked scheduling concept in H. Zhai et al., J. Chem.
+    Phys. 159, 234801 (2023), doi:10.1063/5.0180424, and block2's
+    https://github.com/block-hczhai/block2-preview/blob/master/src/core/threading.hpp.
+    It reuses PyQED's reduced contraction graph, not block2's implementation;
+    truncation and local solver tolerances are unchanged. Output reduction
+    can change floating-point summation order. This is experimental and does
+    not inherit block2's performance claims. The default remains output
+    affinity unless private buffers allow more threads; the existing private
+    workspace limit applies in either mode.
+    """
 
     cdef CppSystem* _system
     cdef CppMovingEnvironment* _engine
+    cdef uint64_t spatial_action_serial
     cdef dict _boundary_value_owners
     cdef object _local_operator_owner
     cdef object _factor_route_owners
@@ -1965,7 +2356,8 @@ cdef class SU2MovingEnvironment:
         bint include_half=True,
     ):
         cdef cnp.ndarray[cnp.double_t, ndim=2, mode="c"] h1_arr
-        cdef cnp.ndarray[cnp.double_t, ndim=4, mode="c"] eri_arr
+        cdef cnp.ndarray eri_arr
+        cdef bint onsite_only
         cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] orb_arr
         cdef Py_ssize_t n_sites
 
@@ -1994,7 +2386,10 @@ cdef class SU2MovingEnvironment:
         if h1_arr.shape[0] != h1_arr.shape[1]:
             raise ValueError("h1 must be a square spatial-orbital matrix.")
         n_sites = h1_arr.shape[0]
-        if (
+        onsite_only = eri_arr.ndim == 1
+        if onsite_only and eri_arr.shape[0] != n_sites:
+            raise ValueError("On-site interactions require one value per site.")
+        if not onsite_only and (eri_arr.ndim != 4 or
             eri_arr.shape[0] != n_sites
             or eri_arr.shape[1] != n_sites
             or eri_arr.shape[2] != n_sites
@@ -2016,11 +2411,12 @@ cdef class SU2MovingEnvironment:
             <int64_t>two_s,
             <const int64_t*>cnp.PyArray_DATA(orb_arr),
             cutoff,
-            <cpp_bool>include_half,
+            <cpp_bool>include_half, <cpp_bool>onsite_only,
         )
         self._h1_values = np.asarray(h1_arr).copy()
         self._eri_values = np.asarray(eri_arr).copy()
         self._engine = new CppMovingEnvironment(self._system)
+        self._engine.set_factorization_functions(&_factor_svd, &_factor_qr, &_factor_q)
 
     def __dealloc__(self):
         if self._engine != NULL:
@@ -2366,6 +2762,149 @@ cdef class SU2MovingEnvironment:
             },
         }
 
+    cdef object _spatial_nc_boundary_view(self,string side,int64_t bond):
+        cdef CppComplexBoundaryBufferHandle* handle = self._engine.retain_complex_boundary_buffer(side,bond,False)
+        cdef size_t n = complex_boundary_buffer_size(handle)
+        cdef _SU2ComplexBoundaryBuffer owner = _SU2ComplexBoundaryBuffer.__new__(_SU2ComplexBoundaryBuffer)
+        owner._handle = handle
+        cdef cnp.npy_intp shape[1]
+        shape[0] = n
+        cdef cnp.ndarray result = cnp.PyArray_SimpleNewFromData(1,shape,cnp.NPY_COMPLEX128,
+            <void*>complex_boundary_buffer_data(handle))
+        cnp.set_array_base(result,owner)
+        return result
+
+    def install_spatial_nc_boundary(self,side,long long bond,packed):
+        """Own a multiplicity-only NC boundary in the compiled moving environment."""
+        cdef string side_name = str(side).encode()
+        cdef vector[cpp_complex[double]] values = np.asarray(packed[0],dtype=complex).ravel().tolist()
+        cdef vector[int64_t] offsets = np.asarray(packed[1],dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] shapes = np.asarray(packed[2],dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] labels = np.asarray(packed[3],dtype=np.int64).ravel().tolist()
+        self._engine.install_spatial_nc_boundary(side_name,bond,values,offsets,shapes,labels)
+        return self._spatial_nc_boundary_view(side_name,bond)
+
+    def advance_spatial_nc_boundary(self,side,long long parent,long long child,long long site,
+                                   routes,weights,bra,ket,output):
+        """Execute direct rank-resolved NC environment updates in C++."""
+        cdef string side_name = str(side).encode()
+        cdef vector[vector[int64_t]] route_data = routes
+        cdef vector[double] coefficients = weights
+        cdef vector[cpp_complex[double]] a = np.asarray(bra[0],dtype=complex).ravel().tolist()
+        cdef vector[int64_t] ao = np.asarray(bra[1],dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] ash = np.asarray(bra[2],dtype=np.int64).ravel().tolist()
+        cdef vector[cpp_complex[double]] b = np.asarray(ket[0],dtype=complex).ravel().tolist()
+        cdef vector[int64_t] bo = np.asarray(ket[1],dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] bsh = np.asarray(ket[2],dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] oo = np.asarray(output[0],dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] osh = np.asarray(output[1],dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] labels = np.asarray(output[2],dtype=np.int64).ravel().tolist()
+        with nogil:
+            self._engine.advance_spatial_nc_boundary(side_name,parent,child,site,route_data,
+                coefficients,a,ao,ash,b,bo,bsh,oo,osh,labels)
+        return self._spatial_nc_boundary_view(side_name,child)
+
+    def install_spatial_nc_local(self,long long site,routes,weights,offsets,shapes):
+        """Prepare an owned sparse NC action without building a local Hamiltonian."""
+        self.spatial_action_serial += 1
+        cdef string key = f'spatial_nc:{site}:{self.spatial_action_serial}'.encode()
+        cdef vector[vector[int64_t]] route_data = routes
+        cdef vector[double] coefficients = weights
+        cdef vector[int64_t] off = np.asarray(offsets,dtype=np.int64).ravel().tolist()
+        cdef vector[int64_t] dims = np.asarray(shapes,dtype=np.int64).ravel().tolist()
+        self._engine.install_spatial_nc_local_plan(key,site,route_data,coefficients,off,dims)
+        return SpatialNCLocalAction(self,key.decode(),int(off[off.size()-1]))
+
+    def configure_spatial_shells(self, offsets):
+        """Build direct NC shell schedules in the persistent integral owner."""
+        cdef vector[int64_t] bounds = offsets
+        self._system.configure_spatial_shells(bounds)
+
+    def reduce_spatial_normal_complementary(self,int group,quantum_numbers,channel_maps,physical_maps,cg_maps,finite_dimensions=(),finite_products=()):
+        """Install structural CG maps and reduce the owned NC integral routes."""
+        cdef vector[SpatialNCQuantumNumberData] ranks
+        cdef vector[vector[vector[SpatialNCChannelExpansionData]]] channels
+        cdef vector[vector[vector[SpatialNCPhysicalExpansionData]]] physical
+        cdef vector[int64_t] dimensions = finite_dimensions
+        cdef vector[int64_t] products = finite_products
+        cdef vector[SpatialNCCouplingData] couplings
+        cdef SpatialNCQuantumNumberData q
+        cdef SpatialNCChannelExpansionData c
+        cdef SpatialNCPhysicalExpansionData p
+        cdef SpatialNCCouplingData cg
+        cdef size_t i,j
+        for values in quantum_numbers:
+            if len(values) != 5:
+                raise ValueError('NC rank requires charge, spin, order, reflection, parity.')
+            q.charge,q.two_j,q.orbital.order,q.orbital.reflection,q.orbital.parity = values
+            ranks.push_back(q)
+        channels.resize(len(channel_maps))
+        for i in range(len(channel_maps)):
+            channels[i].resize(len(channel_maps[i]))
+            for j in range(len(channel_maps[i])):
+                for values in channel_maps[i][j]:
+                    c.rank,c.copy,c.row,c.value = values
+                    channels[i][j].push_back(c)
+        physical.resize(len(physical_maps))
+        for i in range(len(physical_maps)):
+            physical[i].resize(len(physical_maps[i]))
+            for j in range(len(physical_maps[i])):
+                for values in physical_maps[i][j]:
+                    p.bra,p.ket,p.rank,p.bra_copy,p.ket_copy,p.row,p.value = values
+                    physical[i][j].push_back(p)
+        for values in cg_maps:
+            cg.left,cg.local,cg.right = values[:3]
+            cg.values = np.asarray(values[3],dtype=float).ravel().tolist()
+            couplings.push_back(cg)
+        with nogil:
+            self._system.reduce_spatial_normal_complementary(<OrbitalGroupCode>group,ranks,channels,physical,couplings,dimensions,products)
+
+    def spatial_nc_rank_plan(self,long long site_index):
+        """Return multiplicity-only NC transitions for one complete shell."""
+        cdef const SpatialNCScheduleData* schedule = &self._system.spatial_normal_complementary_schedule()
+        if site_index < 0 or site_index >= <long long>schedule.sites.size():
+            raise IndexError('NC shell index is out of range.')
+        cdef const SpatialNCSitePlanData* site = &schedule.sites[site_index]
+        cdef size_t i
+        cdef cnp.ndarray[cnp.int64_t,ndim=2] labels = np.empty((site.reduced_transitions.size(),9),dtype=np.int64)
+        cdef cnp.ndarray[cnp.complex128_t,ndim=1] values = np.empty(site.reduced_transitions.size(),dtype=complex)
+        cdef cnp.ndarray[cnp.uint64_t,ndim=1] masks = np.empty(site.reduced_transitions.size(),dtype=np.uint64)
+        cdef SpatialNCReducedTransitionData entry
+        for i in range(site.reduced_transitions.size()):
+            entry = site.reduced_transitions[i]
+            labels[i,0],labels[i,1],labels[i,2],labels[i,3],labels[i,4] = entry.left,entry.right,entry.bra,entry.ket,entry.rank
+            labels[i,5],labels[i,6],labels[i,7],labels[i,8] = entry.left_copy,entry.right_copy,entry.bra_copy,entry.ket_copy
+            values[i] = entry.value.real()+1j*entry.value.imag()
+            masks[i] = entry.family_mask
+        return labels,values,masks
+
+    def spatial_normal_complementary_schedule(self):
+        """Return diagnostic copies of direct shell primitives and NC routes."""
+        cdef const SpatialNCScheduleData* schedule = &self._system.spatial_normal_complementary_schedule()
+        cdef size_t i,j
+        cdef const SpatialNCSitePlanData* site
+        cdef cnp.ndarray[cnp.double_t, ndim=2] values
+        channels = []
+        for i in range(schedule.channels.size()):
+            channels.append([(schedule.channels[i][j].kind,schedule.channels[i][j].first,
+                              schedule.channels[i][j].second) for j in range(schedule.channels[i].size())])
+        sites = []
+        for i in range(schedule.sites.size()):
+            site = &schedule.sites[i]
+            primitives = []
+            for j in range(site.primitives.size()):
+                values = np.empty((site.physical_dimension,site.physical_dimension),dtype=float)
+                memcpy(<void*>cnp.PyArray_DATA(values),<const void*>site.primitives[j].values.data(),site.primitives[j].values.size()*sizeof(double))
+                primitives.append(values)
+            sites.append({'primitives':primitives,
+                          'words':[list(site.primitives[j].word) for j in range(site.primitives.size())],
+                          'parity':[bool(site.primitives[j].right_parity) for j in range(site.primitives.size())],
+                          'transitions':[(site.transitions[j].source,site.transitions[j].target,
+                              site.transitions[j].primitive,site.transitions[j].coefficient,
+                              site.transitions[j].family_mask) for j in range(site.transitions.size())]})
+        return {'offsets':list(schedule.shell_offsets),'channels':channels,'sites':sites,
+                'integral_revision':int(schedule.integral_revision)}
+
     def normal_complementary_primitives(self, long long site):
         """Return a diagnostic copy of the C++-owned local primitive table."""
 
@@ -2661,6 +3200,8 @@ cdef class SU2MovingEnvironment:
         unsigned long long numeric_revision,
         bint metric_boundary=False,
         object route_coefficients=None,
+        bint accumulate_output=False,
+        bint finalize_update=True,
     ):
         """Advance one owned reduced boundary from a packed recursive route batch."""
 
@@ -2784,6 +3325,8 @@ cdef class SU2MovingEnvironment:
             <uint64_t>numeric_revision,
             <const double*>cnp.PyArray_DATA(route_coefficient_arr),
             <cpp_bool>metric_boundary,
+            <cpp_bool>accumulate_output,
+            <cpp_bool>finalize_update,
         )
         if metric_boundary:
             buffer_handle = self._engine.retain_metric_boundary_buffer(
@@ -3245,7 +3788,7 @@ cdef class SU2MovingEnvironment:
         for axis in range(3):
             for index in range(len(leg_sectors[axis])):
                 sector = leg_sectors[axis][index]
-                charge = getattr(sector, "charge", None)
+                charge = getattr(sector, "packed_charge", getattr(sector, "charge", None))
                 irrep = getattr(sector, "irrep", None)
                 two_j = getattr(irrep, "two_j", None)
                 if two_j is None:
@@ -3264,7 +3807,7 @@ cdef class SU2MovingEnvironment:
                 return None
             for axis in range(3):
                 sector = key[axis]
-                charge = getattr(sector, "charge", None)
+                charge = getattr(sector, "packed_charge", getattr(sector, "charge", None))
                 irrep = getattr(sector, "irrep", None)
                 two_j = getattr(irrep, "two_j", None)
                 if two_j is None:
@@ -5471,6 +6014,27 @@ cdef class SU2MovingEnvironment:
         )
         return output_arr
 
+    def factor_route_projected_matmat(self, object key, object vectors):
+        cdef cnp.ndarray input_arr
+        cdef cnp.ndarray output_arr
+        cdef string key_name = str(key).encode()
+        input_arr = np.asfortranarray(vectors, dtype=np.complex128)
+        if input_arr.ndim != 2:
+            raise ValueError("Projected matmat input must be a matrix.")
+        output_arr = np.empty(
+            (input_arr.shape[0], input_arr.shape[1]),
+            dtype=np.complex128,
+            order="F",
+        )
+        self._engine.factor_route_projected_matmat(
+            key_name,
+            <const cpp_complex[double]*>cnp.PyArray_DATA(input_arr),
+            <cpp_complex[double]*>cnp.PyArray_DATA(output_arr),
+            <size_t>input_arr.shape[0],
+            <size_t>input_arr.shape[1],
+        )
+        return output_arr
+
     def factor_route_projected_real_matvec(self, object key, object vector):
         cdef cnp.ndarray[cnp.double_t, ndim=1, mode="c"] input_arr
         cdef cnp.ndarray[cnp.double_t, ndim=1, mode="c"] output_arr
@@ -5992,142 +6556,10 @@ cdef class SU2MovingEnvironment:
             "norm_matvec_calls": int(result.norm_matvec_calls),
         }
 
-    def blockwise_svd(
-        self,
-        object matrices,
-        object state_weights,
-        double cutoff=1.0e-10,
-        object max_bond=None,
-        object max_bond_mode="reduced",
-        bint retain_sector_topology=False,
-    ):
-        """Split all reduced bond sectors and truncate them in one C++ call."""
-
-        cdef list packed_matrices = []
-        cdef object value
-        cdef cnp.ndarray matrix
-        cdef Py_ssize_t n_blocks
-        cdef Py_ssize_t block
-        cdef Py_ssize_t cursor = 0
-        cdef Py_ssize_t size
-        cdef Py_ssize_t rank
-        cdef cnp.ndarray[cnp.complex128_t, ndim=1, mode="c"] packed_values
-        cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] offsets
-        cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] rows
-        cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] cols
-        cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] weights
-        cdef int64_t max_bond_value
-        cdef string mode = str(max_bond_mode).encode()
-        cdef CppBlockSVDResult result
-        cdef cnp.ndarray[cnp.complex128_t, ndim=1, mode="c"] left_values
-        cdef cnp.ndarray[cnp.double_t, ndim=1, mode="c"] singular_values
-        cdef cnp.ndarray[cnp.complex128_t, ndim=1, mode="c"] right_values
-        cdef cnp.ndarray[cnp.int64_t, ndim=1, mode="c"] kept_indices
-        cdef list left = []
-        cdef list singular = []
-        cdef list right = []
-        cdef list kept = []
-        cdef Py_ssize_t begin
-        cdef Py_ssize_t end
-
-        for value in matrices:
-            matrix = np.ascontiguousarray(value, dtype=np.complex128)
-            if matrix.ndim != 2 or matrix.shape[0] <= 0 or matrix.shape[1] <= 0:
-                raise ValueError("blockwise_svd expects nonempty rank-2 matrices.")
-            packed_matrices.append(matrix)
-        n_blocks = len(packed_matrices)
-        if n_blocks == 0:
-            raise ValueError("blockwise_svd requires at least one matrix.")
-        weights = np.ascontiguousarray(state_weights, dtype=np.int64).reshape(-1)
-        if weights.size != n_blocks or np.any(weights <= 0):
-            raise ValueError("state_weights must contain one positive value per block.")
-        rows = np.empty(n_blocks, dtype=np.int64)
-        cols = np.empty(n_blocks, dtype=np.int64)
-        offsets = np.empty(n_blocks + 1, dtype=np.int64)
-        offsets[0] = 0
-        for block in range(n_blocks):
-            matrix = packed_matrices[block]
-            rows[block] = matrix.shape[0]
-            cols[block] = matrix.shape[1]
-            cursor += matrix.size
-            offsets[block + 1] = cursor
-        packed_values = np.empty(cursor, dtype=np.complex128)
-        cursor = 0
-        for block in range(n_blocks):
-            matrix = packed_matrices[block]
-            size = matrix.size
-            memcpy(
-                <void*>(<cnp.complex128_t*>cnp.PyArray_DATA(packed_values) + cursor),
-                <const void*>cnp.PyArray_DATA(matrix),
-                size * sizeof(cpp_complex[double]),
-            )
-            cursor += size
-        max_bond_value = -1 if max_bond is None else int(max_bond)
-        result = self._engine.blockwise_svd(
-            <const cpp_complex[double]*>cnp.PyArray_DATA(packed_values),
-            <size_t>packed_values.size,
-            <const int64_t*>cnp.PyArray_DATA(offsets),
-            <const int64_t*>cnp.PyArray_DATA(rows),
-            <const int64_t*>cnp.PyArray_DATA(cols),
-            <const int64_t*>cnp.PyArray_DATA(weights),
-            <size_t>n_blocks,
-            cutoff,
-            max_bond_value,
-            mode,
-            <cpp_bool>retain_sector_topology,
-        )
-        left_values = np.empty(result.left_values.size(), dtype=np.complex128)
-        singular_values = np.empty(result.singular_values.size(), dtype=np.float64)
-        right_values = np.empty(result.right_values.size(), dtype=np.complex128)
-        kept_indices = np.empty(result.kept_indices.size(), dtype=np.int64)
-        if result.left_values.size():
-            memcpy(
-                <void*>cnp.PyArray_DATA(left_values),
-                <const void*>result.left_values.data(),
-                result.left_values.size() * sizeof(cpp_complex[double]),
-            )
-        if result.singular_values.size():
-            memcpy(
-                <void*>cnp.PyArray_DATA(singular_values),
-                <const void*>result.singular_values.data(),
-                result.singular_values.size() * sizeof(double),
-            )
-        if result.right_values.size():
-            memcpy(
-                <void*>cnp.PyArray_DATA(right_values),
-                <const void*>result.right_values.data(),
-                result.right_values.size() * sizeof(cpp_complex[double]),
-            )
-        if result.kept_indices.size():
-            memcpy(
-                <void*>cnp.PyArray_DATA(kept_indices),
-                <const void*>result.kept_indices.data(),
-                result.kept_indices.size() * sizeof(int64_t),
-            )
-        for block in range(n_blocks):
-            rank = min(rows[block], cols[block])
-            begin = result.left_offsets[block]
-            end = result.left_offsets[block + 1]
-            left.append(left_values[begin:end].reshape((rows[block], rank)))
-            begin = result.singular_offsets[block]
-            end = result.singular_offsets[block + 1]
-            singular.append(singular_values[begin:end])
-            begin = result.right_offsets[block]
-            end = result.right_offsets[block + 1]
-            right.append(right_values[begin:end].reshape((rank, cols[block])))
-            begin = result.kept_offsets[block]
-            end = result.kept_offsets[block + 1]
-            kept.append(kept_indices[begin:end])
-        return {
-            "kind": "cpp_su2_blockwise_svd",
-            "left": left,
-            "singular_values": singular,
-            "right": right,
-            "kept_indices": kept,
-            "truncation_error": float(result.truncation_error),
-            "full_squared_norm": float(result.full_squared_norm),
-            "kept_squared_norm": float(result.kept_squared_norm),
-        }
+    def blockwise_svd(self, matrices, state_weights, cutoff=1e-10, max_bond=None,
+                      max_bond_mode="reduced", retain_sector_topology=False, right_factors=None):
+        return _sector_svd(self._engine, matrices, state_weights, cutoff, max_bond,
+                           max_bond_mode, retain_sector_topology, right_factors)
 
     def active_bond_solution_ready(self):
         return bool(self._engine.active_bond_solution_ready())
@@ -6307,7 +6739,18 @@ cdef class SU2MovingEnvironment:
     def prepare_owned_half_sweep(self):
         """Build any missing fixed-side reduced boundaries in C++."""
 
-        self._engine.prepare_owned_half_sweep()
+        self._engine.prepare_owned_half_sweep(-1)
+
+    def prepare_infinite_system_bond(self, long long bond):
+        """Build only the two frozen block environments and activate their center."""
+        self._engine.begin_half_sweep(b"lr", <int64_t>self._system.n_sites())
+        self._engine.prepare_owned_half_sweep(<int64_t>bond)
+        self._engine.begin_bond(<int64_t>bond)
+
+    def active_pair_expectation(self):
+        """Evaluate the current truncated pair with its cached reduced H and N."""
+        cdef vector[double] result = self._engine.active_pair_expectation()
+        return float(result[0]), float(result[1])
 
     def owned_half_sweep_ready(self):
         """Return whether C++ owns current site and boundary topology."""
@@ -6756,6 +7199,10 @@ cdef class SU2MovingEnvironment:
             "contextual_route_plan_shape_refreshes": int(
                 self._engine.contextual_route_plan_shape_refreshes()
             ),
+            "preparation_cache_bytes": int(self._engine.preparation_cache_bytes()),
+            "boundary_update_workspace_bytes": int(self._engine.boundary_update_workspace_bytes()),
+            "boundary_update_product_cache_hits": int(self._engine.boundary_update_product_cache_hits()),
+            "peak_boundary_product_cache_bytes": int(self._engine.peak_boundary_product_cache_bytes()),
             "decomposed_action_plan_builds": int(
                 self._engine.decomposed_action_plan_builds()
             ),
@@ -6876,6 +7323,8 @@ cdef class SU2MovingEnvironment:
             "raw_batch_fallback_prepare_seconds": float(
                 self._engine.raw_batch_fallback_prepare_seconds()
             ),
+            "channel_workspace_builds": int(self._engine.channel_workspace_builds()),
+            "channel_workspace_reuses": int(self._engine.channel_workspace_reuses()),
             "raw_channel_first_stage_seconds": float(
                 self._engine.raw_channel_first_stage_seconds()
             ),
@@ -7195,6 +7644,12 @@ cdef class SU2MovingEnvironment:
             "raw_output_fusion_copied_elements": int(
                 self._engine.raw_output_fusion_copied_elements()
             ),
+            "peak_output_panel_cache_bytes": int(self._engine.peak_output_panel_cache_bytes()),
+            "peak_operator_panel_cache_bytes": int(self._engine.peak_operator_panel_cache_bytes()),
+            "operator_panel_cache_hits": int(self._engine.operator_panel_cache_hits()),
+            "direct_product_cache_hits": int(self._engine.direct_product_cache_hits()),
+            "peak_direct_product_cache_bytes": int(self._engine.peak_direct_product_cache_bytes()),
+            "output_schedule_reuses": int(self._engine.output_schedule_reuses()),
             "peak_persistent_output_batch_count": int(
                 self._engine.peak_persistent_output_batch_count()
             ),
@@ -7501,6 +7956,8 @@ cdef class SU2MovingEnvironment:
             "boundary_update_routes": int(
                 self._engine.boundary_update_routes()
             ),
+            "boundary_prepare_seconds": float(self._engine.boundary_prepare_seconds()),
+            "boundary_recoupling_cache_hits": int(self._engine.boundary_recoupling_cache_hits()),
             "boundary_update_seconds": float(
                 self._engine.boundary_update_seconds()
             ),
@@ -7538,6 +7995,12 @@ cdef class SU2MovingEnvironment:
             "owned_half_sweep_bonds": int(
                 self._engine.owned_half_sweep_bonds()
             ),
+            "owned_prepare_seconds": self._engine.owned_prepare_seconds(),
+            "boundary_update_parallel_calls": self._engine.boundary_update_parallel_calls(),
+            "route_prepare_parallel_calls": self._engine.route_prepare_parallel_calls(),
+            "owned_solve_seconds": self._engine.owned_solve_seconds(),
+            "owned_split_seconds": self._engine.owned_split_seconds(),
+            "owned_environment_seconds": self._engine.owned_environment_seconds(),
             "owned_half_sweep_seconds": float(
                 self._engine.owned_half_sweep_seconds()
             ),
@@ -9979,3 +10442,606 @@ def diagonal_packed_qchem_factor_routes(
                         pos = offset + (((k * B + b) * C + c) * R + r)
                         result[pos] += acc
     return result
+
+
+def accumulate_parameter_routes(
+    cnp.complex128_t[:, ::1] output,
+    const double[:, :, ::1] left,
+    const double[:, :, ::1] right,
+    const double[:, ::1] weights,
+    const double[::1] metric_weights,
+    const cnp.int64_t[:, ::1] bra,
+    const cnp.int64_t[:, ::1] ket,
+    cnp.complex128_t[:, ::1] correction=None,
+):
+    """Accumulate a real scalar-physical reduced term into tied coordinates.
+
+    Route rows contain parameter, left-multiplicity and right-multiplicity
+    indices. Component and route order match the tiled NumPy contraction.
+    An optional persistent correction array compensates accumulation across
+    routes and calls; it does not change component products or their precision.
+    """
+    cdef Py_ssize_t u, v, x, y
+    cdef double value
+    cdef cnp.complex128_t adjusted, updated
+    if (output is None or left is None or right is None or weights is None
+            or metric_weights is None or bra is None or ket is None):
+        raise ValueError('Parameter contraction arrays cannot be None')
+    if (left.shape[0] != weights.shape[0] or right.shape[0] != weights.shape[1]
+            or metric_weights.shape[0] != weights.shape[1]
+            or bra.shape[1] != 3 or ket.shape[1] != 3):
+        raise ValueError('Incompatible parameter contraction shapes')
+    if correction is not None and (correction.shape[0] != output.shape[0]
+                                   or correction.shape[1] != output.shape[1]):
+        raise ValueError('Incompatible parameter correction shape')
+    for u in range(bra.shape[0]):
+        if (bra[u, 0] < 0 or bra[u, 0] >= output.shape[0]
+                or bra[u, 1] < 0 or bra[u, 1] >= left.shape[1]
+                or bra[u, 2] < 0 or bra[u, 2] >= right.shape[1]):
+            raise ValueError('Bra parameter route is out of bounds')
+    for v in range(ket.shape[0]):
+        if (ket[v, 0] < 0 or ket[v, 0] >= output.shape[1]
+                or ket[v, 1] < 0 or ket[v, 1] >= left.shape[2]
+                or ket[v, 2] < 0 or ket[v, 2] >= right.shape[2]):
+            raise ValueError('Ket parameter route is out of bounds')
+    with nogil:
+        for u in range(bra.shape[0]):
+            for v in range(ket.shape[0]):
+                value = 0.0
+                for x in range(weights.shape[0]):
+                    for y in range(weights.shape[1]):
+                        value += (left[x, bra[u, 1], ket[v, 1]]
+                                  * right[y, bra[u, 2], ket[v, 2]]
+                                  * weights[x, y] * metric_weights[y])
+                if correction is None:
+                    output[bra[u, 0], ket[v, 0]] += value
+                else:
+                    adjusted = value-correction[bra[u, 0], ket[v, 0]]
+                    updated = output[bra[u, 0], ket[v, 0]]+adjusted
+                    correction[bra[u, 0], ket[v, 0]] = (updated-output[bra[u, 0], ket[v, 0]])-adjusted
+                    output[bra[u, 0], ket[v, 0]] = updated
+
+
+cdef struct _MultipletFactorRoute:
+    const cnp.complex128_t* factor
+    const cnp.complex128_t* matrix
+    Py_ssize_t offset, A, B, Y, P, Q, C
+    cnp.complex128_t weight
+
+
+cdef struct _MultipletInputBatch:
+    const cnp.complex128_t* right
+    const cnp.complex128_t* matrix
+    Py_ssize_t offset, BQ, C, Y, D, begin, end
+
+
+cdef class MultipletLocalAction:
+    """Owned reduced factors for product-irrep local assembly and application.
+
+    Routes contain (output offset, input offset, left, operator, right,
+    structural weight). Factors have multiplicity axes only. Small routes
+    share a call-local scratch buffer, so concurrent calls remain independent.
+    ``storage_bytes`` bounds owned factors independently of the 64 MiB
+    action scratch limit.
+    Routes sharing an input block and right factor reuse its contraction.
+    Small and BLAS batches use bounded private worker buffers. Factor tensors
+    and BLAS matrices are views of one owned allocation per unique factor. ``batched=False`` retains the route-wise reference.
+    Reuses the
+    rank-coupled SU(2) factorization with the product-group structural weights.
+    """
+    cdef list entries
+    cdef list matrix_entries
+    cdef Py_ssize_t count
+    cdef Py_ssize_t owned_bytes
+    cdef Py_ssize_t scratch_elements
+    cdef vector[_MultipletFactorRoute] factor_routes
+    cdef vector[_MultipletInputBatch] input_batches
+    cdef vector[_MultipletInputBatch] left_batches
+    cdef vector[_MultipletInputBatch] large_batches
+    cdef Py_ssize_t large_min_scratch
+    cdef Py_ssize_t large_scratch_elements
+    cdef list matrix_indices
+    cdef bint batched
+    cdef int n_threads
+    cdef public bint schedule_reused
+
+    def __init__(self, Py_ssize_t count, routes, *, batched=True,
+                 Py_ssize_t storage_bytes=64*1024**2, int n_threads=1, contraction_order='auto', schedule_cache=None):
+        cdef object ao, bo, left, op, right, weight, factor, key
+        cdef dict factors = {}
+        cdef dict packed = {}
+        cdef dict right_factors = {}
+        cdef dict right_matrices = {}
+        cdef object right_matrix
+        cdef Py_ssize_t A,B,Y,P,Q,C,D,work,packed_elements=0
+        cdef Py_ssize_t elements = 0, size
+        cdef Py_ssize_t index
+        cdef dict batches = {}
+        cdef double right_cost, left_cost
+        cdef bint use_left
+        cdef object signature = None, batch_groups, choices, labels
+        cdef Py_ssize_t batch_index
+        cdef object indices
+        cdef _MultipletFactorRoute route
+        cdef _MultipletInputBatch batch
+        if contraction_order not in ('auto','left','right'):
+            raise ValueError('Expected auto, left, or right contraction_order')
+        if count < 1:
+            raise ValueError('Local dimension must be positive')
+        if storage_bytes < 1:
+            raise ValueError('storage_bytes must be positive')
+        if n_threads < 1:
+            raise ValueError('n_threads must be positive')
+        self.schedule_reused = False
+        self.n_threads = n_threads
+        self.count = count
+        self.owned_bytes = 0
+        self.scratch_elements = 0
+        self.entries = []
+        self.matrix_entries = []
+        self.matrix_indices = []
+        self.large_scratch_elements = 0
+        self.large_min_scratch = 0
+        self.batched = bool(batched)
+        for ao,bo,left,op,right,weight in routes:
+            left = np.asarray(left)
+            op = np.asarray(op)
+            right = np.asarray(right)
+            if left.ndim != 3 or op.ndim != 4 or right.ndim != 3:
+                raise ValueError('Local route requires rank 3/4/3 arrays')
+            if left.shape[1] != op.shape[0] or right.shape[1] != op.shape[1]:
+                raise ValueError('Incompatible operator multiplicities')
+            if (ao < 0 or bo < 0 or ao+left.shape[0]*op.shape[2]*right.shape[0] > count
+                    or bo+left.shape[2]*op.shape[3]*right.shape[2] > count):
+                raise ValueError('Local route exceeds parameter layout')
+            if left.shape[2]*op.shape[3]*right.shape[0]*op.shape[1]*16 > 64*1024**2:
+                raise MemoryError('Reduced action workspace exceeds 64 MiB')
+            key = (id(left),id(op))
+            if key not in factors:
+                size = left.shape[0]*left.shape[2]*op.shape[1]*op.shape[2]*op.shape[3]
+                elements += size
+                if (elements+packed_elements)*16 > storage_bytes:
+                    raise MemoryError('Reduced factor storage exceeds storage_bytes')
+                factor = _factorize_rank_coupled_left_complex(left.transpose(1,0,2),op)
+                A,B,Y,P,Q = factor.shape
+                # One APBQY allocation; the logical ABYPQ tensor is a view.
+                factor = np.ascontiguousarray(factor.transpose(0,3,1,4,2)).transpose(0,2,4,1,3)
+                factors[key] = (left,op,factor)
+            if id(right) not in right_factors:
+                size = right.size
+                packed_elements += size
+                if (elements+packed_elements)*16 > storage_bytes:
+                    raise MemoryError('Reduced factor storage exceeds storage_bytes')
+                right_factors[id(right)] = (right,np.array(right,dtype=np.complex128,order='C',copy=True))
+            self.entries.append((int(ao),int(bo),factors[key][2],
+                right_factors[id(right)][1],complex(weight)))
+            factor = factors[key][2]
+            A,B,Y,P,Q = factor.shape
+            C,D = right.shape[0],right.shape[2]
+            work = B*Q*C*Y*D + A*P*C*B*Q*Y
+            if work > 32768:
+                if key not in packed:
+                    packed[key] = factor.transpose(0,3,1,4,2).reshape(A*P,B*Q*Y)
+                if id(right) not in right_matrices:
+                    right_matrices[id(right)] = right_factors[id(right)][1].reshape(C*Y,D).T
+                right_matrix = right_matrices[id(right)]
+                self.matrix_entries.append((packed[key],right_matrix))
+            else:
+                self.matrix_entries.append(None)
+                self.scratch_elements = max(self.scratch_elements, B*Q*C*Y)
+        self.owned_bytes = (elements+packed_elements)*16
+        if self.batched:
+            if schedule_cache is not None and len(self.entries)*160 <= 16*1024**2:
+                labels = {}
+                signature = np.empty((len(self.entries),10),dtype=np.int64)
+                for index,(ao,bo,factor,right,weight) in enumerate(self.entries):
+                    label = labels.setdefault(id(right),len(labels))
+                    signature[index] = (ao,bo,*factor.shape,right.shape[0],right.shape[2],label)
+                self.schedule_reused = (schedule_cache.get('order') == contraction_order
+                    and np.array_equal(schedule_cache.get('signature'),signature))
+            if self.schedule_reused:
+                batch_groups = schedule_cache['groups']
+                choices = schedule_cache['choices']
+                self.matrix_indices = list(schedule_cache['fallback'])
+            else:
+                for index, (ao,bo,factor,right,weight) in enumerate(self.entries):
+                    if (self.matrix_entries[index] is not None and
+                            factor.shape[1]*factor.shape[4]*right.shape[1]*16 > 32*1024**2):
+                        self.matrix_indices.append(index)
+                        continue
+                    key = (self.matrix_entries[index] is not None,bo,id(right),
+                           factor.shape[1]*factor.shape[4])
+                    batches.setdefault(key,[]).append(index)
+                batch_groups = tuple(tuple(v) for v in batches.values())
+                choices = []
+            for batch_index,indices in enumerate(batch_groups):
+                index = indices[0]
+                ao,bo,factor,right,weight = self.entries[index]
+                batch.right = <const cnp.complex128_t*>cnp.PyArray_DATA(right)
+                batch.matrix = NULL
+                if self.matrix_entries[index] is not None:
+                    right_matrix = self.matrix_entries[index][1]
+                    batch.matrix = <const cnp.complex128_t*>cnp.PyArray_DATA(right_matrix)
+                batch.offset, batch.BQ = bo, factor.shape[1]*factor.shape[4]
+                batch.C, batch.Y, batch.D = right.shape[0],right.shape[1],right.shape[2]
+                batch.begin = self.factor_routes.size()
+                for index in indices:
+                    ao,bo,factor,right,weight = self.entries[index]
+                    route.factor = <const cnp.complex128_t*>cnp.PyArray_DATA(factor)
+                    route.matrix = NULL
+                    if self.matrix_entries[index] is not None:
+                        right_matrix = self.matrix_entries[index][0]
+                        route.matrix = <const cnp.complex128_t*>cnp.PyArray_DATA(right_matrix)
+                    route.offset, route.weight = ao,weight
+                    route.A,route.B,route.Y,route.P,route.Q = factor.shape
+                    route.C = right.shape[0]
+                    self.factor_routes.push_back(route)
+                batch.end = self.factor_routes.size()
+                if self.schedule_reused:
+                    use_left = choices[batch_index]
+                else:
+                    right_cost = batch.BQ*batch.C*batch.Y*batch.D
+                    left_cost = 0
+                    for index in indices:
+                        ao,bo,factor,right,weight = self.entries[index]
+                        A,P = factor.shape[0],factor.shape[3]
+                        right_cost += A*P*batch.C*batch.BQ*batch.Y
+                        left_cost += A*P*batch.Y*batch.D*(batch.BQ+batch.C)
+                    use_left = (contraction_order == 'left' or
+                        (contraction_order == 'auto' and left_cost < .8*right_cost))
+                    choices.append(bool(use_left))
+                if use_left and batch.Y*batch.D*16 <= 32*1024**2:
+                    self.left_batches.push_back(batch)
+                    size = batch.Y*batch.D
+                    self.large_min_scratch = max(self.large_min_scratch,size)
+                    for index in indices:
+                        factor = self.entries[index][2]
+                        self.large_scratch_elements = max(self.large_scratch_elements,
+                            min(factor.shape[0]*factor.shape[3],(32*1024**2//16)//size)*size)
+                elif batch.matrix == NULL:
+                    self.input_batches.push_back(batch)
+                else:
+                    self.large_batches.push_back(batch)
+                    size = batch.BQ*batch.Y
+                    self.large_min_scratch = max(self.large_min_scratch,size)
+                    self.large_scratch_elements = max(self.large_scratch_elements,
+                        min(batch.C,(32*1024**2//16)//size)*size)
+
+            if schedule_cache is not None and not self.schedule_reused:
+                schedule_cache.clear()
+                if signature is not None:
+                    schedule_cache.update(signature=signature,order=contraction_order,
+                        groups=batch_groups,choices=tuple(choices),fallback=tuple(self.matrix_indices))
+
+    @property
+    def resident_bytes(self):
+        return self.owned_bytes
+
+    @property
+    def contraction_batches(self):
+        return self.input_batches.size()+self.large_batches.size()+self.left_batches.size()+len(self.matrix_indices)
+
+    cdef void _apply_batches(self, const cnp.complex128_t[::1] v,
+                            cnp.complex128_t[::1] out,
+                            cnp.complex128_t[::1] tmp, Py_ssize_t worker=0,
+                            Py_ssize_t workers=1) noexcept nogil:
+        cdef Py_ssize_t i,j,bq,a,p,c,y,d,b,q
+        cdef _MultipletInputBatch batch
+        cdef _MultipletFactorRoute route
+        cdef cnp.complex128_t value
+        for i in range(self.input_batches.size()):
+            if i % workers != worker:
+                continue
+            batch = self.input_batches[i]
+            for bq in range(batch.BQ):
+                for c in range(batch.C):
+                    for y in range(batch.Y):
+                        value = 0
+                        for d in range(batch.D):
+                            value += v[batch.offset+bq*batch.D+d]*batch.right[(c*batch.Y+y)*batch.D+d]
+                        tmp[(bq*batch.C+c)*batch.Y+y] = value
+            for j in range(batch.begin,batch.end):
+                route = self.factor_routes[j]
+                for a in range(route.A):
+                    for p in range(route.P):
+                        for c in range(route.C):
+                            value = 0
+                            for b in range(route.B):
+                                for q in range(route.Q):
+                                    for y in range(route.Y):
+                                        value += route.factor[((((a*route.P+p)*route.B+b)*route.Q+q)*route.Y+y)]*tmp[((b*route.Q+q)*route.C+c)*route.Y+y]
+                            out[route.offset+(a*route.P+p)*route.C+c] += route.weight*value
+
+    cdef void _apply_large_batches(self, const cnp.complex128_t[::1] v,
+                                  cnp.complex128_t[::1] out,
+                                  cnp.complex128_t[::1] tmp,
+                                  cnp.complex128_t[::1] ordered, Py_ssize_t worker=0,
+                                  Py_ssize_t workers=1) noexcept nogil:
+        cdef Py_ssize_t i,j,start,bq,c,y,columns
+        cdef _MultipletInputBatch batch
+        cdef _MultipletFactorRoute route
+        cdef int m,n,k,lda,ldb,ldc
+        cdef double complex one=1,zero=0,weight
+        cdef char no_transpose = 'N', transpose = 'T'
+        for i in range(self.large_batches.size()):
+            if i % workers != worker:
+                continue
+            batch = self.large_batches[i]
+            columns = min(batch.C,tmp.shape[0]//(batch.BQ*batch.Y))
+            start = 0
+            while start < batch.C:
+                m,n,k = min(columns,batch.C-start)*batch.Y,batch.BQ,batch.D
+                lda,ldb,ldc = batch.D,batch.D,m
+                zgemm(&transpose,&no_transpose,&m,&n,&k,&one,
+                    <double complex*>(batch.right+start*batch.Y*batch.D),&lda,
+                    <double complex*>(&v[batch.offset]),&ldb,&zero,
+                    <double complex*>(&tmp[0]),&ldc)
+                m = min(columns,batch.C-start)
+                for bq in range(batch.BQ):
+                    for c in range(m):
+                        for y in range(batch.Y):
+                            ordered[(bq*batch.Y+y)*m+c] = tmp[(bq*m+c)*batch.Y+y]
+                for j in range(batch.begin,batch.end):
+                    route = self.factor_routes[j]
+                    n,k = route.A*route.P,batch.BQ*batch.Y
+                    lda,ldb,ldc = m,k,route.C
+                    weight = route.weight
+                    zgemm(&no_transpose,&no_transpose,&m,&n,&k,&weight,
+                        <double complex*>(&ordered[0]),&lda,
+                        <double complex*>route.matrix,&ldb,&one,
+                        <double complex*>(&out[route.offset+start]),&ldc)
+                start += m
+
+    cdef void _apply_left_batches(self, const cnp.complex128_t[::1] v,
+                                 cnp.complex128_t[::1] out,
+                                 cnp.complex128_t[::1] tmp,
+                                 Py_ssize_t worker, Py_ssize_t workers) noexcept nogil:
+        cdef Py_ssize_t i,j,start,ap,y,d,bq,rows
+        cdef _MultipletInputBatch batch
+        cdef _MultipletFactorRoute route
+        cdef cnp.complex128_t value
+        cdef int m,n,k,lda,ldb,ldc
+        cdef double complex one=1,weight
+        cdef char transpose='T', no_transpose='N'
+        for i in range(self.left_batches.size()):
+            if i % workers != worker:
+                continue
+            batch = self.left_batches[i]
+            for j in range(batch.begin,batch.end):
+                route = self.factor_routes[j]
+                start = 0
+                while start < route.A*route.P:
+                    rows = min(route.A*route.P-start,tmp.shape[0]//(batch.Y*batch.D))
+                    for ap in range(rows):
+                        for y in range(batch.Y):
+                            for d in range(batch.D):
+                                value = 0
+                                for bq in range(batch.BQ):
+                                    value += route.factor[((start+ap)*batch.BQ+bq)*batch.Y+y]*v[batch.offset+bq*batch.D+d]
+                                tmp[(ap*batch.Y+y)*batch.D+d] = value
+                    m,n,k = batch.C,rows,batch.Y*batch.D
+                    lda,ldb,ldc = k,k,batch.C
+                    weight = route.weight
+                    zgemm(&transpose,&no_transpose,&m,&n,&k,&weight,
+                        <double complex*>batch.right,&lda,<double complex*>&tmp[0],&ldb,
+                        &one,<double complex*>&out[route.offset+start*batch.C],&ldc)
+                    start += rows
+
+    def assemble(self):
+        cdef cnp.complex128_t[:,::1] out = np.zeros((self.count,self.count),complex)
+        cdef const cnp.complex128_t[:,:,:,:,:] f
+        cdef const cnp.complex128_t[:,:,::1] r
+        cdef Py_ssize_t ao,bo,a,b,y,p,q,c,d,A,B,Y,P,Q,C,D
+        cdef cnp.complex128_t weight,value
+        for ao,bo,f,r,weight in self.entries:
+            A,B,Y,P,Q = f.shape[0],f.shape[1],f.shape[2],f.shape[3],f.shape[4]
+            C,D = r.shape[0],r.shape[2]
+            with nogil:
+                for a in range(A):
+                    for p in range(P):
+                        for c in range(C):
+                            for b in range(B):
+                                for q in range(Q):
+                                    for d in range(D):
+                                        value = 0
+                                        for y in range(Y):
+                                            value += f[a,b,y,p,q]*r[c,y,d]
+                                        out[ao+(a*P+p)*C+c,bo+(b*Q+q)*D+d] += weight*value
+        return np.asarray(out)
+
+    def __call__(self, vector):
+        cdef const cnp.complex128_t[::1] v = np.ascontiguousarray(vector,dtype=np.complex128)
+        cdef cnp.complex128_t[::1] out = np.zeros(self.count,complex)
+        cdef const cnp.complex128_t[:,:,:,:,:] f
+        cdef const cnp.complex128_t[:,:,::1] r
+        cdef cnp.complex128_t[::1] tmp = np.empty(self.scratch_elements,complex)
+        cdef cnp.complex128_t[::1] ordered
+        cdef Py_ssize_t ao,bo,a,b,y,p,q,c,d,A,B,Y,P,Q,C,D,index
+        cdef int workers
+        cdef Py_ssize_t worker, capacity
+        cdef cnp.complex128_t[:,::1] partial, scratch, ordered_scratch
+        cdef object matrices, product
+        cdef cnp.complex128_t weight,value
+        if v.shape[0] != self.count:
+            raise ValueError('Vector size differs from the reduced layout')
+        if self.batched:
+            # Private outputs avoid races between routes with overlapping ranges.
+            # Bound aggregate private outputs and scratch to 64 MiB.
+            workers = min(self.n_threads, max(1, (64*1024**2//16)//max(1,self.count+self.scratch_elements)))
+            if workers > 1 and self.input_batches.size() >= 256:
+                partial = np.zeros((workers,self.count),complex)
+                scratch = np.empty((workers,self.scratch_elements),complex)
+                for worker in prange(workers, nogil=True, num_threads=workers, schedule='static'):
+                    self._apply_batches(v,partial[worker],scratch[worker],worker,workers)
+                for worker in range(workers):
+                    np.asarray(out)[:] += np.asarray(partial[worker])
+            else:
+                with nogil:
+                    self._apply_batches(v,out,tmp)
+            if self.large_batches.size() or self.left_batches.size():
+                # Release small-batch buffers before assigning the large budget.
+                tmp = np.empty(0,complex)
+                partial = scratch = np.empty((0,0),complex)
+                workers = min(self.n_threads, <int>(self.large_batches.size()+self.left_batches.size()),
+                    max(1,(64*1024**2//16)//max(1,self.count+2*self.large_min_scratch)))
+                if workers > 1:
+                    capacity = min(self.large_scratch_elements,
+                        ((64*1024**2//16)//workers-self.count)//2)
+                    partial = np.zeros((workers,self.count),complex)
+                    scratch = np.empty((workers,capacity),complex)
+                    ordered_scratch = np.empty((workers,capacity),complex)
+                    for worker in prange(workers,nogil=True,num_threads=workers,schedule='static'):
+                        self._apply_large_batches(v,partial[worker],scratch[worker],ordered_scratch[worker],worker,workers)
+                        self._apply_left_batches(v,partial[worker],scratch[worker],worker,workers)
+                    for worker in range(workers):
+                        np.asarray(out)[:] += np.asarray(partial[worker])
+                else:
+                    tmp = np.empty(self.large_scratch_elements,complex)
+                    ordered = np.empty(self.large_scratch_elements,complex)
+                    with nogil:
+                        self._apply_large_batches(v,out,tmp,ordered)
+                        self._apply_left_batches(v,out,tmp,0,1)
+        for index in (self.matrix_indices if self.batched else range(len(self.entries))):
+            ao,bo,f,r,weight = self.entries[index]
+            A,B,Y,P,Q = f.shape[0],f.shape[1],f.shape[2],f.shape[3],f.shape[4]
+            C,D = r.shape[0],r.shape[2]
+            matrices = self.matrix_entries[index]
+            if matrices is not None:
+                product = np.asarray(v)[bo:bo+B*Q*D].reshape(B*Q,D) @ matrices[1]
+                product = matrices[0] @ product.reshape(B*Q,C,Y).transpose(0,2,1).reshape(B*Q*Y,C)
+                np.asarray(out)[ao:ao+A*P*C] += weight*product.ravel()
+                continue
+            if B*Q*C*Y*16 > 64*1024**2:
+                raise MemoryError('Reduced action workspace exceeds 64 MiB')
+            with nogil:
+                for b in range(B):
+                    for q in range(Q):
+                        for c in range(C):
+                            for y in range(Y):
+                                value = 0
+                                for d in range(D):
+                                    value += v[bo+(b*Q+q)*D+d]*r[c,y,d]
+                                tmp[((b*Q+q)*C+c)*Y+y] = value
+                for a in range(A):
+                    for p in range(P):
+                        for c in range(C):
+                            value = 0
+                            for b in range(B):
+                                for q in range(Q):
+                                    for y in range(Y):
+                                        value += f[a,b,y,p,q]*tmp[((b*Q+q)*C+c)*Y+y]
+                            out[ao+(a*P+p)*C+c] += weight*value
+        return np.asarray(out)
+
+
+    def diagonal(self):
+        """Exact action diagonal without assembling the local Hamiltonian."""
+        cdef cnp.complex128_t[::1] out = np.zeros(self.count,complex)
+        cdef const cnp.complex128_t[:,:,:,:,:] f
+        cdef const cnp.complex128_t[:,:,::1] r
+        cdef Py_ssize_t ao,bo,a,b,y,p,q,c,d,A,B,Y,P,Q,C,D,index,relative
+        cdef cnp.complex128_t weight,value
+        for ao,bo,f,r,weight in self.entries:
+            A,B,Y,P,Q = f.shape[0],f.shape[1],f.shape[2],f.shape[3],f.shape[4]
+            C,D = r.shape[0],r.shape[2]
+            with nogil:
+                for a in range(A):
+                    for p in range(P):
+                        for c in range(C):
+                            index = ao+(a*P+p)*C+c
+                            relative = index-bo
+                            if relative < 0 or relative >= B*Q*D:
+                                continue
+                            b,q,d = relative//(Q*D),(relative//D)%Q,relative%D
+                            value = 0
+                            for y in range(Y):
+                                value += f[a,b,y,p,q]*r[c,y,d]
+                            out[index] += weight*value
+        return np.asarray(out)
+
+
+def reduce_operator_channel(block, coupling):
+    """Contract local MPO rows with CG coefficients, keeping every partner."""
+    cdef const cnp.complex128_t[:,:,:,:,::1] b = np.ascontiguousarray(block,dtype=np.complex128)
+    cdef const cnp.complex128_t[:,:,::1] cg = np.ascontiguousarray(coupling,dtype=np.complex128)
+    cdef Py_ssize_t I=b.shape[0],X=b.shape[1],J=b.shape[2],K=b.shape[3],Y=b.shape[4]
+    cdef Py_ssize_t R=cg.shape[2],i,x,j,k,y,r
+    cdef cnp.complex128_t coeff
+    if cg.shape[0] != X or cg.shape[1] != K:
+        raise ValueError('CG dimensions differ from local MPO rows')
+    cdef cnp.complex128_t[:,:,:,::1] out = np.zeros((I,J,R,Y),complex)
+    with nogil:
+        for x in range(X):
+            for k in range(K):
+                for r in range(R):
+                    coeff = cg[x,k,r].conjugate()
+                    if coeff != 0:
+                        for i in range(I):
+                            for j in range(J):
+                                for y in range(Y):
+                                    out[i,j,r,y] += b[i,x,j,k,y]*coeff
+    return np.asarray(out)
+
+
+cdef class SpatialNCLocalAction:
+    """Compiled sparse product-rank NC Hamiltonian action and exact diagonal."""
+    cdef SU2MovingEnvironment owner
+    cdef string key
+    cdef size_t dimension
+
+    def __init__(self,SU2MovingEnvironment owner,key,size_t dimension):
+        self.owner = owner
+        self.key = str(key).encode()
+        self.dimension = dimension
+
+    def __dealloc__(self):
+        if self.owner is not None and self.owner._engine != NULL:
+            self.owner._engine.release_spatial_nc_local_plan(self.key)
+
+    def __call__(self,vector):
+        cdef cnp.ndarray[cnp.complex128_t,ndim=1,mode='c'] source = np.ascontiguousarray(vector,dtype=complex).reshape(-1)
+        if source.size != self.dimension:
+            raise ValueError('Vector size differs from the direct NC local layout.')
+        cdef cnp.ndarray[cnp.complex128_t,ndim=1,mode='c'] output = np.empty(self.dimension,dtype=complex)
+        with nogil:
+            self.owner._engine.spatial_nc_local_matvec(self.key,
+                <const cpp_complex[double]*>cnp.PyArray_DATA(source),
+                <cpp_complex[double]*>cnp.PyArray_DATA(output),self.dimension)
+        return output
+
+    def diagonal(self):
+        cdef cnp.ndarray[cnp.complex128_t,ndim=1,mode='c'] output = np.empty(self.dimension,dtype=complex)
+        with nogil:
+            self.owner._engine.spatial_nc_local_diagonal(self.key,
+                <cpp_complex[double]*>cnp.PyArray_DATA(output),self.dimension)
+        return output
+
+    def solve(self,guess,indices,scales,transform,double tolerance):
+        cdef vector[int64_t] kept = indices
+        cdef vector[double] metric_scales = scales
+        cdef vector[cpp_complex[double]] mapping = np.asarray(transform,dtype=complex).ravel()
+        cdef vector[cpp_complex[double]] initial = np.asarray(guess,dtype=complex).ravel()
+        cdef CppDavidsonResult result
+        with nogil:
+            result = self.owner._engine.spatial_nc_local_solve(self.key,kept,metric_scales,mapping,initial,tolerance)
+        return (result.energy,np.asarray(result.vector,dtype=complex),
+                {'iterations':result.iterations,'residual_norm':result.residual_norm,
+                 'matvec_calls':result.matvec_calls,'local_solver':'davidson'})
+
+    def assemble(self):
+        if self.dimension > 256:
+            raise MemoryError('Explicit NC local matrices are limited to 256 parameters.')
+        unit = np.zeros(self.dimension,complex)
+        output = np.empty((self.dimension,self.dimension),complex)
+        for i in range(self.dimension):
+            unit[i] = 1
+            output[:,i] = self(unit)
+            unit[i] = 0
+        return output
+
+
+include "nc_multiplet_sweep.pxi"
+
+include "nc_cbe.pxi"
+
+include "nc_two_site.pxi"

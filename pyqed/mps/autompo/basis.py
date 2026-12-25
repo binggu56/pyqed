@@ -5,7 +5,6 @@ import scipy.linalg
 import scipy.special
 import itertools
 import logging
-import sympy as sp
 import scipy.integrate
 
 logger = logging.getLogger(__name__)
@@ -662,6 +661,7 @@ class BasisSineDVR(BasisSet):
                 # if dvr is True, potential term is calculated by dvr
                 if self.dvr:
                     op_symbol = op_symbol.replace("^", "**")
+                    import sympy as sp
                     x = sp.symbols("x")
                     expr = sp.lambdify(x, op_symbol, "numpy")
                     mat = np.diag(expr(self.dvr_x))
@@ -691,6 +691,7 @@ class BasisSineDVR(BasisSet):
         return "sqrt(2/sL) * sin((sibas+1)*pi*(x-sxi)/sL)" 
 
     def quad(self, expr):
+        import sympy as sp
         x,sL,sxi,sibas,sjbas = sp.symbols("x sL sxi sibas sjbas")
         bra = self.eigenfunc
         ket = self.eigenfunc.replace("ibas","jbas")

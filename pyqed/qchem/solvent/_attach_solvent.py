@@ -2,7 +2,7 @@
 Attach ddCOSMO to SCF, MCSCF, and post-SCF methods.
 '''
 
-from functools import reduce
+from copy import copy
 import numpy as np
 
 
@@ -252,17 +252,17 @@ class CASCIWithSolvent(_Solvation):
 
     def run(self, nstates=1, max_cycle=None, **kwargs):
         """
-        Self-consistent CASCI + PCM (PySCF-like).
-
-        - Track one root (with_solvent.state_id, default 0), or an averaged
-          root density if with_solvent.state_average/state_weights is set.
-        - Update solvent using the selected AO density.
-        - Double counting correction uses the selected AO density.
-        - Apply the SAME solvent energy correction shift to all roots
-          (matching PySCF's behavior in the CASCI+solvent wrapper you referenced)
+        Frozen PCM uses the field and offset from the supplied density.
+        Otherwise, update PCM from the selected root or state average and
+        apply the same solvent energy correction to every root.
         """
-        ws = self.with_solvent
         with_solvent = self.with_solvent
+        if with_solvent.frozen:
+            field, shift = with_solvent._frozen_reference()
+            self._run_with_solvent_hcore(nstates=nstates, **kwargs)
+            self.e_tot[:] += shift
+            self.pcm_reference_field = (field, shift)
+            return self
 
         def _dm_mo_for_state(istate):
             # 1) CASSCF：直接用 self.dm1（由 CASSCF.run 保存）
@@ -332,47 +332,8 @@ class CASCIWithSolvent(_Solvation):
                 dm_ao = weight * state_dm if dm_ao is None else dm_ao + weight * state_dm
             return dm_ao, weights
 
-        # # If solvent is frozen: do one CASCI + one correction and return
-        # if with_solvent.frozen:
-        #     super().run(nstates=nstates)
-
-        #     # build tracked-state AO density
-        #     dm_ao = _dm_ao_for_state(with_solvent.state_id)
-
-        #     #counting correction with existing ws.e, 
-        #     if with_solvent.e is not None :
-        #         edup = np.einsum('ij,ji->', ws.v, dm_ao)
-        #         self.e_tot[:] += with_solvent.e - edup
-
-        #     if not with_solvent.frozen:
-        #         with_solvent.e, with_solvent.v = with_solvent.kernel(dm)
-        #     self.converged = True
-
-        #     return self
-
         if max_cycle is None:
-            max_cycle = getattr(ws, "max_cycle", 20)
-
-
-
-        # PySCF default: follow root0 unless user sets state_id
-
-
-        # # cache active-space MO block for AO density back-transform
-        # def _dm_ao_for_state(istate):
-        #     # dm in (ncore+ncas, ncore+ncas) if with_core=True
-        #     dm_mo = self.make_rdm1(istate, with_core=True)
-
-        #     C = self.mo_coeff
-        #     ncore, ncas = self.ncore, self.ncas
-        #     C_act = C[:, :ncore + ncas]               # (nao, ncore+ncas)
-
-        #     # AO density
-        #     dm_ao = C_act @ dm_mo @ C_act.conj().T    
-        #     return dm_ao
-
-
-
+            max_cycle = with_solvent.max_cycle
 
         # Self-consistent solvent cycles
         self.converged = False
@@ -404,9 +365,7 @@ class CASCIWithSolvent(_Solvation):
                 edup = np.einsum('ij,ji->', with_solvent.v, dm_ao)
                 self.e_tot[:] += with_solvent.e - edup
 
-            if not with_solvent.frozen:
-                # print('update solvent dm_ao', dm_ao)
-                with_solvent.e, with_solvent.v = with_solvent.kernel(dm_ao)
+            with_solvent.kernel(dm_ao)
             # 5) convergence check on total energies (all roots)
             e_new = np.array(self.e_tot, copy=True)
 
@@ -460,46 +419,94 @@ class CASSCFWithSolvent(_Solvation):
         self.__dict__.update(mc.__dict__)
         self.with_solvent = solvent
 
-    def get_hcore(self, mol=None):
-        hcore = self.mf.get_hcore()
-        if self.with_solvent.v is not None:
-            print('add solvent to hcoreeeeee casscf')
-            hcore = hcore + self.with_solvent.v
-        return hcore
+    def run(self, *args, **kwargs):
+        """Update matching SA reaction fields between full-CI macroiterations."""
+        from pyqed.qchem.mcscf.casscf import PulayDIIS, SecondOrderCASSCF
+        ws = self.with_solvent
+        reference = self.mf
+        frozen_reference = ws._frozen_reference() if ws.frozen else None
+        coupled = (not ws.frozen and isinstance(self, SecondOrderCASSCF)
+                   and self.weights is not None and ws.state_weights is None
+                   and not ws.state_average and self.micro_ci_mode == "full"
+                   and self.coupling == "qn" and ws.max_cycle > 1)
+        mixer = PulayDIIS(max_space=5)
+        updates = 0
+        for _ in range(1 if ws.frozen else ws.max_cycle):
+            field = ws.v
+            embedded = copy(reference)
+            if coupled:
+                def update_field(c, ci):
+                    nonlocal field, updates
+                    if updates >= ws.max_cycle:
+                        return np.inf, False
+                    ncore = ci.ncore
+                    active_dm = sum(w * ci.make_rdm1(i)
+                                    for i, w in enumerate(self.weights) if w)
+                    core = c[:, :ncore]
+                    active = c[:, ncore:ncore + self.ncas]
+                    dm = 2 * core @ core.conj().T + active @ active_dm @ active.conj().T
+                    ws.kernel(dm)
+                    updates += 1
+                    residual = float(np.max(np.abs(ws.v if field is None else ws.v - field)))
+                    changed = (field is None or residual >= ws.conv_tol) and updates < ws.max_cycle
+                    if changed:
+                        field = ws.v if field is None else mixer.update(ws.v, ws.v - field)
+                    return residual, changed
 
-    def _make_casci(self, mf, ncas, nelecas):
-        mc = super()._make_casci(mf, ncas, nelecas)
-        mc = _for_casci(mc, self.with_solvent)
-        return mc
+                embedded._initialize_macro_field = field is None
+                embedded._update_macro_field = update_field
+            if field is not None or coupled:
+                def get_hcore():
+                    h = reference.get_hcore()
+                    return h if field is None else h + field
 
-    def _hcore_mo_with_solvent(self):
-        """
-        return (hcore + v) with MO
-        """
-        mf = self.mf
-        h_ao = self.get_hcore()
-        C0 = mf.mo_coeff
-        return reduce(np.dot, (C0.conj().T, h_ao, C0))
+                def get_hcore_mo(mo_coeff=None):
+                    c = reference.mo_coeff if mo_coeff is None else mo_coeff
+                    h = reference.get_hcore_mo(c)
+                    return h if field is None else h + c.conj().T @ field @ c
 
-    def run(self, nstates=1, method='newton'):
-        """
-        调用原始 CASSCF.run，但临时 patch mf.get_hcore_mo：
-        - 外层 orbital optimization 用的 h1e = mf.get_hcore_mo() 能看到 v_solvent
-        - 内层 CASCI 已经通过 override _make_casci 自动变成 CASCIWithSolvent（自洽溶剂）
-        """
-        mf = self.mf
-        old_get_hcore_mo = getattr(mf, "get_hcore_mo", None)
+                embedded.get_hcore = get_hcore
+                embedded.get_hcore_mo = get_hcore_mo
 
-        # 如果 mf 没有 get_hcore_mo，就不 patch（但你的 CASSCF.run 用到它的话可能本来就需要它）
-        if old_get_hcore_mo is not None:
-            def new_get_hcore_mo():
-                return self._hcore_mo_with_solvent()
-            mf.get_hcore_mo = new_get_hcore_mo
+            self.mf = embedded
+            try:
+                super().run(*args, **kwargs)
+            finally:
+                self.mf = reference
 
-        try:
-            out = super().run(nstates=nstates, method=method)
-        finally:
-            if old_get_hcore_mo is not None:
-                mf.get_hcore_mo = old_get_hcore_mo
+            if frozen_reference is not None:
+                _, shift = frozen_reference
+                self.e_tot = self.casci.e_tot = np.asarray(self.e_tot) + shift
+                self.pcm_reference_field = frozen_reference
+                return self
 
-        return out
+            weights = ws.state_weights
+            if weights is None:
+                weights = np.ones(len(self.e_tot)) if ws.state_average else self.weights
+            if weights is None:
+                weights = np.zeros(len(self.e_tot))
+                weights[ws.state_id] = 1.0
+            weights = np.asarray(weights, dtype=float)
+            if (weights.ndim != 1 or len(weights) > len(self.e_tot) or
+                    not np.isfinite(weights).all() or np.any(weights < 0) or weights.sum() <= 0):
+                raise ValueError("Invalid PCM state weights for the CASSCF roots")
+            dm = sum(w * self.make_rdm1(i, with_core=True, with_vir=True)
+                     for i, w in enumerate(weights / weights.sum()) if w)
+            c = self.mo_coeff
+            dm = c @ dm @ c.conj().T
+            ws.e, ws.v = ws.kernel(dm)
+            if field is not None:
+                shift = float(ws.e - np.einsum('ij,ji->', field, dm).real)
+                self.e_tot = self.casci.e_tot = np.asarray(self.e_tot) + shift
+                self.pcm_reference_field = (field.copy(), shift)
+            if field is not None and np.max(np.abs(ws.v - field)) < ws.conv_tol:
+                return self
+            if coupled and updates >= ws.max_cycle:
+                break
+
+            # The converged orbitals and CI vectors use the same active-space gauge.
+            if len(args) <= 2 and kwargs.get('active_orbitals') is None:
+                kwargs = dict(kwargs, mo_coeff=self.mo_coeff, ci0=self.ci)
+
+        self.converged = False
+        return self

@@ -21,7 +21,7 @@ import math
 
 from numpy import exp
 
-from pyqed import dag, pauli, Result
+from pyqed import dag, pauli
 # from qutip import Qobj as Basic
 
 
@@ -568,6 +568,8 @@ class Lindblad_solver:
         return w, vr, vl
 
     def evolve(self, rho0, tlist, e_ops):
+
+        from pyqed import Result
 
         result = Result(times=tlist)
         # evals, evecs_r, evecs_l = self.eigvals, self.eigvecs_right,\

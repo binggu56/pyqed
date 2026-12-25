@@ -13,6 +13,8 @@ from __future__ import print_function
 from __future__ import division
 
 # import math
+from pyqed.parallel import resolve_workers
+
 import os
 import sys
 import hashlib
@@ -73,14 +75,17 @@ PTR_COEFF  = 6
 BAS_SLOTS  = 8
 
 
+def _positive_workers(value):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValueError('workers must be a positive integer.')
+    return int(value)
+
+
 _BUILTIN_OPTION_SPECS = (
     ("coord_type", "builtin_coord_type", "native_coord_type", str, "spherical"),
-    ("parallel", "builtin_parallel", "native_parallel", bool, False),
-    (
-        "eri_workers", "builtin_eri_workers", "native_eri_workers",
-        lambda v: None if v is None else int(v), None,
-    ),
-    ("parallel_min_nao", "builtin_parallel_min_nao", "native_parallel_min_nao", int, 12),
+    ("derivative_screen_tol", "derivative_screen_tol", "derivative_screen_tol", float, 0.),
+    ("derivative_kernel", "derivative_kernel", "derivative_kernel", str, "auto"),
+    ("workers", "workers", "workers", resolve_workers, None),
     ("eri_screen_tol", "builtin_eri_screen_tol", "native_eri_screen_tol", float, 1.0e-10),
     ("direct_scf_tol", "builtin_direct_scf_tol", "native_direct_scf_tol", float, 1.0e-13),
     ("eri_backend", "builtin_eri_backend", "native_eri_backend", str, "auto"),
@@ -91,7 +96,7 @@ _BUILTIN_OPTION_SPECS = (
     ),
     ("eri_representation", "builtin_eri_representation", "native_eri_representation", str, "auto"),
     ("aosym", "builtin_aosym", "native_aosym", lambda v: None if v is None else str(v), "s8"),
-    ("auxbasis", "builtin_auxbasis", "native_auxbasis", lambda v: None if v is None else str(v), None),
+    ("auxbasis", "builtin_auxbasis", "native_auxbasis", lambda v: dict(v) if hasattr(v, 'items') else None if v is None else str(v), None),
     ("ri_metric_tol", "builtin_ri_metric_tol", "native_ri_metric_tol", float, 1e-10),
     ("ri_metric_solver", "builtin_ri_metric_solver", "native_ri_metric_solver", str, "auto"),
     ("ri_purpose", "builtin_ri_purpose", "native_ri_purpose", str, "jk"),
@@ -251,6 +256,10 @@ def _normalize_builtin_options(options, strict=False):
     raw_keys = set(raw_options)
     tmp = {"builtin_options": raw_options}
     normalized = _pop_builtin_options(tmp)
+    if not np.isfinite(normalized['derivative_screen_tol']) or normalized['derivative_screen_tol'] < 0:
+        raise ValueError('derivative_screen_tol must be finite and nonnegative.')
+    if normalized['derivative_kernel'] not in ('auto', 'recurrence', 'rys'):
+        raise ValueError('derivative_kernel must be auto, recurrence, or rys.')
     if (
         raw_keys & {"eri_representation", "builtin_eri_representation", "native_eri_representation"}
         and not raw_keys & {"aosym", "builtin_aosym", "native_aosym"}
@@ -1150,13 +1159,48 @@ def atom_mass_list(mol):
     '''
     A list of mass for all atoms in the molecule
     '''
-    return np.array([elements.isotope(mol.atom_symbol(i)).mass \
+    return np.array([0.0 if mol.atom_symbol(i).upper() == 'X' else elements.isotope(mol.atom_symbol(i)).mass \
                      for i in range(mol.natom)])
 
 
 
 class Molecule:
-    def __init__(self, atom, charge=0, spin=0, basis=None, unit='bohr', **kwargs):
+    def __init__(self, atom, charge=0, spin=0, basis=None, unit='bohr', *,
+                 symmetry=False, symmetry_axis='z', symmetry_tol=1.0e-8, **kwargs):
+        """Configure molecular geometry, basis, and optional point-group symmetry.
+
+        Parameters
+        ----------
+        atom : str or sequence
+            Geometry string, geometry-file path, or atom/coordinate sequence.
+        symmetry : bool or str, optional, default False
+            Build molecular point-group metadata after the AO integrals are
+            available. ``True`` detects the largest supported geometry group,
+            including D3h, D6h and linear Coov/Dooh, in any orientation; strings such as
+            ``'C2v'`` and ``'D2h'`` select a supported subgroup explicitly.
+            ``'D3h'`` and ``'D6h'`` retain the full group and both rows of
+            every two-dimensional E irrep. Its C3 axis is z, a C2 axis is x, and the symmetry
+            center is the origin for explicit group strings. Automatic detection
+            stores the center and body axes in ``symmetry_info.origin/axes``
+            without changing the input geometry. Unsupported higher groups
+            use a supported subgroup. Pass ``symmetry=False`` to disable
+            symmetry detection and metadata.
+        symmetry_axis : {'z'}, optional
+            Principal-axis convention for native symmetry. Only ``'z'`` is
+            currently implemented.
+        symmetry_tol : float, optional
+            Geometry tolerance, in bohr, used when validating symmetry
+            operations.
+
+        """
+        if 'atoms' in kwargs:
+            raise TypeError("Molecule() accepts 'atom', not 'atoms'.")
+        if not isinstance(symmetry, (bool, str)):
+            raise TypeError('symmetry must be False, True, or a point-group string.')
+        if isinstance(symmetry, str) and not symmetry.strip():
+            raise ValueError('An explicit symmetry group must not be empty.')
+        if not np.isfinite(symmetry_tol) or symmetry_tol <= 0:
+            raise ValueError('symmetry_tol must be a positive finite tolerance.')
 
         if isinstance(atom, str):
             # The input atom is a geometry file
@@ -1226,16 +1270,27 @@ class Molecule:
 
         self._native_build_info = self._builtin_build_info
 
-        self.symmetry = False
+        self.symmetry = symmetry
         self.symmetry_info = None
         self.groupname = None
         self.irrep_names = None
         self.symm_orb = None
         self.ao_irrep_labels = None
         self.ao_irrep_ids = None
-        self.symmetry_axis = None
-        self.symmetry_tol = None
+        self.symmetry_axis = symmetry_axis
+        self.symmetry_tol = float(symmetry_tol)
 
+
+    @property
+    def workers(self):
+        """Worker budget shared by integral construction and derivatives."""
+        return self.builtin_options['workers']
+
+    @workers.setter
+    def workers(self, value):
+        self.builtin_options['workers'] = _positive_workers(value)
+        self.builtin_eri_workers = self.native_eri_workers = int(value)
+        self.builtin_parallel = self.native_parallel = value > 1
 
     @property
     def atom(self):
@@ -1274,9 +1329,12 @@ class Molecule:
             self.builtin_options.get("aosym", "s1"),
         )
         self.builtin_coord_type = self.builtin_options["coord_type"]
-        self.builtin_parallel = self.builtin_options["parallel"]
-        self.builtin_eri_workers = self.builtin_options["eri_workers"]
-        self.builtin_parallel_min_nao = self.builtin_options["parallel_min_nao"]
+        self.derivative_screen_tol = self.builtin_options['derivative_screen_tol']
+        self.derivative_kernel = self.builtin_options['derivative_kernel']
+        self.workers = self.builtin_options['workers']
+        self.builtin_parallel = self.workers > 1
+        self.builtin_eri_workers = self.workers
+        self.builtin_parallel_min_nao = 0
         self.builtin_eri_screen_tol = self.builtin_options["eri_screen_tol"]
         self.builtin_direct_scf_tol = self.builtin_options["direct_scf_tol"]
         self.builtin_eri_backend = self.builtin_options["eri_backend"]
@@ -1352,22 +1410,23 @@ class Molecule:
         eri=None,
         aosym=None,
         auxbasis=None,
-        symmetry=None,
-        symmetry_axis='z',
-        symmetry_tol=1.0e-8,
+        *,
+        workers=None,
     ):
         """
-        build molecular integrals
+        Build molecular integrals and the symmetry configured on this molecule.
 
         Parameters
         ----------
         options : dict, optional
             Native integral-build options. Use short keys such as
             ``eri_representation``, ``aosym``, ``low_rank_tol``,
-            ``eri_screen_tol``, ``direct_scf_tol``, ``parallel``, ``eri_workers``,
+            ``eri_screen_tol``, ``direct_scf_tol``, ``workers``,
             ``rys_cache_mib``, and ``rys_spherical_cache_mib``.
         eri : {'auto', 'dense', 's4', 's8', 'direct', 'factors', 'cd', 'ri'}, optional
             Short alias for the native ``eri_representation`` option.
+        workers : int, optional
+            Integral worker count; one selects serial execution.
         aosym : {'s1', 's4', 's8'}, optional
             AO ERI permutation symmetry for dense-like native storage. The
             default build uses ``eri='auto'``: compact exact ``s8``
@@ -1378,23 +1437,19 @@ class Molecule:
         auxbasis : str, optional
             Short alias for the native ``auxbasis`` option used by
             ``eri='ri'`` and ``eri='dense+ri'``.
-        symmetry : bool or str, optional
-            Build native Abelian point-group metadata after the AO integrals are
-            available. ``True`` currently selects ``C2v``; strings such as
-            ``'C2v'`` and ``'D2h'`` select a supported subgroup explicitly.
-        symmetry_axis : {'z'}, optional
-            Principal-axis convention for native symmetry. Only ``'z'`` is
-            currently implemented.
-        symmetry_tol : float, optional
-            Geometry tolerance, in bohr, used when validating symmetry
-            operations.
-
         Returns
         -------
         Molecule
             This molecule, with its integral data populated.
 
         """
+        requested_options = {} if options is None else dict(options)
+        if workers is not None:
+            workers = _positive_workers(workers)
+            if options is not None and 'workers' in options and _positive_workers(options['workers']) != workers:
+                raise ValueError('Conflicting workers settings in build and options.')
+            options = {} if options is None else dict(options)
+            options['workers'] = workers
         if eri is not None:
             options = {} if options is None else dict(options)
             options["eri_representation"] = _normalize_eri_representation(eri)
@@ -1402,7 +1457,7 @@ class Molecule:
         if aosym is not None:
             options = {} if options is None else dict(options)
             requested_aosym = _normalize_aosym(aosym)
-            existing_aosym = _normalize_aosym(options.get("aosym", "s1"))
+            existing_aosym = _normalize_aosym(requested_options.get("aosym", "s1"))
             if existing_aosym != "s1" and existing_aosym != requested_aosym:
                 raise ValueError("Conflicting ERI symmetry requested by eri/options and aosym.")
             options["aosym"] = requested_aosym
@@ -1424,36 +1479,30 @@ class Molecule:
         self.native_resolved_aosym = None
         self._builtin_build_info = None
         self._native_build_info = None
-        self.symmetry = False
         self.symmetry_info = None
         self.groupname = None
         self.irrep_names = None
         self.symm_orb = None
         self.ao_irrep_labels = None
         self.ao_irrep_ids = None
-        self.symmetry_axis = None
-        self.symmetry_tol = None
 
         build_builtin(self)
 
-        if symmetry:
+        if self.symmetry:
             from pyqed.qchem.symmetry import build_molecular_symmetry
 
             info = build_molecular_symmetry(
                 self,
-                symmetry,
-                axis=symmetry_axis,
-                tol=float(symmetry_tol),
+                self.symmetry,
+                axis=self.symmetry_axis,
+                tol=self.symmetry_tol,
             )
-            self.symmetry = True
             self.symmetry_info = info
             self.groupname = info.groupname
             self.irrep_names = info.irrep_names
             self.symm_orb = info.symm_orb
             self.ao_irrep_labels = info.ao_irrep_labels
             self.ao_irrep_ids = info.ao_irrep_ids
-            self.symmetry_axis = symmetry_axis
-            self.symmetry_tol = float(symmetry_tol)
 
         return self
 

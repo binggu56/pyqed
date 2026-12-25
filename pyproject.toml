@@ -5,6 +5,7 @@ requires = [
     "numpy>=2.0",
     "scipy>=1.13",
     "Cython>=3.1,<3.3",
+    "pybind11>=2.12",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -15,7 +16,11 @@ description = "Electronic structure, quantum dynamics, and spectroscopy in Pytho
 readme = {file = "README.rst", content-type = "text/x-rst"}
 requires-python = ">=3.10,<3.14"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = [
+    "LICENSE", "THIRD_PARTY_NOTICES.md",
+    "pyqed/qchem/basis_set/*_LICENSE.txt",
+    "pyqed/qchem/basis_set/*_NOTICE.txt",
+]
 authors = [
     {name = "Bing Gu", email = "gubing@westlake.edu.cn"},
 ]
@@ -26,7 +31,7 @@ keywords = [
     "molecular quantum electrodynamics",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -42,17 +47,21 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=2.0",
+    "numba>=0.60",
+    "h5py>=3.10",
     "opt-einsum>=3.3",
     "periodictable>=1.7",
+    "pybind11>=2.12",
     "scipy>=1.13",
+    "threadpoolctl>=3.1",
 ]
 
 [project.optional-dependencies]
+symbolic = ["sympy>=1.11"]
 analysis = [
     "matplotlib>=3.8",
 ]
 accelerators = [
-    "numba>=0.59",
     "psutil>=5.9",
 ]
 md = [
@@ -91,8 +100,8 @@ docs = [
 test = [
     "build>=1.2",
     "matplotlib>=3.8",
-    "numba>=0.59",
     "pyscf>=2.5",
+    "psutil>=5.9",
     "pytest>=8",
     "twine>=5",
 ]
@@ -108,7 +117,7 @@ Homepage = "https://pyqed.org"
 Documentation = "https://docs.pyqed.org"
 Repository = "https://github.com/binggu56/pyqed"
 Issues = "https://github.com/binggu56/pyqed/issues"
-Changelog = "https://github.com/binggu56/pyqed/blob/master/HISTORY.rst"
+Changelog = "https://github.com/binggu56/pyqed/blob/release/1.0.0rc1/HISTORY.rst"
 
 [tool.setuptools]
 include-package-data = false
@@ -122,6 +131,7 @@ include = ["pyqed*"]
 namespaces = false
 
 [tool.setuptools.package-data]
+"pyqed.qchem.mcscf" = ["schur_gpu.cu"]
 "pyqed" = ["*.hpp"]
 "pyqed.qchem" = [
     "*.hpp",
@@ -131,7 +141,8 @@ namespaces = false
     "basis_set/*.txt",
 ]
 "pyqed.narg.qchem" = ["su2_native.cpp"]
-"pyqed.mps" = ["*.hpp"]
+"pyqed.linalg" = ["*.hpp", "*.cpp"]
+"pyqed.mps" = ["*.hpp", "davidson.cpp", "tdvp_kernels.cpp"]
 "pyqed.mps.nonabelian" = ["*.hpp"]
 
 [tool.pytest.ini_options]
@@ -153,6 +164,7 @@ skip = ["*-manylinux_i686", "*-musllinux_*", "*-win32"]
 build-verbosity = 1
 test-command = [
     "python -m pyqed.qchem.check_install",
+    "python {project}/tools/check_candidate.py",
     "python {project}/examples/quickstart.py",
 ]
-environment = { PYQED_BUILD_EXTENSIONS="1", PYQED_EXTENSION_GROUPS="qchem", PYQED_LTO="1" }
+environment = { PYQED_BUILD_EXTENSIONS="1", PYQED_EXTENSION_GROUPS="qchem,mps", PYQED_LTO="1" }

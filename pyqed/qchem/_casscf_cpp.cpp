@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -450,12 +451,21 @@ struct FactorHessianWorkspace {
     npy_intp nocc = 0;
     npy_intp naux = 0;
     npy_intp factor_width = 0;
+    npy_intp ncore = -1;
+    npy_intp block_aux = 0;
+    bool packed_pairs = false;
+    bool symmetric_response = false;
     std::vector<double> d_by_p;
     std::vector<double> right_response;
     std::vector<double> d_occ_aux;
     std::vector<double> contracted_response;
     std::vector<double> dh1;
     std::vector<double> dfock_occ;
+    std::vector<double> active_pairs;
+    std::vector<double> active_contracted;
+    std::vector<double> pair_block_matrix;
+    std::vector<double> contracted_block;
+    std::vector<double> dense_pair_block;
 
     ~FactorHessianWorkspace() {
         Py_XDECREF(h1);
@@ -472,7 +482,8 @@ struct FactorHessianWorkspace {
         PyObject* dm1_obj,
         PyObject* dm2_obj,
         PyObject* pair_matrix_obj,
-        PyObject* contracted_base_obj
+        PyObject* contracted_base_obj,
+        npy_intp core = -1
     ) {
 #ifndef PYQED_HAVE_CBLAS
         PyErr_SetString(
@@ -493,7 +504,7 @@ struct FactorHessianWorkspace {
         }
         if (
             PyArray_NDIM(h1_ref.obj) != 2 ||
-            PyArray_NDIM(pair_ref.obj) != 3 ||
+            (PyArray_NDIM(pair_ref.obj) != 2 && PyArray_NDIM(pair_ref.obj) != 3) ||
             PyArray_NDIM(dm1_ref.obj) != 2 ||
             PyArray_NDIM(dm2_ref.obj) != 4 ||
             PyArray_NDIM(pair_matrix_ref.obj) != 2 ||
@@ -509,6 +520,12 @@ struct FactorHessianWorkspace {
         nmo = PyArray_DIM(h1_ref.obj, 0);
         naux = PyArray_DIM(pair_ref.obj, 0);
         nocc = PyArray_DIM(dm1_ref.obj, 0);
+        ncore = core;
+        packed_pairs = PyArray_NDIM(pair_ref.obj) == 2;
+        if (packed_pairs && ncore < 0) {
+            PyErr_SetString(PyExc_ValueError, "Packed factors require core/active RDMs.");
+            return false;
+        }
         if (nmo <= 0 || nocc <= 0 || naux <= 0 || nocc > nmo) {
             PyErr_SetString(PyExc_ValueError, "factor-Hessian dimensions must be positive and nocc <= nmo.");
             return false;
@@ -517,21 +534,26 @@ struct FactorHessianWorkspace {
         const npy_intp nocc2 = nocc * nocc;
         if (
             PyArray_DIM(h1_ref.obj, 1) != nmo ||
-            PyArray_DIM(pair_ref.obj, 1) != nmo ||
-            PyArray_DIM(pair_ref.obj, 2) != nmo ||
+            (packed_pairs ? PyArray_DIM(pair_ref.obj, 1) != nmo*(nmo+1)/2 :
+                (PyArray_DIM(pair_ref.obj, 1) != nmo || PyArray_DIM(pair_ref.obj, 2) != nmo)) ||
             PyArray_DIM(dm1_ref.obj, 1) != nocc ||
-            PyArray_DIM(pair_matrix_ref.obj, 0) != nmo ||
+            (ncore < 0 && (PyArray_DIM(pair_matrix_ref.obj, 0) != nmo ||
             PyArray_DIM(pair_matrix_ref.obj, 1) != factor_width ||
             PyArray_DIM(contracted_ref.obj, 0) != naux ||
             PyArray_DIM(contracted_ref.obj, 1) != nocc ||
-            PyArray_DIM(contracted_ref.obj, 2) != nocc
+            PyArray_DIM(contracted_ref.obj, 2) != nocc))
         ) {
             PyErr_SetString(PyExc_ValueError, "factor-Hessian matrix dimensions are inconsistent.");
             return false;
         }
+        if (ncore < -1 || ncore > nocc) {
+            PyErr_SetString(PyExc_ValueError, "Invalid core dimension.");
+            return false;
+        }
+        const npy_intp density_size = ncore < 0 ? nocc : nocc - ncore;
         for (int axis = 0; axis < 4; ++axis) {
-            if (PyArray_DIM(dm2_ref.obj, axis) != nocc) {
-                PyErr_SetString(PyExc_ValueError, "dm2 must have shape (nocc, nocc, nocc, nocc).");
+            if (PyArray_DIM(dm2_ref.obj, axis) != density_size) {
+                PyErr_SetString(PyExc_ValueError, "dm2 dimensions must match the occupied or active space.");
                 return false;
             }
         }
@@ -558,17 +580,185 @@ struct FactorHessianWorkspace {
         contracted_base = contracted_ref.obj;
 
         try {
-            d_by_p.resize(static_cast<std::size_t>(nmo * factor_width));
-            right_response.resize(static_cast<std::size_t>(naux * nmo * nocc));
-            d_occ_aux.resize(static_cast<std::size_t>(naux * nocc2));
-            contracted_response.resize(static_cast<std::size_t>(naux * nocc2));
+            block_aux = naux;
+            if (ncore >= 0) {
+                symmetric_response = packed_pairs && nmo < 2*nocc;
+                const npy_intp per_aux = 2*nmo*nocc
+                    + nmo*(symmetric_response ? nmo : nocc) + 3*nocc2 + 2*density_size*density_size
+                    + (packed_pairs ? nmo*nmo : 0);
+                block_aux = std::min(naux, std::max<npy_intp>(1, (64*1024*1024)/
+                    (sizeof(double)*per_aux)));
+                pair_block_matrix.resize(static_cast<std::size_t>(block_aux*nmo*nocc));
+                contracted_block.resize(static_cast<std::size_t>(block_aux*nocc2));
+                if (packed_pairs) dense_pair_block.resize(static_cast<std::size_t>(block_aux*nmo*nmo));
+            }
+            d_by_p.resize(static_cast<std::size_t>(block_aux * nmo * nocc));
+            right_response.resize(static_cast<std::size_t>(
+                block_aux * nmo * (symmetric_response ? nmo : nocc)));
+            d_occ_aux.resize(static_cast<std::size_t>(block_aux * nocc2));
+            contracted_response.resize(static_cast<std::size_t>(block_aux * nocc2));
             dh1.resize(static_cast<std::size_t>(nmo * nmo));
             dfock_occ.resize(static_cast<std::size_t>(nmo * nocc));
+            if (ncore >= 0) {
+                active_pairs.resize(static_cast<std::size_t>(block_aux * density_size * density_size));
+                active_contracted.resize(active_pairs.size());
+            }
         } catch (...) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate factor-Hessian workspace buffers.");
             return false;
         }
         return true;
+#endif
+    }
+
+    void contract_core_active(const double* source, double* target, npy_intp count) {
+#ifdef PYQED_HAVE_CBLAS
+        const npy_intp a = nocc - ncore;
+        const npy_intp a2 = a*a;
+        const double* d1 = static_cast<const double*>(PyArray_DATA(dm1));
+        const double* d2 = static_cast<const double*>(PyArray_DATA(dm2));
+        for (npy_intp p = 0; p < count; ++p)
+            for (npy_intp i = 0; i < a; ++i)
+                for (npy_intp j = 0; j < a; ++j)
+                    active_pairs[p*a2+i*a+j] = source[(p*nocc+ncore+i)*nocc+ncore+j];
+        if (a2)
+            cblas_dgemm(101, 111, 112, static_cast<int>(count), static_cast<int>(a2),
+                static_cast<int>(a2), 1., active_pairs.data(), static_cast<int>(a2),
+                d2, static_cast<int>(a2), 0., active_contracted.data(), static_cast<int>(a2));
+        for (npy_intp p = 0; p < count; ++p) {
+            const double* b = source + p*nocc*nocc;
+            double* out = target + p*nocc*nocc;
+            double trace = 0., charge = 0.;
+            for (npy_intp i = 0; i < ncore; ++i) trace += b[i*nocc+i];
+            for (npy_intp i = 0; i < a; ++i)
+                for (npy_intp j = 0; j < a; ++j)
+                    charge += b[(ncore+i)*nocc+ncore+j]*d1[(ncore+i)*nocc+ncore+j];
+            for (npy_intp i = 0; i < ncore; ++i) {
+                for (npy_intp j = 0; j < ncore; ++j)
+                    out[i*nocc+j] = -2*b[j*nocc+i] + (i == j ? 4*trace+2*charge : 0.);
+                for (npy_intp j = 0; j < a; ++j) {
+                    double ca = 0., ac = 0.;
+                    for (npy_intp k = 0; k < a; ++k) {
+                        const double d = d1[(ncore+j)*nocc+ncore+k];
+                        ca -= b[i*nocc+ncore+k]*d;
+                        ac -= d*b[(ncore+k)*nocc+i];
+                    }
+                    out[i*nocc+ncore+j] = ca;
+                    out[(ncore+j)*nocc+i] = ac;
+                }
+            }
+            for (npy_intp i = 0; i < a; ++i)
+                for (npy_intp j = 0; j < a; ++j)
+                    out[(ncore+i)*nocc+ncore+j] = active_contracted[p*a2+i*a+j]
+                        + 2*trace*d1[(ncore+i)*nocc+ncore+j];
+        }
+#endif
+    }
+
+    std::size_t scratch_bytes() const {
+        return sizeof(double)*(d_by_p.size()+right_response.size()+d_occ_aux.size()
+            +contracted_response.size()+dh1.size()+dfock_occ.size()+active_pairs.size()
+            +active_contracted.size()+pair_block_matrix.size()+contracted_block.size()+dense_pair_block.size());
+    }
+
+    bool apply_core_active(const double* kappa, double* gradient) {
+#ifdef PYQED_HAVE_CBLAS
+        const int n = static_cast<int>(nmo), o = static_cast<int>(nocc);
+        const double* h = static_cast<const double*>(PyArray_DATA(h1));
+        const double* b = static_cast<const double*>(PyArray_DATA(pair));
+        const double* d = static_cast<const double*>(PyArray_DATA(dm1));
+        cblas_dgemm(101, 111, 111, n, n, n, 1., h, n, kappa, n, 0., dh1.data(), n);
+        cblas_dgemm(101, 111, 111, n, n, n, -1., kappa, n, h, n, 1., dh1.data(), n);
+        cblas_dgemm(101, 111, 111, n, o, o, 1., dh1.data(), n, d, o, 0., dfock_occ.data(), o);
+        bool zero_virtual_rotation = symmetric_response;
+        for (npy_intp p = nocc; p < nmo && zero_virtual_rotation; ++p)
+            for (npy_intp q = nocc; q < nmo; ++q)
+                if (kappa[p*nmo+q] != 0.) { zero_virtual_rotation = false; break; }
+        for (npy_intp start = 0; start < naux; start += block_aux) {
+            const npy_intp count = std::min(block_aux, naux-start);
+            const int width = static_cast<int>(count*nocc);
+            const double* batch = nullptr;
+            if (packed_pairs) {
+                const npy_intp npair = nmo*(nmo+1)/2;
+                for (npy_intp aux = 0; aux < count; ++aux)
+                    for (npy_intp p = 0; p < nmo; ++p)
+                        for (npy_intp q = 0; q <= p; ++q) {
+                            const double value = b[(start+aux)*npair+p*(p+1)/2+q];
+                            dense_pair_block[(aux*nmo+p)*nmo+q] = value;
+                            dense_pair_block[(aux*nmo+q)*nmo+p] = value;
+                        }
+                batch = dense_pair_block.data();
+            } else {
+                batch = b + start*nmo*nmo;
+            }
+            for (npy_intp p = 0; p < nmo; ++p)
+                for (npy_intp aux = 0; aux < count; ++aux)
+                    std::copy(batch+(aux*nmo+p)*nmo, batch+(aux*nmo+p)*nmo+nocc,
+                        pair_block_matrix.data()+p*width+aux*nocc);
+            if (zero_virtual_rotation) {
+                const int v = n-o;
+                // Only occupied response columns and their virtual transpose
+                // are needed. K_vv=0 removes the latter product's virtual rows.
+                cblas_dgemm(101, 111, 111, static_cast<int>(count*nmo), o, n,
+                    1., batch, n, kappa, n, 0., right_response.data(), o);
+                double* virtual_response = right_response.data()+count*nmo*nocc;
+                if (v > 0)
+                    for (npy_intp aux = 0; aux < count; ++aux)
+                        cblas_dgemm(101, 111, 111, o, v, o, 1.,
+                            batch+aux*nmo*nmo, n, kappa+o, n, 0.,
+                            virtual_response+aux*nocc*v, v);
+                for (npy_intp p = 0; p < nmo; ++p)
+                    for (npy_intp aux = 0; aux < count; ++aux)
+                        for (npy_intp r = 0; r < nocc; ++r)
+                            d_by_p[p*width+aux*nocc+r] =
+                                right_response[(aux*nmo+p)*nocc+r]
+                                + (p < nocc ? right_response[(aux*nmo+r)*nocc+p]
+                                    : virtual_response[(aux*nocc+r)*v+p-nocc]);
+            } else if (symmetric_response) {
+                // For symmetric B, K^T B + B K = (B K)^T + B K.
+                // A full product costs less than two occupied-column products
+                // when nmo < 2*nocc; packing guarantees the required symmetry.
+                cblas_dgemm(101, 111, 111, static_cast<int>(count*nmo), n, n,
+                    1., batch, n, kappa, n, 0., right_response.data(), n);
+                for (npy_intp p = 0; p < nmo; ++p)
+                    for (npy_intp aux = 0; aux < count; ++aux)
+                        for (npy_intp r = 0; r < nocc; ++r)
+                            d_by_p[p*width+aux*nocc+r] =
+                                right_response[(aux*nmo+p)*nmo+r]
+                                + right_response[(aux*nmo+r)*nmo+p];
+            } else {
+                cblas_dgemm(101, 112, 111, n, width, n, 1., kappa, n,
+                    pair_block_matrix.data(), width, 0., d_by_p.data(), width);
+                cblas_dgemm(101, 111, 111, static_cast<int>(count*nmo), o, n,
+                    1., batch, n, kappa, n, 0., right_response.data(), o);
+                for (npy_intp p = 0; p < nmo; ++p)
+                    for (npy_intp aux = 0; aux < count; ++aux)
+                        for (npy_intp r = 0; r < nocc; ++r)
+                            d_by_p[p*width+aux*nocc+r] += right_response[(aux*nmo+p)*nocc+r];
+            }
+            for (npy_intp aux = 0; aux < count; ++aux)
+                for (npy_intp p = 0; p < nocc; ++p)
+                    std::copy(d_by_p.data()+p*width+aux*nocc,
+                        d_by_p.data()+p*width+(aux+1)*nocc,
+                        d_occ_aux.data()+(aux*nocc+p)*nocc);
+            contract_core_active(d_occ_aux.data(), contracted_response.data(), count);
+            for (npy_intp aux = 0; aux < count; ++aux)
+                for (npy_intp p = 0; p < nocc; ++p)
+                    std::copy(batch+(aux*nmo+p)*nmo, batch+(aux*nmo+p)*nmo+nocc,
+                        d_occ_aux.data()+(aux*nocc+p)*nocc);
+            contract_core_active(d_occ_aux.data(), contracted_block.data(), count);
+            cblas_dgemm(101, 111, 111, n, o, width, 1., d_by_p.data(), width,
+                contracted_block.data(), o, 1., dfock_occ.data(), o);
+            cblas_dgemm(101, 111, 111, n, o, width, 1., pair_block_matrix.data(), width,
+                contracted_response.data(), o, 1., dfock_occ.data(), o);
+        }
+        for (npy_intp p = 0; p < nmo; ++p)
+            for (npy_intp q = 0; q < nmo; ++q)
+                gradient[p*nmo+q] = 2*((q < nocc ? dfock_occ[p*nocc+q] : 0.)
+                    -(p < nocc ? dfock_occ[q*nocc+p] : 0.));
+        return true;
+#else
+        return false;
 #endif
     }
 
@@ -578,6 +768,7 @@ struct FactorHessianWorkspace {
         (void)gradient;
         return false;
 #else
+        if (ncore >= 0) return apply_core_active(kappa, gradient);
         constexpr int row_major = 101;
         constexpr int no_trans = 111;
         constexpr int trans = 112;
@@ -700,15 +891,17 @@ PyObject* create_factor_hessian_workspace(PyObject*, PyObject* args) {
     PyObject* dm2_obj = nullptr;
     PyObject* pair_matrix_obj = nullptr;
     PyObject* contracted_base_obj = nullptr;
+    Py_ssize_t ncore = -1;
     if (!PyArg_ParseTuple(
             args,
-            "OOOOOO",
+            "OOOOOO|n",
             &h1_obj,
             &pair_obj,
             &dm1_obj,
             &dm2_obj,
             &pair_matrix_obj,
-            &contracted_base_obj
+            &contracted_base_obj,
+            &ncore
         )) {
         return nullptr;
     }
@@ -722,7 +915,8 @@ PyObject* create_factor_hessian_workspace(PyObject*, PyObject* args) {
             dm1_obj,
             dm2_obj,
             pair_matrix_obj,
-            contracted_base_obj
+            contracted_base_obj,
+            static_cast<npy_intp>(ncore)
         )) {
         delete workspace;
         return nullptr;
@@ -732,6 +926,21 @@ PyObject* create_factor_hessian_workspace(PyObject*, PyObject* args) {
         factor_hessian_workspace_capsule_name,
         destroy_factor_hessian_workspace
     );
+}
+
+PyObject* factor_hessian_workspace_info(PyObject*, PyObject* args) {
+    PyObject* capsule = nullptr;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return nullptr;
+    auto* workspace = static_cast<FactorHessianWorkspace*>(
+        PyCapsule_GetPointer(capsule, factor_hessian_workspace_capsule_name));
+    if (workspace == nullptr) return nullptr;
+    return Py_BuildValue("{s:n,s:K,s:K,s:K,s:O,s:K}",
+        "auxiliary_block_size", static_cast<Py_ssize_t>(workspace->block_aux),
+        "scratch_bytes", static_cast<unsigned long long>(workspace->scratch_bytes()),
+        "packed_factor_bytes", static_cast<unsigned long long>(PyArray_NBYTES(workspace->pair_matrix)),
+        "contracted_base_bytes", static_cast<unsigned long long>(PyArray_NBYTES(workspace->contracted_base)),
+        "packed_pairs", workspace->packed_pairs ? Py_True : Py_False,
+        "factor_storage_bytes", static_cast<unsigned long long>(PyArray_NBYTES(workspace->pair)));
 }
 
 PyObject* apply_factor_hessian_workspace(PyObject*, PyObject* args) {
@@ -2881,6 +3090,11 @@ struct Spin0PairSigmaWorkspace {
     std::vector<npy_int32> blas_link_pair;
     std::vector<npy_int32> blas_link_ket;
     std::vector<npy_int8> blas_link_sign;
+    struct OrbitalLink {
+        npy_int32 bra, ket, pair;
+        npy_int8 sign;
+    };
+    std::vector<OrbitalLink> orbital_links;
     std::vector<double> effective_pair_eri;
     std::vector<double> blas_sigma_buffers;
     std::vector<double> blas_t1_buffers;
@@ -3238,7 +3452,7 @@ struct Spin0PairSigmaWorkspace {
     bool apply(const double* cdata, double* sigma_pair);
 #ifdef PYQED_HAVE_CBLAS
     bool initialize_blas_pair();
-    bool apply_blas_det(const double* cdata, double* sigma_data);
+    bool apply_blas_det(const double* cdata, double* sigma_data, bool paired = false);
     bool apply_blas_pair(const double* cdata, double* sigma_pair);
 #endif
 };
@@ -3336,6 +3550,17 @@ bool Spin0PairSigmaWorkspace::initialize_blas_pair() {
         blas_link_sign[static_cast<std::size_t>(slot)] = -phase_a[link];
     }
 
+    orbital_links.clear();
+    orbital_links.reserve(n_blas_link);
+    for (npy_intp bra = 0; bra < n_alpha; ++bra) {
+        for (npy_intp pos = blas_link_offsets[bra]; pos < blas_link_offsets[bra+1]; ++pos) {
+            orbital_links.push_back({static_cast<npy_int32>(bra), blas_link_ket[pos],
+                                     blas_link_pair[pos], blas_link_sign[pos]});
+        }
+    }
+    std::stable_sort(orbital_links.begin(), orbital_links.end(),
+                    [](const OrbitalLink& a, const OrbitalLink& b) { return a.pair < b.pair; });
+
     npy_intp nocc = 0;
     for (npy_intp orb = 0; orb < n; ++orb) {
         nocc += alpha[idx_occ(n, 0, orb)] != 0;
@@ -3408,13 +3633,15 @@ bool Spin0PairSigmaWorkspace::apply_blas_pair(
         }
     }
 
-    if (!apply_blas_det(c_det.data(), sigma_det.data())) {
+    if (!apply_blas_det(c_det.data(), sigma_det.data(), true)) {
         return false;
     }
     for (npy_intp pair = 0; pair < n_pair; ++pair) {
         const npy_intp ldet = left[pair];
         const npy_intp rdet = right[pair];
-        sigma_pair[pair] = (
+        // For symmetric C, the omitted alpha scatter is the transpose of
+        // the beta scatter. Pair projection of their sum is twice either.
+        sigma_pair[pair] = 2.0 * (
             ldet == rdet
                 ? sigma_det[static_cast<std::size_t>(ldet)]
                 : (
@@ -3428,7 +3655,8 @@ bool Spin0PairSigmaWorkspace::apply_blas_pair(
 
 bool Spin0PairSigmaWorkspace::apply_blas_det(
     const double* cdata,
-    double* sigma_data
+    double* sigma_data,
+    bool paired
 ) {
     std::fill(blas_sigma_buffers.begin(), blas_sigma_buffers.end(), 0.0);
 
@@ -3470,19 +3698,8 @@ bool Spin0PairSigmaWorkspace::apply_blas_det(
             }
 
             const double* c_row = cdata + bra_a * n_beta;
-            for (npy_intp bra_b = 0; bra_b < n_beta; ++bra_b) {
-                const npy_intp beta_begin =
-                    blas_link_offsets[static_cast<std::size_t>(bra_b)];
-                const npy_intp beta_end =
-                    blas_link_offsets[static_cast<std::size_t>(bra_b + 1)];
-                for (npy_intp pos = beta_begin; pos < beta_end; ++pos) {
-                    const npy_intp orbital = blas_link_pair[static_cast<std::size_t>(pos)];
-                    const npy_intp ket_b = blas_link_ket[static_cast<std::size_t>(pos)];
-                    const double sign = static_cast<double>(
-                        blas_link_sign[static_cast<std::size_t>(pos)]
-                    );
-                    t1[orbital * n_beta + bra_b] += sign * c_row[ket_b];
-                }
+            for (const auto& link : orbital_links) {
+                t1[link.pair * n_beta + link.bra] += static_cast<double>(link.sign) * c_row[link.ket];
             }
 
             cblas_dgemm(
@@ -3503,21 +3720,11 @@ bool Spin0PairSigmaWorkspace::apply_blas_det(
             );
 
             double* sigma_row = local_sigma + bra_a * n_beta;
-            for (npy_intp bra_b = 0; bra_b < n_beta; ++bra_b) {
-                const npy_intp beta_begin =
-                    blas_link_offsets[static_cast<std::size_t>(bra_b)];
-                const npy_intp beta_end =
-                    blas_link_offsets[static_cast<std::size_t>(bra_b + 1)];
-                for (npy_intp pos = beta_begin; pos < beta_end; ++pos) {
-                    const npy_intp orbital = blas_link_pair[static_cast<std::size_t>(pos)];
-                    const npy_intp ket_b = blas_link_ket[static_cast<std::size_t>(pos)];
-                    const double sign = static_cast<double>(
-                        blas_link_sign[static_cast<std::size_t>(pos)]
-                    );
-                    sigma_row[ket_b] += sign * vt1[orbital * n_beta + bra_b];
-                }
+            for (const auto& link : orbital_links) {
+                sigma_row[link.ket] += static_cast<double>(link.sign) * vt1[link.pair * n_beta + link.bra];
             }
 
+            if (paired) continue;
             for (npy_intp pos = alpha_begin; pos < alpha_end; ++pos) {
                 const npy_intp orbital = blas_link_pair[static_cast<std::size_t>(pos)];
                 const npy_intp ket_a = blas_link_ket[static_cast<std::size_t>(pos)];
@@ -4119,7 +4326,8 @@ PyObject* create_spin0_pair_workspace(PyObject*, PyObject* args) {
     );
 }
 
-PyObject* apply_spin0_pair_workspace_det(PyObject*, PyObject* args) {
+template <bool paired>
+PyObject* apply_spin0_workspace_impl(PyObject* args) {
     PyObject* capsule = nullptr;
     PyObject* c_object = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &capsule, &c_object)) {
@@ -4135,24 +4343,27 @@ PyObject* apply_spin0_pair_workspace_det(PyObject*, PyObject* args) {
     if (!c) {
         return nullptr;
     }
-    if (PyArray_NDIM(c.obj) != 1 || PyArray_DIM(c.obj, 0) != workspace->n_det) {
+    const npy_intp dimension = paired ? workspace->n_pair : workspace->n_det;
+    if (PyArray_NDIM(c.obj) != 1 || PyArray_DIM(c.obj, 0) != dimension) {
         PyErr_SetString(
             PyExc_ValueError,
             "Direct-CI workspace input has an incompatible determinant dimension."
         );
         return nullptr;
     }
-    npy_intp output_dims[1] = {workspace->n_det};
+    npy_intp output_dims[1] = {dimension};
     PyObject* output_object = PyArray_SimpleNew(1, output_dims, NPY_DOUBLE);
     if (output_object == nullptr) {
         return nullptr;
     }
 #ifdef PYQED_HAVE_CBLAS
     auto* output = reinterpret_cast<PyArrayObject*>(output_object);
-    if (!workspace->apply_blas_det(
-            static_cast<const double*>(PyArray_DATA(c.obj)),
-            static_cast<double*>(PyArray_DATA(output))
-        )) {
+    const auto* input_data = static_cast<const double*>(PyArray_DATA(c.obj));
+    auto* output_data = static_cast<double*>(PyArray_DATA(output));
+    const bool success = paired
+        ? workspace->apply_blas_pair(input_data, output_data)
+        : workspace->apply_blas_det(input_data, output_data);
+    if (!success) {
         Py_DECREF(output_object);
         return nullptr;
     }
@@ -4165,6 +4376,14 @@ PyObject* apply_spin0_pair_workspace_det(PyObject*, PyObject* args) {
     );
     return nullptr;
 #endif
+}
+
+PyObject* apply_spin0_pair_workspace_det(PyObject*, PyObject* args) {
+    return apply_spin0_workspace_impl<false>(args);
+}
+
+PyObject* apply_spin0_pair_workspace(PyObject*, PyObject* args) {
+    return apply_spin0_workspace_impl<true>(args);
 }
 
 bool jacobi_eigh_small(
@@ -4339,8 +4558,17 @@ void projected_matrix_vt_av(
     std::size_t n,
     int m,
     std::vector<double>& T,
-    std::vector<double>& T_col
+    std::vector<double>& T_col,
+    int previous_m = 0
 ) {
+    // Appending basis vectors leaves the old projected block unchanged.
+    // Move backwards because the row stride grows in the same buffer.
+    for (int row = previous_m - 1; row >= 0; --row) {
+        for (int col = previous_m - 1; col >= 0; --col) {
+            T[static_cast<std::size_t>(row)*m+col] =
+                T[static_cast<std::size_t>(row)*previous_m+col];
+        }
+    }
 #ifdef PYQED_HAVE_CBLAS
     constexpr int col_major = 102;
     constexpr int no_trans = 111;
@@ -4352,19 +4580,29 @@ void projected_matrix_vt_av(
             trans,
             no_trans,
             m,
-            m,
+            m - previous_m,
             static_cast<int>(n),
             1.0,
             V.data(),
             static_cast<int>(n),
-            AV.data(),
+            AV.data() + static_cast<std::size_t>(previous_m)*n,
             static_cast<int>(n),
             0.0,
-            T_col.data(),
+            T_col.data() + static_cast<std::size_t>(previous_m)*m,
             m
         );
+        if (previous_m > 0) {
+            cblas_dgemm(
+                col_major, trans, no_trans, m - previous_m, previous_m,
+                static_cast<int>(n), 1.0,
+                V.data() + static_cast<std::size_t>(previous_m)*n, static_cast<int>(n),
+                AV.data(), static_cast<int>(n), 0.0,
+                T_col.data() + previous_m, m
+            );
+        }
         for (int row = 0; row < m; ++row) {
             for (int col = 0; col < m; ++col) {
+                if (row < previous_m && col < previous_m) continue;
                 T[static_cast<std::size_t>(row) * static_cast<std::size_t>(m) + static_cast<std::size_t>(col)] =
                     T_col[static_cast<std::size_t>(row) + static_cast<std::size_t>(col) * static_cast<std::size_t>(m)];
             }
@@ -4372,10 +4610,10 @@ void projected_matrix_vt_av(
         return;
     }
 #endif
-    std::fill(T.begin(), T.end(), 0.0);
     for (int i = 0; i < m; ++i) {
         const double* vi = V.data() + static_cast<std::size_t>(i) * n;
         for (int j = 0; j < m; ++j) {
+            if (i < previous_m && j < previous_m) continue;
             const double* avj = AV.data() + static_cast<std::size_t>(j) * n;
             double dot = 0.0;
             for (std::size_t k = 0; k < n; ++k) {
@@ -4502,7 +4740,19 @@ void build_restart_block(
 }
 
 PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
-    const Py_ssize_t nargs = PyTuple_Size(args);
+    Py_ssize_t nargs = PyTuple_Size(args);
+    PyObject* timings = nullptr;
+    if ((nargs == 53 || nargs == 60) && PyDict_Check(PyTuple_GET_ITEM(args, nargs-1))) {
+        timings = PyTuple_GET_ITEM(args, --nargs);
+    }
+    auto now = [timings]() {
+        return timings ? std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
+    };
+    const double started = now();
+    double matvec_seconds = 0.0, subspace_seconds = 0.0, correction_seconds = 0.0;
+    double restart_seconds = 0.0;
+    int matvecs = 0, iterations = 0, restarts = 0;
     if (nargs != 52 && nargs != 59) {
         PyErr_SetString(
             PyExc_TypeError,
@@ -4750,6 +5000,7 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
         }
     }
     auto sigma_matvec = [&](const double* input, double* output) -> bool {
+        const double tick = now();
         if (!sigma_workspace.apply(input, output)) {
             return false;
         }
@@ -4761,6 +5012,8 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
                 output[row] += spin_penalty_shift * spin_penalty_sigma[row];
             }
         }
+        matvec_seconds += now() - tick;
+        ++matvecs;
         return true;
     };
 
@@ -4789,8 +5042,12 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
     std::vector<double> previous_theta = theta;
     std::vector<double> resid_norm(static_cast<std::size_t>(nroots), 0.0);
     bool converged = false;
+    int projected_m = 0;
     for (int cycle = 0; cycle < max_cycle; ++cycle) {
-        projected_matrix_vt_av(V, AV, n, m, T, T_col);
+        ++iterations;
+        const double subspace_tick = now();
+        projected_matrix_vt_av(V, AV, n, m, T, T_col, projected_m);
+        projected_m = m;
         if (!jacobi_eigh_small(
                 std::vector<double>(T.begin(), T.begin() + static_cast<std::ptrdiff_t>(m) * m),
                 m,
@@ -4817,6 +5074,8 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
         }
         build_restart_block(V, n, m, nroots, evecs, root_order, root_coeff, ritz);
         build_restart_block(AV, n, m, nroots, evecs, root_order, root_coeff, aritz);
+        subspace_seconds += now() - subspace_tick;
+        const double correction_tick = now();
 
         bool all_converged = cycle > 0;
         bool residuals_converged = true;
@@ -4837,6 +5096,7 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
                 resid_norm[static_cast<std::size_t>(root)] < residual_tol;
         }
         if (all_converged || residuals_converged) {
+            correction_seconds += now() - correction_tick;
             converged = true;
             break;
         }
@@ -4886,10 +5146,14 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
             ++accepted;
         }
 
+        correction_seconds += now() - correction_tick;
         if (accepted == 0) {
             break;
         }
         if (m + accepted > capacity) {
+            ++restarts;
+            const double restart_tick = now();
+            const double matvec_before = matvec_seconds;
             int keep = std::min(m, thick_keep_target);
             keep = std::min(keep, capacity - accepted);
             build_restart_block(V, n, m, keep, evecs, root_order, restart_coeff, restart_V);
@@ -4911,6 +5175,8 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
             std::copy(restart_V.begin(), restart_V.begin() + static_cast<std::ptrdiff_t>(restart_size), V.begin());
             std::copy(restart_AV.begin(), restart_AV.begin() + static_cast<std::ptrdiff_t>(restart_size), AV.begin());
             m = keep + accepted;
+            projected_m = 0;
+            restart_seconds += now() - restart_tick - (matvec_seconds - matvec_before);
         } else {
             for (int col = 0; col < accepted; ++col) {
                 std::copy(
@@ -4964,6 +5230,19 @@ PyObject* davidson_spin0_pair(PyObject*, PyObject* args) {
     }
     PyTuple_SET_ITEM(result, 0, energies_obj);
     PyTuple_SET_ITEM(result, 1, vecs_obj);
+    if (timings) {
+        PyObject* data = Py_BuildValue("{s:d,s:d,s:d,s:d,s:d,s:i,s:i,s:i}",
+            "total", now()-started, "matvec", matvec_seconds,
+            "subspace", subspace_seconds, "correction", correction_seconds,
+            "restart", restart_seconds, "matvecs", matvecs,
+            "iterations", iterations, "restarts", restarts);
+        if (!data || PyDict_Update(timings, data) < 0) {
+            Py_XDECREF(data);
+            Py_DECREF(result);
+            return nullptr;
+        }
+        Py_DECREF(data);
+    }
     return result;
 }
 
@@ -5781,7 +6060,8 @@ PyObject* scatter_opposite_spin_rdm2(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
+template<bool use_symmetry>
+PyObject* state_average_spin_rdms_impl(PyObject* args) {
     if (PyTuple_Size(args) != 27) {
         PyErr_SetString(
             PyExc_TypeError,
@@ -5981,11 +6261,47 @@ PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
     std::vector<double> beta_overlap;
     std::vector<double> coeff_by_det;
     std::vector<double> weighted_coeff_by_det;
+    std::vector<double> opposite_density;
+    bool exchange_symmetric = use_symmetry && nalpha == nbeta && na1 == nb1;
+    for (npy_intp link = 0; exchange_symmetric && link < na1; ++link) {
+        exchange_symmetric = a1p[link] == b1p[link] && a1q[link] == b1q[link]
+            && a1bra[link] == b1bra[link] && a1ket[link] == b1ket[link]
+            && a1phase[link] == b1phase[link];
+    }
+    for (npy_intp root = 0; exchange_symmetric && root < nroot; ++root) {
+        for (npy_intp a = 0; exchange_symmetric && a < nalpha; ++a) {
+            for (npy_intp b = 0; b < a; ++b) {
+                if (coeff[root*ndet+a*nbeta+b] != coeff[root*ndet+b*nbeta+a]) {
+                    exchange_symmetric = false;
+                    break;
+                }
+            }
+        }
+    }
+    auto representative = [nmo](npy_intp p, npy_intp q, npy_intp r, npy_intp s) {
+        return std::min(std::min(idx4(nmo,p,q,r,s), idx4(nmo,q,p,s,r)),
+                        std::min(idx4(nmo,r,s,p,q), idx4(nmo,s,r,q,p)));
+    };
+    std::vector<std::vector<npy_intp>> beta_links;
     try {
         alpha_overlap.assign(static_cast<std::size_t>(nalpha * nalpha), 0.0);
         beta_overlap.assign(static_cast<std::size_t>(nbeta * nbeta), 0.0);
         coeff_by_det.resize(static_cast<std::size_t>(ndet * nroot));
         weighted_coeff_by_det.resize(static_cast<std::size_t>(ndet * nroot));
+        opposite_density.assign(static_cast<std::size_t>(nmo*nmo*nmo*nmo), 0.0);
+        if (exchange_symmetric) {
+            beta_links.resize(nmo*nmo);
+            for (npy_intp p = 0; p < nmo; ++p) {
+                for (npy_intp q = p; q < nmo; ++q) {
+                    auto& links = beta_links[p*nmo+q];
+                    for (npy_intp lb = 0; lb < nb1; ++lb) {
+                        if (idx4(nmo,p,q,b1p[lb],b1q[lb]) == representative(p,q,b1p[lb],b1q[lb])) {
+                            links.push_back(lb);
+                        }
+                    }
+                }
+            }
+        }
     } catch (...) {
         Py_DECREF(dm1_result);
         Py_DECREF(dm2_result);
@@ -6007,13 +6323,15 @@ PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
             croot, static_cast<int>(nbeta), beta,
             alpha_overlap.data(), static_cast<int>(nalpha)
         );
-        cblas_dgemm(
-            row_major, trans, no_trans,
-            static_cast<int>(nbeta), static_cast<int>(nbeta), static_cast<int>(nalpha),
-            root_weights[root], croot, static_cast<int>(nbeta),
-            croot, static_cast<int>(nbeta), beta,
-            beta_overlap.data(), static_cast<int>(nbeta)
-        );
+        if (!exchange_symmetric) {
+            cblas_dgemm(
+                row_major, trans, no_trans,
+                static_cast<int>(nbeta), static_cast<int>(nbeta), static_cast<int>(nalpha),
+                root_weights[root], croot, static_cast<int>(nbeta),
+                croot, static_cast<int>(nbeta), beta,
+                beta_overlap.data(), static_cast<int>(nbeta)
+            );
+        }
     }
 #else
     for (npy_intp root = 0; root < nroot; ++root) {
@@ -6028,7 +6346,7 @@ PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
                 alpha_overlap[bra * nalpha + ket] += weight * value;
             }
         }
-        for (npy_intp bra = 0; bra < nbeta; ++bra) {
+        for (npy_intp bra = 0; !exchange_symmetric && bra < nbeta; ++bra) {
             for (npy_intp ket = 0; ket < nbeta; ++ket) {
                 double value = 0.0;
                 for (npy_intp alpha = 0; alpha < nalpha; ++alpha) {
@@ -6049,6 +6367,7 @@ PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
         }
     }
 
+    const double* beta_density = exchange_symmetric ? alpha_overlap.data() : beta_overlap.data();
     for (npy_intp link = 0; link < na1; ++link) {
         d1[idx2(nmo, a1p[link], a1q[link])] +=
             static_cast<double>(a1phase[link]) *
@@ -6057,7 +6376,7 @@ PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
     for (npy_intp link = 0; link < nb1; ++link) {
         d1[idx2(nmo, b1p[link], b1q[link])] +=
             static_cast<double>(b1phase[link]) *
-            beta_overlap[b1bra[link] * nbeta + b1ket[link]];
+            beta_density[b1bra[link] * nbeta + b1ket[link]];
     }
     for (npy_intp link = 0; link < na2; ++link) {
         d2[idx4(nmo, a2p[link], a2q[link], a2r[link], a2s[link])] +=
@@ -6067,25 +6386,59 @@ PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
     for (npy_intp link = 0; link < nb2; ++link) {
         d2[idx4(nmo, b2p[link], b2q[link], b2r[link], b2s[link])] +=
             static_cast<double>(b2phase[link]) *
-            beta_overlap[b2bra[link] * nbeta + b2ket[link]];
+            beta_density[b2bra[link] * nbeta + b2ket[link]];
     }
 
     for (npy_intp la = 0; la < na1; ++la) {
+        // For real CI roots, reversing both excitations gives the same
+        // density element. Contract one alpha orientation and scatter its
+        // Hermitian partner; diagonal alpha links are counted only once.
+        if (use_symmetry && a1p[la] > a1q[la]) {
+            continue;
+        }
         const npy_intp bra_alpha = a1bra[la];
         const npy_intp ket_alpha = a1ket[la];
         const double alpha_phase = static_cast<double>(a1phase[la]);
-        for (npy_intp lb = 0; lb < nb1; ++lb) {
+        const auto* selected = exchange_symmetric ? &beta_links[a1p[la]*nmo+a1q[la]] : nullptr;
+        const npy_intp count = selected ? static_cast<npy_intp>(selected->size()) : nb1;
+        for (npy_intp index = 0; index < count; ++index) {
+            const npy_intp lb = selected ? (*selected)[index] : index;
             const npy_intp bra_det = bra_alpha * nbeta + b1bra[lb];
             const npy_intp ket_det = ket_alpha * nbeta + b1ket[lb];
             const double* bra_coeff = weighted_coeff_by_det.data() + bra_det * nroot;
             const double* ket_coeff = coeff_by_det.data() + ket_det * nroot;
             double value = 0.0;
-            for (npy_intp root = 0; root < nroot; ++root) {
-                value += bra_coeff[root] * ket_coeff[root];
+            if (use_symmetry && nroot == 3) {
+                value = bra_coeff[0] * ket_coeff[0]
+                      + bra_coeff[1] * ket_coeff[1]
+                      + bra_coeff[2] * ket_coeff[2];
+            } else {
+                for (npy_intp root = 0; root < nroot; ++root) {
+                    value += bra_coeff[root] * ket_coeff[root];
+                }
             }
             value *= alpha_phase * static_cast<double>(b1phase[lb]);
-            d2[idx4(nmo, a1p[la], a1q[la], b1p[lb], b1q[lb])] += value;
-            d2[idx4(nmo, b1p[lb], b1q[lb], a1p[la], a1q[la])] += value;
+            if constexpr (use_symmetry) {
+                opposite_density[idx4(nmo, a1p[la], a1q[la], b1p[lb], b1q[lb])] += value;
+            } else {
+                d2[idx4(nmo, a1p[la], a1q[la], b1p[lb], b1q[lb])] += value;
+                d2[idx4(nmo, b1p[lb], b1q[lb], a1p[la], a1q[la])] += value;
+            }
+        }
+    }
+    if constexpr (use_symmetry) {
+        for (npy_intp p = 0; p < nmo; ++p) {
+            for (npy_intp q = 0; q < nmo; ++q) {
+                for (npy_intp r = 0; r < nmo; ++r) {
+                    for (npy_intp s = 0; s < nmo; ++s) {
+                        const auto key = exchange_symmetric ? representative(p,q,r,s)
+                            : (p <= q ? idx4(nmo,p,q,r,s) : idx4(nmo,q,p,s,r));
+                        const double value = opposite_density[key];
+                        d2[idx4(nmo, p, q, r, s)] += value;
+                        d2[idx4(nmo, r, s, p, q)] += value;
+                    }
+                }
+            }
         }
     }
     Py_END_ALLOW_THREADS
@@ -6099,6 +6452,14 @@ PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
     PyTuple_SET_ITEM(result, 0, dm1_result);
     PyTuple_SET_ITEM(result, 1, dm2_result);
     return result;
+}
+
+PyObject* state_average_spin_rdms(PyObject*, PyObject* args) {
+    return state_average_spin_rdms_impl<true>(args);
+}
+
+PyObject* state_average_spin_rdms_reference(PyObject*, PyObject* args) {
+    return state_average_spin_rdms_impl<false>(args);
 }
 
 struct SpinFreeLink {
@@ -6138,6 +6499,65 @@ bool create_bit(std::uint64_t bits, npy_intp idx, std::uint64_t& out_bits, int& 
     phase = fermion_phase(bits, idx);
     out_bits = bits | (1ULL << static_cast<unsigned>(idx));
     return true;
+}
+
+PyObject* density_string_links(PyObject*, PyObject* args) {
+    PyObject* bits_obj = nullptr;
+    int nmo = 0;
+    if (!PyArg_ParseTuple(args, "Oi", &bits_obj, &nmo)) return nullptr;
+    ArrayRef bits_ref(bits_obj, NPY_UINT64, NPY_ARRAY_IN_ARRAY);
+    if (!bits_ref) return nullptr;
+    if (PyArray_NDIM(bits_ref.obj) != 1 || nmo < 0 || nmo > 62) {
+        PyErr_SetString(PyExc_ValueError, "Expected a bit-string vector and 0 <= nmo <= 62.");
+        return nullptr;
+    }
+    const npy_intp count = PyArray_SIZE(bits_ref.obj);
+    const auto* bits = static_cast<const npy_uint64*>(PyArray_DATA(bits_ref.obj));
+    std::vector<npy_intp> columns[12];
+    try {
+        std::unordered_map<std::uint64_t, npy_intp> lookup;
+        for (npy_intp i = 0; i < count; ++i) lookup[bits[i]] = i;
+        for (npy_intp ket = 0; ket < count; ++ket) {
+            for (int q = 0; q < nmo; ++q) {
+                std::uint64_t b1, b2, b3, b4;
+                int f1, f2, f3, f4;
+                if (!annihilate_bit(bits[ket], q, b1, f1)) continue;
+                for (int p = 0; p < nmo; ++p) {
+                    if (!create_bit(b1, p, b2, f2)) continue;
+                    const auto found = lookup.find(b2);
+                    if (found == lookup.end()) continue;
+                    const npy_intp row[] = {p, q, found->second, ket, f1*f2};
+                    for (int j = 0; j < 5; ++j) columns[j].push_back(row[j]);
+                }
+                for (int s = 0; s < nmo; ++s) {
+                    if (!annihilate_bit(b1, s, b2, f2)) continue;
+                    for (int r = 0; r < nmo; ++r) {
+                        if (!create_bit(b2, r, b3, f3)) continue;
+                        for (int p = 0; p < nmo; ++p) {
+                            if (!create_bit(b3, p, b4, f4)) continue;
+                            const auto found = lookup.find(b4);
+                            if (found == lookup.end()) continue;
+                            const npy_intp row[] = {p, q, r, s, found->second, ket, f1*f2*f3*f4};
+                            for (int j = 0; j < 7; ++j) columns[j+5].push_back(row[j]);
+                        }
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return PyErr_NoMemory();
+    }
+    PyObject* result = PyTuple_New(12);
+    if (result == nullptr) return nullptr;
+    for (int j = 0; j < 12; ++j) {
+        npy_intp dims[] = {static_cast<npy_intp>(columns[j].size())};
+        PyObject* array = PyArray_SimpleNew(1, dims, NPY_INTP);
+        if (array == nullptr) { Py_DECREF(result); return nullptr; }
+        if (dims[0]) std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject*>(array)),
+                                columns[j].data(), columns[j].size()*sizeof(npy_intp));
+        PyTuple_SET_ITEM(result, j, array);
+    }
+    return result;
 }
 
 inline npy_intp single_bit_index(std::uint64_t bits) {
@@ -6365,7 +6785,8 @@ double caspt2_connected_element_words(
                         const double* factor = factors + auxiliary * stride;
                         integral += factor[pq] * factor[rs];
                     }
-                    factor_cache->emplace(key, integral);
+                    // Bound per-worker storage across a full external-space pass.
+                    if (factor_cache->size() < 65536) factor_cache->emplace(key, integral);
                 }
             }
             value += 0.5 * static_cast<double>(phase1 * phase2 * phase3 * phase4) * integral;
@@ -6411,9 +6832,10 @@ PyObject* caspt2_direct_couplings_words(PyObject*, PyObject* args) {
     PyObject* indices_obj = Py_None;
     PyObject* groups_obj = Py_None;
     Py_ssize_t nmo_arg = 0;
+    int threads = 1;
     if (!PyArg_ParseTuple(
             args,
-            "OOOOOn|OOO",
+            "OOOOOn|OOOi",
             &rows_obj,
             &refs_obj,
             &ci_obj,
@@ -6422,7 +6844,12 @@ PyObject* caspt2_direct_couplings_words(PyObject*, PyObject* args) {
             &nmo_arg,
             &offsets_obj,
             &indices_obj,
-            &groups_obj)) {
+            &groups_obj,
+            &threads)) {
+        return nullptr;
+    }
+    if (threads < 1) {
+        PyErr_SetString(PyExc_ValueError, "threads must be positive.");
         return nullptr;
     }
     ArrayRef rows(rows_obj, NPY_UINT64, NPY_ARRAY_IN_ARRAY);
@@ -6557,7 +6984,7 @@ PyObject* caspt2_direct_couplings_words(PyObject*, PyObject* args) {
 
     Py_BEGIN_ALLOW_THREADS
     #ifdef _OPENMP
-    #pragma omp parallel
+    #pragma omp parallel num_threads(threads) if(threads > 1 && nrows >= 64)
     #endif
     {
     std::unordered_map<std::uint64_t, double> factor_cache;
@@ -8047,6 +8474,38 @@ void apply_spin_free_pair(
     }
 }
 
+void fill_evecs_and_t2(
+    const double* ci,
+    const std::vector<std::vector<SpinFreeLink>>& links,
+    npy_intp n,
+    npy_intp ndet,
+    double* evecs,
+    double* t2
+) {
+    const npy_intp n2 = n * n;
+
+    for (npy_intp pair = 0; pair < n2; ++pair) {
+        apply_spin_free_pair(
+            links[static_cast<std::size_t>(pair)],
+            ci,
+            evecs + pair * ndet,
+            ndet
+        );
+    }
+
+    for (npy_intp second = 0; second < n2; ++second) {
+        const double* base = evecs + second * ndet;
+        for (npy_intp first = 0; first < n2; ++first) {
+            apply_spin_free_pair(
+                links[static_cast<std::size_t>(first)],
+                base,
+                t2 + (first * n2 + second) * ndet,
+                ndet
+            );
+        }
+    }
+}
+
 void build_evecs_and_t2(
     const double* ci,
     const std::vector<std::vector<SpinFreeLink>>& links,
@@ -8055,31 +8514,9 @@ void build_evecs_and_t2(
     std::vector<double>& evecs,
     std::vector<double>& t2
 ) {
-    const npy_intp n2 = n * n;
-    const npy_intp n4 = n2 * n2;
-    evecs.assign(static_cast<std::size_t>(n2 * ndet), 0.0);
-    t2.assign(static_cast<std::size_t>(n4 * ndet), 0.0);
-
-    for (npy_intp pair = 0; pair < n2; ++pair) {
-        apply_spin_free_pair(
-            links[static_cast<std::size_t>(pair)],
-            ci,
-            evecs.data() + pair * ndet,
-            ndet
-        );
-    }
-
-    for (npy_intp second = 0; second < n2; ++second) {
-        const double* base = evecs.data() + second * ndet;
-        for (npy_intp first = 0; first < n2; ++first) {
-            apply_spin_free_pair(
-                links[static_cast<std::size_t>(first)],
-                base,
-                t2.data() + (first * n2 + second) * ndet,
-                ndet
-            );
-        }
-    }
+    evecs.resize(static_cast<std::size_t>(n * n * ndet));
+    t2.resize(static_cast<std::size_t>(n * n * n * n * ndet));
+    fill_evecs_and_t2(ci, links, n, ndet, evecs.data(), t2.data());
 }
 
 double dot_product(const double* lhs, const double* rhs, npy_intp n) {
@@ -8253,6 +8690,170 @@ PyObject* make_nevpt_terms_result(npy_intp n, PyObject** out0, PyObject** out1, 
     PyTuple_SET_ITEM(tuple, 1, *out1);
     PyTuple_SET_ITEM(tuple, 2, *out2);
     return tuple;
+}
+
+PyObject* contract_rdm_plan(PyObject*, PyObject* args) {
+    PyObject *lo,*ro,*mo,*po,*doo; int n;
+    if (!PyArg_ParseTuple(args,"OOOOOi",&lo,&ro,&mo,&po,&doo,&n)) return nullptr;
+    ArrayRef l(lo,NPY_INT64,NPY_ARRAY_IN_ARRAY),r(ro,NPY_INT64,NPY_ARRAY_IN_ARRAY),
+        mid(mo,NPY_INT64,NPY_ARRAY_IN_ARRAY),plan(po,NPY_INT64,NPY_ARRAY_IN_ARRAY),dm(doo,NPY_DOUBLE,NPY_ARRAY_IN_ARRAY);
+    if (!l||!r||!mid||!plan||!dm) return nullptr;
+    if (n<0 || n>64 || PyArray_NDIM(l.obj)!=2 || PyArray_NDIM(r.obj)!=2 || PyArray_NDIM(mid.obj)!=1 ||
+        PyArray_NDIM(plan.obj)!=2 || PyArray_DIM(plan.obj,1)<8 || PyArray_DIM(plan.obj,1)%2 || PyArray_NDIM(dm.obj)!=1) {
+        PyErr_SetString(PyExc_ValueError,"Invalid RDM contraction arrays."); return nullptr;
+    }
+    const auto nr=PyArray_DIM(l.obj,0),nc=PyArray_DIM(r.obj,0),nl=PyArray_DIM(l.obj,1),
+        nm=PyArray_SIZE(mid.obj),nv=nl+nm+PyArray_DIM(r.obj,1),width=PyArray_DIM(plan.obj,1);
+    auto *lv=(int64_t*)PyArray_DATA(l.obj),*rv=(int64_t*)PyArray_DATA(r.obj),*mv=(int64_t*)PyArray_DATA(mid.obj),*pv=(int64_t*)PyArray_DATA(plan.obj);
+    npy_intp offsets[4]={0,1,1+n*n,1+n*n+n*n*n*n};
+    if (PyArray_SIZE(dm.obj)!=offsets[3]+static_cast<npy_intp>(n)*n*n*n*n*n) {
+        PyErr_SetString(PyExc_ValueError,"Invalid packed RDM size."); return nullptr;
+    }
+    for (auto pair : {std::make_pair(lv,PyArray_SIZE(l.obj)),std::make_pair(rv,PyArray_SIZE(r.obj)),std::make_pair(mv,nm)})
+        for (npy_intp i=0;i<pair.second;++i) if(pair.first[i]<0 || pair.first[i]>=n) {
+            PyErr_SetString(PyExc_ValueError,"Active index outside RDM."); return nullptr;
+        }
+    for(npy_intp k=0;k<PyArray_DIM(plan.obj,0);++k) {
+        auto* t=pv+k*width;
+        if(t[1]<0||t[1]>6||t[1]%2) {PyErr_SetString(PyExc_ValueError,"Invalid RDM rank.");return nullptr;}
+        for(npy_intp j=2;j<width;++j) if((j<2+t[1] || j>=8) && (t[j]<-1||t[j]>=nv)) {
+            PyErr_SetString(PyExc_ValueError,"Invalid plan variable.");return nullptr;
+        }
+        for(npy_intp j=2;j<2+t[1];++j) if(t[j]<0) {PyErr_SetString(PyExc_ValueError,"Missing plan index.");return nullptr;}
+    }
+    npy_intp dims[2]={nr,nc};PyObject* out=PyArray_ZEROS(2,dims,NPY_DOUBLE,0);if(!out)return nullptr;
+    auto* y=(double*)PyArray_DATA((PyArrayObject*)out);auto* d=(double*)PyArray_DATA(dm.obj);
+    std::vector<int64_t> variables(nv);
+    Py_BEGIN_ALLOW_THREADS
+    for(npy_intp i=0;i<nr;++i) {
+        std::copy(lv+i*nl,lv+(i+1)*nl,variables.begin());std::copy(mv,mv+nm,variables.begin()+nl);
+        for(npy_intp j=0;j<nc;++j) {
+            std::copy(rv+j*(nv-nl-nm),rv+(j+1)*(nv-nl-nm),variables.begin()+nl+nm);
+            double value=0;
+            for(npy_intp k=0;k<PyArray_DIM(plan.obj,0);++k) {
+                auto* t=pv+k*width;bool keep=true;
+                for(npy_intp z=8;z+1<width && t[z]>=0;z+=2)
+                    if(t[z+1]<0 || variables[t[z]]!=variables[t[z+1]]) {keep=false;break;}
+                if(!keep)continue;
+                npy_intp index=0;for(int z=0;z<t[1];++z)index=index*n+variables[t[2+z]];
+                value+=t[0]*d[offsets[t[1]/2]+index];
+            }
+            y[i*nc+j]=value;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return out;
+}
+
+void fic_product(int m,int n,int k,const double* a,const double* b,double* c,bool transpose_b,double alpha,double beta) {
+#ifdef PYQED_HAVE_CBLAS
+    cblas_dgemm(101,111,transpose_b?112:111,m,n,k,alpha,a,k,b,transpose_b?k:n,beta,c,n);
+#else
+    for(int i=0;i<m;++i)for(int j=0;j<n;++j) {
+        double sum=0;for(int z=0;z<k;++z)sum+=a[i*k+z]*b[transpose_b?j*k+z:z*n+j];
+        c[i*n+j]=alpha*sum+(beta?beta*c[i*n+j]:0.);
+    }
+#endif
+}
+
+PyObject* apply_fic_graph(PyObject*,PyObject* args) {
+    PyObject *xo,*doo,*edges,*wo,*zo;
+    if(!PyArg_ParseTuple(args,"OOOOO",&xo,&doo,&edges,&wo,&zo))return nullptr;
+    ArrayRef x(xo,NPY_DOUBLE,NPY_ARRAY_IN_ARRAY),d(doo,NPY_DOUBLE,NPY_ARRAY_IN_ARRAY);
+    if(!x||!d)return nullptr;
+    auto valid=[](PyObject* o,int type){return PyArray_Check(o)&&PyArray_TYPE((PyArrayObject*)o)==type&&PyArray_ISCARRAY((PyArrayObject*)o);};
+    if(!PyList_Check(edges)||!valid(wo,NPY_DOUBLE)||!valid(zo,NPY_DOUBLE)||PyArray_NDIM(x.obj)!=1||PyArray_SIZE(x.obj)!=PyArray_SIZE(d.obj)) {
+        PyErr_SetString(PyExc_ValueError,"Invalid FIC action arrays.");return nullptr;
+    }
+    struct Edge {Py_ssize_t s,t,ns,nt,rs,rt;int64_t *ptr,*col;double *data,*matrix;};
+    std::vector<Edge> graph;
+    const auto size=PyArray_SIZE(x.obj);
+    for(Py_ssize_t i=0;i<PyList_Size(edges);++i) {
+        Edge e;PyObject *p,*c,*v,*m;
+        if(!PyArg_ParseTuple(PyList_GET_ITEM(edges,i),"nnnnnnOOOO",&e.s,&e.t,&e.ns,&e.nt,&e.rs,&e.rt,&p,&c,&v,&m))return nullptr;
+        if(!valid(p,NPY_INT64)||!valid(c,NPY_INT64)||!valid(v,NPY_DOUBLE)||!valid(m,NPY_DOUBLE)||
+           e.s<0||e.t<0||e.ns<0||e.nt<0||e.rs<=0||e.rt<=0||e.s>size||e.t>size||
+           e.ns>(size-e.s)/e.rs||e.nt>(size-e.t)/e.rt||
+           std::max({e.ns,e.nt,e.rs,e.rt})>std::numeric_limits<int>::max()||
+           PyArray_SIZE((PyArrayObject*)p)!=e.nt+1||PyArray_SIZE((PyArrayObject*)c)!=PyArray_SIZE((PyArrayObject*)v)||
+           PyArray_SIZE((PyArrayObject*)m)!=e.rs*e.rt||
+           PyArray_SIZE((PyArrayObject*)wo)<std::max(e.ns,e.nt)*std::min(e.rs,e.rt)||PyArray_SIZE((PyArrayObject*)zo)<std::max(e.ns,e.nt)*std::min(e.rs,e.rt)) {
+            PyErr_SetString(PyExc_ValueError,"Invalid FIC edge dimensions.");return nullptr;
+        }
+        e.ptr=(int64_t*)PyArray_DATA((PyArrayObject*)p);e.col=(int64_t*)PyArray_DATA((PyArrayObject*)c);
+        e.data=(double*)PyArray_DATA((PyArrayObject*)v);e.matrix=(double*)PyArray_DATA((PyArrayObject*)m);
+        if(e.ptr[0]!=0||e.ptr[e.nt]!=PyArray_SIZE((PyArrayObject*)v)) {PyErr_SetString(PyExc_ValueError,"Invalid CSR pointers.");return nullptr;}
+        for(Py_ssize_t j=0;j<e.nt;++j)if(e.ptr[j]<0||e.ptr[j]>e.ptr[j+1]) {PyErr_SetString(PyExc_ValueError,"Invalid CSR row.");return nullptr;}
+        for(Py_ssize_t j=0;j<e.ptr[e.nt];++j)if(e.col[j]<0||e.col[j]>=e.ns) {PyErr_SetString(PyExc_ValueError,"Invalid CSR column.");return nullptr;}
+        graph.push_back(e);
+    }
+    PyObject* out=PyArray_SimpleNew(1,&size,NPY_DOUBLE);if(!out)return nullptr;
+    auto *y=(double*)PyArray_DATA((PyArrayObject*)out),*v=(double*)PyArray_DATA(x.obj),*diag=(double*)PyArray_DATA(d.obj),
+         *w=(double*)PyArray_DATA((PyArrayObject*)wo),*z=(double*)PyArray_DATA((PyArrayObject*)zo);
+    Py_BEGIN_ALLOW_THREADS
+    for(npy_intp i=0;i<size;++i)y[i]=v[i]*diag[i];
+    for(const auto& e:graph) {
+        const auto *xs=v+e.s,*xt=v+e.t;auto *ys=y+e.s,*yt=y+e.t;
+        if(e.rt<=e.rs) {
+            fic_product(e.ns,e.rt,e.rs,xs,e.matrix,w,true,1.,0.);
+            std::fill(z,z+e.ns*e.rt,0.);
+            for(Py_ssize_t i=0;i<e.nt;++i)for(auto k=e.ptr[i];k<e.ptr[i+1];++k)
+                for(Py_ssize_t a=0;a<e.rt;++a) {yt[i*e.rt+a]-=e.data[k]*w[e.col[k]*e.rt+a];z[e.col[k]*e.rt+a]+=e.data[k]*xt[i*e.rt+a];}
+            fic_product(e.ns,e.rs,e.rt,z,e.matrix,ys,false,-1.,1.);
+        } else {
+            std::fill(w,w+e.nt*e.rs,0.);
+            for(Py_ssize_t i=0;i<e.nt;++i)for(auto k=e.ptr[i];k<e.ptr[i+1];++k)
+                for(Py_ssize_t a=0;a<e.rs;++a)w[i*e.rs+a]+=e.data[k]*xs[e.col[k]*e.rs+a];
+            fic_product(e.nt,e.rt,e.rs,w,e.matrix,yt,true,-1.,1.);
+            fic_product(e.nt,e.rs,e.rt,xt,e.matrix,z,false,1.,0.);
+            for(Py_ssize_t i=0;i<e.nt;++i)for(auto k=e.ptr[i];k<e.ptr[i+1];++k)
+                for(Py_ssize_t a=0;a<e.rs;++a)ys[e.col[k]*e.rs+a]-=e.data[k]*z[i*e.rs+a];
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return out;
+}
+
+PyObject* spin_free_excitation_pairs(PyObject*, PyObject* args) {
+    PyObject *ci_obj = nullptr, *binary_obj = nullptr;
+    int packed = 0;
+    if (!PyArg_ParseTuple(args, "OO|p", &ci_obj, &binary_obj, &packed)) return nullptr;
+    ArrayRef ci(ci_obj, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
+    ArrayRef binary(binary_obj, NPY_INT8, NPY_ARRAY_IN_ARRAY);
+    if (!ci || !binary || !validate_nevpt_ci_binary_inputs(ci.obj, binary.obj)) return nullptr;
+    const npy_intp n = PyArray_DIM(binary.obj, 2);
+    const npy_intp ndet = PyArray_DIM(ci.obj, 0);
+    std::vector<std::vector<SpinFreeLink>> links;
+    std::vector<std::uint64_t> bits;
+    if (!build_spin_free_links(binary.obj, links, bits)) return nullptr;
+    if (packed) {
+        const npy_intp n2 = n*n;
+        npy_intp sdims[3] = {n,n,ndet}, pdims[2] = {n2*(n2+1)/2,ndet};
+        PyObject* singles = PyArray_SimpleNew(3,sdims,NPY_DOUBLE);
+        PyObject* pairs = PyArray_SimpleNew(2,pdims,NPY_DOUBLE);
+        if (!singles || !pairs) { Py_XDECREF(singles); Py_XDECREF(pairs); return nullptr; }
+        auto* e = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(singles)));
+        auto* t = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(pairs)));
+        const auto* c = static_cast<const double*>(PyArray_DATA(ci.obj));
+        Py_BEGIN_ALLOW_THREADS
+        for (npy_intp a=0;a<n2;++a) apply_spin_free_pair(links[a],c,e+a*ndet,ndet);
+        npy_intp row=0;
+        for (npy_intp a=0;a<n2;++a)
+            for (npy_intp b=a;b<n2;++b,++row)
+                apply_spin_free_pair(links[a],e+b*ndet,t+row*ndet,ndet);
+        Py_END_ALLOW_THREADS
+        return Py_BuildValue("NN",singles,pairs);
+    }
+    npy_intp dims[5] = {n, n, n, n, ndet};
+    PyObject* result = PyArray_SimpleNew(5, dims, NPY_DOUBLE);
+    if (!result) return nullptr;
+    std::vector<double> evecs(static_cast<std::size_t>(n * n * ndet));
+    auto* output = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(result)));
+    const auto* input = static_cast<const double*>(PyArray_DATA(ci.obj));
+    Py_BEGIN_ALLOW_THREADS
+    fill_evecs_and_t2(input, links, n, ndet, evecs.data(), output);
+    Py_END_ALLOW_THREADS
+    return result;
 }
 
 PyObject* nevpt_spin_free_rdms123(PyObject*, PyObject* args) {
@@ -8976,7 +9577,7 @@ PyObject* native_capabilities(PyObject*, PyObject*) {
     const char* blas_provider = "none";
 #endif
     return Py_BuildValue(
-        "{s:O,s:s,s:O,s:O,s:O,s:O,s:O,s:O,s:i}",
+        "{s:O,s:s,s:O,s:O,s:O,s:O,s:O,s:O,s:O,s:i}",
         "cblas", have_cblas ? Py_True : Py_False,
         "blas_provider", blas_provider,
         "rhf_davidson", have_cblas ? Py_True : Py_False,
@@ -8984,6 +9585,7 @@ PyObject* native_capabilities(PyObject*, PyObject*) {
         "spin0_multiroot", Py_True,
         "spin0_initial_guess", Py_True,
         "factor_hessian_workspace", have_cblas ? Py_True : Py_False,
+        "core_active_hessian", have_cblas ? Py_True : Py_False,
         "state_average_rdms", Py_True,
         "spin0_native_max_roots", std::numeric_limits<int>::max()
     );
@@ -8995,13 +9597,16 @@ PyMethodDef methods[] = {
     {"ci_hamiltonian", ci_hamiltonian, METH_VARARGS, "Build the dense Slater-Condon CI Hamiltonian."},
     {"orbital_hessian_action_from_integrals", orbital_hessian_action_from_integrals, METH_VARARGS, "Apply the dense orbital Hessian action without materializing derivative ERIs."},
     {"create_factor_hessian_workspace", create_factor_hessian_workspace, METH_VARARGS, "Create a persistent native factorized orbital-Hessian workspace."},
+    {"factor_hessian_workspace_info", factor_hessian_workspace_info, METH_VARARGS, "Describe Hessian workspace scratch and auxiliary blocking."},
     {"apply_factor_hessian_workspace", apply_factor_hessian_workspace, METH_VARARGS, "Apply a native factorized orbital-Hessian workspace to one or more rotations."},
     {"scatter_opposite_spin_rdm2", scatter_opposite_spin_rdm2, METH_VARARGS, "Accumulate opposite-spin spin-string RDM2 contractions in place."},
     {"state_average_spin_rdms", state_average_spin_rdms, METH_VARARGS, "Build weighted multiroot spin-traced active-space 1- and 2-RDMs."},
+    {"state_average_spin_rdms_reference", state_average_spin_rdms_reference, METH_VARARGS, "Validation-only full-orientation RDM contraction."},
     {"sigma_compact_spin_string", sigma_compact_spin_string, METH_VARARGS, "Apply the RHF spin-string compact direct-CI sigma kernel."},
     {"sigma_compact_spin0_pair", sigma_compact_spin0_pair, METH_VARARGS, "Apply the spin-adapted pair-space RHF direct-CI sigma kernel."},
     {"create_spin0_pair_workspace", create_spin0_pair_workspace, METH_VARARGS, "Create a persistent packed-BLAS restricted direct-CI workspace."},
     {"apply_spin0_pair_workspace_det", apply_spin0_pair_workspace_det, METH_VARARGS, "Apply a packed-BLAS workspace to a determinant-space CI vector."},
+    {"apply_spin0_pair_workspace", apply_spin0_pair_workspace, METH_VARARGS, "Apply a packed-BLAS workspace to a symmetric pair-space CI vector."},
     {"davidson_spin0_pair", davidson_spin0_pair, METH_VARARGS, "Solve low spin0-pair direct-CI roots with a native block Davidson loop."},
     {"davidson_rhf_workspace", davidson_rhf_workspace, METH_VARARGS, "Solve low restricted direct-CI roots in a persistent packed-BLAS workspace."},
     {"sigma_values_conn", sigma_values_conn, METH_VARARGS, "Apply precomputed connection-value direct-CI sigma to one or more CI vectors."},
@@ -9013,12 +9618,16 @@ PyMethodDef methods[] = {
     {"caspt2_strong_contract", caspt2_strong_contract, METH_VARARGS, "Reduce CASPT2 determinant couplings into strongly contracted class energies."},
     {"caspt2_en_coupled_contract", caspt2_en_coupled_contract, METH_VARARGS, "Build the coupled strong-contracted EN CASPT2 metric and denominator matrix."},
     {"caspt2_solve_contracted", caspt2_solve_contracted, METH_VARARGS, "Solve a dense real-shifted contracted CASPT2 linear system."},
+    {"contract_rdm_plan", contract_rdm_plan, METH_VARARGS, "Evaluate spin-free RDM plans without broadcast temporaries."},
+    {"apply_fic_graph", apply_fic_graph, METH_VARARGS, "Apply coupled FIC blocks with reusable work buffers."},
+    {"spin_free_excitation_pairs", spin_free_excitation_pairs, METH_VARARGS, "Build E_pq E_rs CI using compiled excitation links."},
     {"nevpt_spin_free_rdms123", nevpt_spin_free_rdms123, METH_VARARGS, "Build spin-free active 1-, 2-, and 3-RDMs for native SC-NEVPT2."},
     {"nevpt_a22_4rdm_energy", nevpt_a22_4rdm_energy, METH_VARARGS, "Contract the SC-NEVPT2 Si A22 4-RDM numerator terms without materializing A22."},
     {"nevpt_a16_4rdm_terms", nevpt_a16_4rdm_terms, METH_VARARGS, "Build contracted A16 4-RDM terms without materializing the full 4-RDM."},
     {"nevpt_a22_4rdm_terms", nevpt_a22_4rdm_terms, METH_VARARGS, "Build contracted A22 4-RDM terms without materializing the full 4-RDM."},
     {"nevpt_a16_a22_4rdm_terms", nevpt_a16_a22_4rdm_terms, METH_VARARGS, "Build contracted A16 and A22 4-RDM terms using one shared determinant workspace."},
     {"single_string_links", single_string_links, METH_VARARGS, "Build single-excitation spin-string links."},
+    {"density_string_links", density_string_links, METH_VARARGS, "Build complete one- and two-body density operator links."},
     {"double_string_links", double_string_links, METH_VARARGS, "Build double-excitation spin-string links."},
     {nullptr, nullptr, 0, nullptr},
 };

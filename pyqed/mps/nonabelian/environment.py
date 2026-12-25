@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import os
-import ctypes
-import sys
 import time
 import weakref
+from array import array as integer_array
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
+from pyqed.memory import release_free_numeric_pages as _release_free_numeric_pages
 
 from .contraction import normalize_site_tensor_layout
 from .coupling import clebsch_gordan, ordered_two_m_values
@@ -50,37 +51,13 @@ from pyqed.symmetry import IrrepTensor
 from pyqed.mps.su2 import SU2Irrep
 
 
-@lru_cache(maxsize=1)
-def _numeric_allocator_relief():
-    """Return the platform allocator's free-page release hook, if available."""
-
-    try:
-        if sys.platform == "darwin":
-            library = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-            hook = library.malloc_zone_pressure_relief
-            hook.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-            hook.restype = ctypes.c_size_t
-            return lambda: hook(None, 0)
-        if sys.platform.startswith("linux"):
-            library = ctypes.CDLL(None)
-            hook = library.malloc_trim
-            hook.argtypes = [ctypes.c_size_t]
-            hook.restype = ctypes.c_int
-            return lambda: hook(0)
-    except (AttributeError, OSError):
-        pass
-    return None
+_BOUNDARY_ROUTE_CACHE_MAX_BYTES = 4 * 1024**2
 
 
-def _release_free_numeric_pages():
-    """Return freed large numerical arenas to the OS when supported."""
-
-    hook = _numeric_allocator_relief()
-    if hook is not None:
-        hook()
 
 
 _USE_REAL_RANK_COUPLED_ACCUMULATE = True
+_BOUNDARY_ZERO_COMPACTION_MIN_BYTES = 64 * 1024**2
 _IDENTITY_MPO_CORE_CACHE = {}
 _RANK_COUPLED_REAL_TERM_COALESCE = (
     os.environ.get("PYQED_SU2_RANK_COUPLED_COALESCE_TERMS", "0")
@@ -120,16 +97,23 @@ def _su2_kernel_module():
     return module
 
 
+def _has_material_imaginary_part(array):
+    """Check the real-buffer tolerance without allocating a converted buffer."""
+    arr = np.asarray(array)
+    if arr.dtype.kind != "c" or not arr.size:
+        return False
+    scale = max(1.0, float(np.max(np.abs(arr.real))))
+    tolerance = 64.0 * np.finfo(np.float64).eps * scale
+    return float(np.max(np.abs(arr.imag))) > tolerance
+
+
 def _real64_contiguous_or_none(array):
     """Return a real float64 buffer, or ``None`` for genuinely complex data."""
 
     arr = np.asarray(array)
+    if _has_material_imaginary_part(arr):
+        return None
     if arr.dtype.kind == "c":
-        if arr.size:
-            scale = max(1.0, float(np.max(np.abs(arr.real))))
-            tolerance = 64.0 * np.finfo(np.float64).eps * scale
-            if float(np.max(np.abs(arr.imag))) > tolerance:
-                return None
         arr = arr.real
     if arr.dtype == np.float64 and arr.flags.c_contiguous:
         return arr
@@ -249,9 +233,14 @@ def _uses_channel_resolved_local_basis(two_site, W1, W2, *, rank_coupled):
             )
             for factor in normal_complementary
         )
-    return all(
-        bool(getattr(factor, "fully_reduced_identity", False))
-        for factor in factors
+    # Generic rank-coupled Hamiltonians need the same intermediate-spin
+    # channels as the identity metric, not only normal/complementary MPOs.
+    return (
+        two_site.metadata.get("physical_basis") == "fully_reduced_su2"
+        or all(
+            bool(getattr(factor, "fully_reduced_identity", False))
+            for factor in factors
+        )
     )
 
 
@@ -359,7 +348,7 @@ _DIAG_BLOCK_PATH = _cached_einsum_path(
     (2, 2),
 )
 _RANK_COUPLED_SMALL_CONTRACTION_WORK = int(
-    os.environ.get("PYQED_SU2_RANK_COUPLED_ACCUMULATE_WORK", "1000000000")
+    os.environ.get("PYQED_SU2_RANK_COUPLED_ACCUMULATE_WORK", "65536")
 )
 _RANK_COUPLED_GREEDY_CONTRACTION_WORK = int(
     os.environ.get("PYQED_SU2_RANK_COUPLED_GREEDY_WORK", "8000000")
@@ -392,6 +381,20 @@ def _rank_coupled_right_work(A_conj, W_block, F_block, B_block):
     )
 
 
+def _left_virtual_products(environment, bra, ket):
+    """Contract singleton-physical virtual matrices once per left channel."""
+    if bra.shape[1] * ket.shape[0] <= bra.shape[0] * ket.shape[1]:
+        return (bra.T @ environment) @ ket
+    return bra.T @ (environment @ ket)
+
+
+def _right_virtual_products(bra, environment, ket):
+    """Contract singleton-physical virtual matrices once per right channel."""
+    if bra.shape[0] * ket.shape[1] <= bra.shape[1] * ket.shape[0]:
+        return (bra @ environment) @ ket.T
+    return bra @ (environment @ ket.T)
+
+
 def _contract_rank_coupled_left_step(E_block, A_conj, W_block, B_block):
     """
     Contract one left environment update term without dynamic path planning.
@@ -403,6 +406,12 @@ def _contract_rank_coupled_left_step(E_block, A_conj, W_block, B_block):
     :returns: Contribution with indices ``yrs``.
     """
 
+    work = _rank_coupled_left_work(E_block, A_conj, W_block, B_block)
+    if W_block.shape[2:] == (1, 1) and work >= 16384:
+        a, b = A_conj[:, 0, :], B_block[:, 0, :]
+        products = _left_virtual_products(E_block, a, b)
+        return (W_block[:, :, 0, 0].T @ products.reshape(products.shape[0], -1)).reshape(
+            W_block.shape[1], a.shape[1], b.shape[1])
     if (
         E_block.shape[0] == 1
         and W_block.shape[0] == 1
@@ -447,6 +456,12 @@ def _contract_rank_coupled_right_step(A_conj, W_block, F_block, B_block):
     :returns: Contribution with indices ``xij``.
     """
 
+    work = _rank_coupled_right_work(A_conj, W_block, F_block, B_block)
+    if W_block.shape[2:] == (1, 1) and work >= 16384:
+        a, b = A_conj[:, 0, :], B_block[:, 0, :]
+        products = _right_virtual_products(a, F_block, b)
+        return (W_block[:, :, 0, 0] @ products.reshape(products.shape[0], -1)).reshape(
+            W_block.shape[0], a.shape[0], b.shape[0])
     if (
         F_block.shape[0] == 1
         and W_block.shape[0] == 1
@@ -1451,21 +1466,56 @@ def _right_reduced_recoupling_coeff(
     return np.vdot(left_basis, projected) / norm
 
 
+def _contextual_environment_core(W, sectors, *, left):
+    """Reuse NC recoupling without changing the environment's metric convention."""
+    owner = getattr(W, "normal_complementary_owner", None)
+    if (owner is None or not getattr(W, "normal_complementary_fully_reduced", False)
+            or getattr(W, "normal_complementary_contextual_python_reference", False)):
+        return None
+    q_lb, q_lk, q_pb, q_pk, q_rb, q_rk = sectors
+    boundary = (q_lb, q_lk) if left else (q_rb, q_rk)
+    next_pair = (q_rb, q_rk) if left else (q_lb, q_lk)
+    blocks = owner.contextual_core(
+        W.normal_complementary_site, q_pb.charge, q_pk.charge,
+        *(_sector_irrep(q).two_j for q in boundary),
+        _sector_irrep(q_pb).two_j, _sector_irrep(q_pk).two_j,
+        *(_sector_irrep(q).two_j for q in next_pair), left,
+        bool(getattr(W, "normal_complementary_right_dual", False)))
+    if not left:
+        # Contextual right cores include the connection metric; environment
+        # transport applies it separately. Undo it only on supported rows.
+        for (source, target), block in blocks.items():
+            rank = W.left_channel_irreps[source]
+            weights = np.asarray([_component_basis_norm(q_lb, q_lk, rank, m)
+                                  for m in ordered_two_m_values(rank)])
+            if np.any(weights == 0):
+                return None
+            blocks[source, target] = block / weights[:, None, None, None]
+    return blocks
+
+
 def _left_reduced_rank_coupled_block(W, q_lb, q_lk, q_pb, q_pk, q_rb, q_rk):
+    # Virtual charges constrain routing, not spin recoupling. Physical charges
+    # must remain in the key because they select local fermionic operators.
     cache_key = (
         "left",
-        q_lb,
-        q_lk,
+        _sector_irrep(q_lb),
+        _sector_irrep(q_lk),
         q_pb,
         q_pk,
-        q_rb,
-        q_rk,
+        _sector_irrep(q_rb),
+        _sector_irrep(q_rk),
         bool(getattr(W, "normal_complementary_right_dual", False)),
         id(getattr(W, "normal_complementary_plan", None)),
     )
     cache = W._environment_reduced_block_cache
     if cache_key in cache:
         return cache[cache_key]
+    compiled = _contextual_environment_core(
+        W, (q_lb, q_lk, q_pb, q_pk, q_rb, q_rk), left=True)
+    if compiled is not None:
+        cache[cache_key] = compiled
+        return compiled
     reduced = {}
     dense_block = W.dense_blocks.get((q_pb, q_pk))
     dtype = _mpo_dtype(W)
@@ -1552,6 +1602,13 @@ def _left_reduced_rank_coupled_block(W, q_lb, q_lk, q_pb, q_pk, q_rb, q_rk):
 
     for term in W.reduced_terms:
         op_rank = _reduced_operator_rank(term.reduced_operator)
+        operator_blocks = {}
+        for component in ordered_two_m_values(op_rank):
+            block = term.reduced_operator.component_block(component, q_pb, q_pk)
+            if block is not None and np.any(block):
+                operator_blocks[int(component)] = block
+        if not operator_blocks:
+            continue
         for left_idx, right_idx, visible_coeff in iter_virtual_routes(
             term.visible_virtual_block
         ):
@@ -1709,7 +1766,7 @@ def _left_reduced_rank_coupled_block(W, q_lb, q_lk, q_pb, q_pk, q_rb, q_rk):
                             and left_irrep.two_j == 1
                         ):
                             dual_factor = -1.0
-                        op_block = term.reduced_operator.component_block(component, q_pb, q_pk)
+                        op_block = operator_blocks.get(int(component))
                         if op_block is None:
                             continue
                         recoupled = _left_reduced_recoupling_coeff(
@@ -1741,20 +1798,26 @@ def _left_reduced_rank_coupled_block(W, q_lb, q_lk, q_pb, q_pk, q_rb, q_rk):
 
 
 def _right_reduced_rank_coupled_block(W, q_lb, q_lk, q_pb, q_pk, q_rb, q_rk):
+    # As on the left, share spin recoupling without merging physical charges.
     cache_key = (
         "right",
-        q_lb,
-        q_lk,
+        _sector_irrep(q_lb),
+        _sector_irrep(q_lk),
         q_pb,
         q_pk,
-        q_rb,
-        q_rk,
+        _sector_irrep(q_rb),
+        _sector_irrep(q_rk),
         bool(getattr(W, "normal_complementary_right_dual", False)),
         id(getattr(W, "normal_complementary_plan", None)),
     )
     cache = W._environment_reduced_block_cache
     if cache_key in cache:
         return cache[cache_key]
+    compiled = _contextual_environment_core(
+        W, (q_lb, q_lk, q_pb, q_pk, q_rb, q_rk), left=False)
+    if compiled is not None:
+        cache[cache_key] = compiled
+        return compiled
     reduced = {}
     dense_block = W.dense_blocks.get((q_pb, q_pk))
     dtype = _mpo_dtype(W)
@@ -1840,6 +1903,13 @@ def _right_reduced_rank_coupled_block(W, q_lb, q_lk, q_pb, q_pk, q_rb, q_rk):
 
     for term in W.reduced_terms:
         op_rank = _reduced_operator_rank(term.reduced_operator)
+        operator_blocks = {}
+        for component in ordered_two_m_values(op_rank):
+            block = term.reduced_operator.component_block(component, q_pb, q_pk)
+            if block is not None and np.any(block):
+                operator_blocks[int(component)] = block
+        if not operator_blocks:
+            continue
         for left_idx, right_idx, visible_coeff in iter_virtual_routes(
             term.visible_virtual_block
         ):
@@ -1997,7 +2067,7 @@ def _right_reduced_rank_coupled_block(W, q_lb, q_lk, q_pb, q_pk, q_rb, q_rk):
                             and left_irrep.two_j == 1
                         ):
                             dual_factor = -1.0
-                        op_block = term.reduced_operator.component_block(component, q_pb, q_pk)
+                        op_block = operator_blocks.get(int(component))
                         if op_block is None:
                             continue
                         recoupled = _right_reduced_recoupling_coeff(
@@ -2264,7 +2334,7 @@ class LeftBlock(_BlockEnvironment):
                     self,
                     ket_site,
                 )
-                return LeftBlock(data, rank_coupled=True)
+                return LeftBlock(_compact_zero_boundary_map(data), rank_coupled=True)
             data, packed, topology_revision, numeric_revision = cpp_result
             return LeftBlock(
                 data,
@@ -2333,7 +2403,7 @@ class RightBlock(_BlockEnvironment):
                     self,
                     ket_site,
                 )
-                return RightBlock(data, rank_coupled=True)
+                return RightBlock(_compact_zero_boundary_map(data), rank_coupled=True)
             data, packed, topology_revision, numeric_revision = cpp_result
             return RightBlock(
                 data,
@@ -2475,7 +2545,7 @@ def _packed_boundary_labels(packed):
     header = np.asarray([array.size for array in topology_arrays], dtype=np.int64)
     sector_quantum_numbers = []
     for sector in packed.sector_codec.sectors:
-        charge = getattr(sector, "charge", None)
+        charge = getattr(sector, "packed_charge", getattr(sector, "charge", None))
         irrep = getattr(sector, "irrep", None)
         two_j = getattr(irrep, "two_j", None)
         if two_j is None:
@@ -2563,68 +2633,69 @@ def _empty_packed_boundary_from_specs(output_specs, *, side, bond):
     return packed, {key: index for index, key in enumerate(ordered_keys)}
 
 
-def _contract_rank_coupled_boundary_cpp(
-    W,
-    A,
-    E_map,
-    B,
-    *,
-    moving_environment,
-    side,
-    parent_bond,
-    child_bond,
-    numeric_revision,
-):
-    """Plan one reduced boundary update and execute all numerical routes in C++."""
+def _compact_zero_boundary_map(data):
+    """Drop zero channels without packing or copying Python-owned arrays."""
+    total = sum(block.nbytes for channels in data.values() for block in channels.values())
+    if total < _BOUNDARY_ZERO_COMPACTION_MIN_BYTES:
+        return data
+    kept = {}
+    retained = 0
+    for key, channels in data.items():
+        blocks = {channel: block for channel, block in channels.items()
+                  if np.count_nonzero(block)}
+        if blocks:
+            kept[key] = RankCoupledChannelBlocks(blocks, len(channels))
+            retained += sum(block.nbytes for block in blocks.values())
+    return kept if kept and retained <= .75 * total else data
 
-    if (
-        not isinstance(W, RankCoupledMPO)
-        or parent_bond is None
-        or child_bond is None
-        or not hasattr(moving_environment, "advance_boundary")
-    ):
-        return None
-    side = str(side).lower()
-    edge = "left" if side == "left" else "right"
-    packed_parent = E_map.ensure_packed(side=side, bond=int(parent_bond))
-    if packed_parent is None:
-        return None
-    # LETTA commonly carries numerically real tensors in complex arrays.  Keep
-    # those on the real boundary store installed by the local contextual
-    # action; only select the complex route when the parent or site tensors
-    # contain a material imaginary component.  A genuinely complex MPOCore block
-    # is caught by ``register`` below and falls back to the Python contraction.
-    complex_update = bool(
-        _real64_contiguous_or_none(packed_parent.block_pool.data) is None
-        or any(
-            _real64_contiguous_or_none(block) is None
-            for block in A.data.values()
-        )
-        or any(
-            _real64_contiguous_or_none(block) is None
-            for block in B.data.values()
-        )
+
+def _compact_zero_boundary_blocks(packed):
+    """Remove exactly zero operator channels from large reduced arenas.
+
+    This changes numerical storage, not the virtual basis. Every boundary
+    update rescans its values; small and wholly zero arenas remain unchanged.
+    """
+    pool = packed.block_pool
+    if pool.data.nbytes < _BOUNDARY_ZERO_COMPACTION_MIN_BYTES:
+        return packed
+    keep = {
+        i for i in range(pool.offsets.size - 1)
+        if np.count_nonzero(pool.data[int(pool.offsets[i]):int(pool.offsets[i + 1])])
+    }
+    retained = sum(int(pool.offsets[i + 1] - pool.offsets[i]) for i in keep)
+    if not keep or retained > .75 * pool.data.size:
+        return packed
+    sectors = packed.sector_codec.sectors
+    rows, arrays = [], []
+    for row, ket_id in enumerate(packed.ket_sector_ids):
+        entries = []
+        for entry in range(int(packed.entry_offsets[row]), int(packed.entry_offsets[row + 1])):
+            channels = []
+            for i in range(int(packed.channel_offsets[entry]), int(packed.channel_offsets[entry + 1])):
+                if i in keep:
+                    channels.append((int(packed.channel_ids[i]), len(arrays)))
+                    arrays.append(pool.array(i))
+            if channels:
+                entries.append((sectors[int(packed.out_sector_ids[entry])], tuple(channels)))
+        if entries:
+            rows.append((sectors[int(ket_id)], tuple(entries)))
+    return type(packed).from_rows(
+        rows, arrays, side=packed.side, bond=packed.bond,
+        representation=packed.representation,
     )
-    if complex_update and not hasattr(moving_environment, "advance_boundary_complex"):
-        return None
-    if (
-        not complex_update
-        and getattr(W, "normal_complementary_owner", None) is moving_environment
-        and getattr(W, "normal_complementary_plan", None) is not None
-    ):
-        return _contract_normal_complementary_boundary_cpp(
-            W,
-            A,
-            E_map,
-            B,
-            moving_environment=moving_environment,
-            side=side,
-            parent_bond=parent_bond,
-            child_bond=child_bond,
-            numeric_revision=numeric_revision,
-        )
 
+
+def _plan_rank_coupled_boundary(W, A, packed_parent, B, *, side, complex_update=False,
+                               require_real=False, grouped_routes=False):
+    """Build reduced routes independently of parent/output storage ownership.
+
+    Sparse transport groups four integer indices per route by output block,
+    avoiding per-route Python tuples and repeated sector keys. Within each
+    output block, insertion order preserves the original contraction sum.
+    """
+    edge = "left" if side == "left" else "right"
     sectors = tuple(packed_parent.sector_codec.sectors)
+    support = getattr(packed_parent.block_pool, 'has_nonzero', None)
     parent_blocks = {}
     for row_index, ket_id in enumerate(packed_parent.ket_sector_ids):
         q_in = sectors[int(ket_id)]
@@ -2637,10 +2708,20 @@ def _contract_rank_coupled_boundary_cpp(
             parent_blocks[(q_out, q_in)] = {
                 int(packed_parent.channel_ids[channel_index]): int(channel_index)
                 for channel_index in range(channel_start, channel_stop)
+                if (support(channel_index) if support is not None else
+                    np.any(packed_parent.block_pool.array(channel_index)))
             }
 
-    a_entries_by_edge = _rank_coupled_site_entries_by_edge(A, edge)
-    b_entries_by_edge = _rank_coupled_site_entries_by_edge(B, edge)
+    # Recompute numerical support for each update: a currently zero tensor can
+    # become active at the next optimization step.
+    def supported_entries(tensor):
+        return {
+            sector: tuple(entry for entry in entries if np.any(entry[2]))
+            for sector, entries in _rank_coupled_site_entries_by_edge(tensor, edge).items()
+        }
+
+    a_entries_by_edge = supported_entries(A)
+    b_entries_by_edge = (a_entries_by_edge if A is B else supported_entries(B))
     bra_arrays = []
     ket_arrays = []
     mpo_arrays = []
@@ -2649,7 +2730,7 @@ def _contract_rank_coupled_boundary_cpp(
     bra_indices = {}
     ket_indices = {}
     mpo_indices = {}
-    routes = []
+    routes = {} if grouped_routes else []
     output_specs = {}
     reduced_cache = {}
     reduced_physical = (
@@ -2662,24 +2743,29 @@ def _contract_rank_coupled_boundary_cpp(
     )
 
     def register(array, arrays, index, *, block_key=None, keys=None):
+        key = id(array)
+        found = index.get(key)
+        if found is not None:
+            return int(found)
         packed = (
             np.ascontiguousarray(array, dtype=np.complex128)
             if complex_update
             else _real64_contiguous_or_none(array)
         )
         if packed is None:
+            if require_real:
+                raise NotImplementedError('Boundary routes require genuinely complex execution')
             return None
-        key = id(packed)
-        found = index.get(key)
-        if found is None:
-            found = len(arrays)
-            index[key] = found
-            arrays.append(packed)
-            if keys is not None:
-                keys.append(block_key)
+        found = len(arrays)
+        index[key] = found
+        arrays.append(packed)
+        if keys is not None:
+            keys.append(block_key)
         return int(found)
 
     for (q_boundary_bra, q_boundary_ket), channel_map in parent_blocks.items():
+        if not channel_map:
+            continue
         a_entries = a_entries_by_edge.get(q_boundary_bra)
         b_entries = b_entries_by_edge.get(q_boundary_ket)
         if not a_entries or not b_entries:
@@ -2806,17 +2892,86 @@ def _contract_rank_coupled_boundary_cpp(
                         raise ValueError(
                             "SU(2) boundary routes disagree on an output block shape."
                         )
-                    routes.append(
-                        (
-                            int(parent_index),
-                            int(bra_index),
-                            int(ket_index),
-                            int(mpo_index),
-                            output_key,
-                        )
-                    )
+                    if grouped_routes:
+                        group = routes.get(output_key)
+                        if group is None:
+                            group = routes[output_key] = integer_array('q')
+                        group.extend((parent_index, bra_index, ket_index, mpo_index))
+                    else:
+                        routes.append((parent_index, bra_index, ket_index, mpo_index, output_key))
     if not routes:
         return None
+
+    return bra_arrays, ket_arrays, mpo_arrays, bra_keys, ket_keys, routes, output_specs
+
+
+def _contract_rank_coupled_boundary_cpp(
+    W,
+    A,
+    E_map,
+    B,
+    *,
+    moving_environment,
+    side,
+    parent_bond,
+    child_bond,
+    numeric_revision,
+):
+    """Plan one reduced boundary update and execute all numerical routes in C++."""
+
+    if (
+        not isinstance(W, RankCoupledMPO)
+        or parent_bond is None
+        or child_bond is None
+        or not hasattr(moving_environment, "advance_boundary")
+    ):
+        return None
+    side = str(side).lower()
+    edge = "left" if side == "left" else "right"
+    packed_parent = E_map.ensure_packed(side=side, bond=int(parent_bond))
+    if packed_parent is None:
+        return None
+    # LETTA commonly carries numerically real tensors in complex arrays.  Keep
+    # those on the real boundary store installed by the local contextual
+    # action; only select the complex route when the parent or site tensors
+    # contain a material imaginary component.  A genuinely complex MPOCore block
+    # is caught by ``register`` below and falls back to the Python contraction.
+    complex_update = bool(
+        _has_material_imaginary_part(packed_parent.block_pool.data)
+        or any(
+            _has_material_imaginary_part(block)
+            for block in A.data.values()
+        )
+        or any(
+            _has_material_imaginary_part(block)
+            for block in B.data.values()
+        )
+    )
+    if complex_update and not hasattr(moving_environment, "advance_boundary_complex"):
+        return None
+    if (
+        not complex_update
+        and getattr(W, "normal_complementary_owner", None) is moving_environment
+        and getattr(W, "normal_complementary_plan", None) is not None
+    ):
+        return _contract_normal_complementary_boundary_cpp(
+            W,
+            A,
+            E_map,
+            B,
+            moving_environment=moving_environment,
+            side=side,
+            parent_bond=parent_bond,
+            child_bond=child_bond,
+            numeric_revision=numeric_revision,
+        )
+
+    plan = _plan_rank_coupled_boundary(
+        W, A, packed_parent, B, side=side, complex_update=complex_update,
+    )
+    if plan is None:
+        return None
+    bra_arrays, ket_arrays, mpo_arrays, bra_keys, ket_keys, routes, output_specs = plan
 
     output_table, output_indices = _empty_packed_boundary_from_specs(
         output_specs,
@@ -2845,7 +3000,8 @@ def _contract_rank_coupled_boundary_cpp(
     from .su2_qchem_plan import PackedArrayPool
 
     bra_pool = PackedArrayPool.from_arrays(bra_arrays)
-    ket_pool = PackedArrayPool.from_arrays(ket_arrays)
+    ket_pool = (bra_pool if A is B and bra_keys == ket_keys
+                else PackedArrayPool.from_arrays(ket_arrays))
     mpo_pool = PackedArrayPool.from_arrays(mpo_arrays)
     labels, topology_revision = _packed_boundary_labels(output_table)
     numeric_revision = int(
@@ -2984,6 +3140,17 @@ def _contract_rank_coupled_boundary_cpp(
         _array_cache=None,
     )
     output_table = replace(output_table, block_pool=output_pool)
+    if not complex_update and not bool(getattr(W, "fully_reduced_identity", False)):
+        compact = _compact_zero_boundary_blocks(output_table)
+        if compact is not output_table:
+            output_table = compact
+            labels, topology_revision = _packed_boundary_labels(output_table)
+            moving_environment.release_boundary(side, int(child_bond))
+            moving_environment.install_boundary(
+                side, int(child_bond), output_table.block_pool.data,
+                output_table.block_pool.offsets, labels,
+                int(topology_revision), int(numeric_revision),
+            )
     data = _PackedRankCoupledEnvironmentMap(
         output_table,
         n_channels=(
@@ -3142,6 +3309,7 @@ def _pack_normal_complementary_boundary_routes_cpp(
     )
     specs = {}
     output_keys = [None] * int(output_specs.shape[0])
+    allowed_outputs = np.zeros(len(output_keys), dtype=bool)
     for (
         next_bra,
         next_ket,
@@ -3150,6 +3318,16 @@ def _pack_normal_complementary_boundary_routes_cpp(
         ket_dim,
         output_id,
     ) in output_specs:
+        bra_spin = int(next_sectors[int(next_bra)].irrep.two_j)
+        ket_spin = int(next_sectors[int(next_ket)].irrep.two_j)
+        operator_spin = int(output_quantum_numbers[int(output_channel), 1])
+        # A reduced boundary is an irreducible operator between these sectors.
+        # Forbidden spin triangles are exactly zero, independent of tensors.
+        if (operator_spin < abs(bra_spin - ket_spin)
+                or operator_spin > bra_spin + ket_spin
+                or (bra_spin + ket_spin + operator_spin) % 2):
+            continue
+        allowed_outputs[int(output_id)] = True
         output_key = (
             next_sectors[int(next_bra)],
             next_sectors[int(next_ket)],
@@ -3161,13 +3339,17 @@ def _pack_normal_complementary_boundary_routes_cpp(
             int(bra_dim),
             int(ket_dim),
         )
+    if not np.all(allowed_outputs):
+        integer_routes = integer_routes[allowed_outputs[integer_routes[:, 6]]]
+    if not integer_routes.size:
+        return None
     output_table, output_indices = _empty_packed_boundary_from_specs(
         specs,
         side=side,
         bond=int(child_bond),
     )
     output_remap = np.asarray(
-        [output_indices[key] for key in output_keys],
+        [output_indices[key] if key is not None else -1 for key in output_keys],
         dtype=np.int64,
     )
     integer_routes[:, 6] = output_remap[integer_routes[:, 6]]
@@ -3284,10 +3466,8 @@ def _contract_normal_complementary_boundary_cpp(
         cached_route_plan is not None
         and cached_route_plan.get("routes") is None
     ):
-        # A fully C++ half sweep may replace the action stored for this bond
-        # after Python discarded its duplicate route array. Repack the compact
-        # topology for this explicit reference/expectation contraction instead
-        # of assuming that the last C++ action still has this cache revision.
+        # Oversized route arrays are discarded after use. Repack their topology
+        # rather than assuming that the compiled owner still has this revision.
         cached_route_plan = None
     if cached_route_plan is None:
         cached_route_plan = _pack_normal_complementary_boundary_routes_cpp(
@@ -3373,19 +3553,20 @@ def _contract_normal_complementary_boundary_cpp(
         def register(array, arrays, keys, index, source_keys):
             nonlocal cacheable
             source_array = np.asarray(array)
+            array_id = id(source_array)
+            found = index.get(array_id)
+            if found is not None:
+                return int(found)
             real = _real64_contiguous_or_none(source_array)
             if real is None:
                 return None
-            array_id = id(source_array)
-            found = index.get(array_id)
-            if found is None:
-                found = len(arrays)
-                index[array_id] = found
-                arrays.append(real)
-                source_key = source_keys.get(array_id)
-                if source_key is None:
-                    cacheable = False
-                keys.append(source_key)
+            found = len(arrays)
+            index[array_id] = found
+            arrays.append(real)
+            source_key = source_keys.get(array_id)
+            if source_key is None:
+                cacheable = False
+            keys.append(source_key)
             return int(found)
 
         for (q_boundary_bra, q_boundary_ket), channel_map in parent_blocks.items():
@@ -3527,7 +3708,7 @@ def _contract_normal_complementary_boundary_cpp(
                     and key != route_cache_key
                 ):
                     route_cache.pop(key)
-            route_cache[route_cache_key] = {
+            cached_route_plan = {
                 "bra_keys": tuple(bra_keys),
                 "ket_keys": tuple(ket_keys),
                 "routes": integer_routes,
@@ -3536,6 +3717,7 @@ def _contract_normal_complementary_boundary_cpp(
                 "topology_revision": int(topology_revision),
                 "route_topology_revision": int(route_topology_revision),
             }
+            route_cache[route_cache_key] = cached_route_plan
     numeric_revision = int(
         1 if numeric_revision is None else numeric_revision
     )
@@ -3596,7 +3778,8 @@ def _contract_normal_complementary_boundary_cpp(
         from .su2_qchem_plan import PackedArrayPool
 
         bra_pool = PackedArrayPool.from_arrays(bra_arrays)
-        ket_pool = PackedArrayPool.from_arrays(ket_arrays)
+        ket_pool = (bra_pool if A is B and bra_keys == ket_keys
+                    else PackedArrayPool.from_arrays(ket_arrays))
         values, _same_topology = (
             moving_environment.advance_normal_complementary_boundary(
                 side,
@@ -3624,7 +3807,13 @@ def _contract_normal_complementary_boundary_cpp(
             )
         )
     if cached_route_plan is not None:
-        cached_route_plan["routes"] = None
+        retained_bytes = sum(
+            record["routes"].nbytes
+            for record in route_cache.values()
+            if record.get("routes") is not None
+        )
+        if retained_bytes > _BOUNDARY_ROUTE_CACHE_MAX_BYTES:
+            cached_route_plan["routes"] = None
     output_pool = replace(
         output_table.block_pool,
         data=np.ascontiguousarray(values, dtype=np.float64),
@@ -3632,6 +3821,16 @@ def _contract_normal_complementary_boundary_cpp(
         _array_cache=None,
     )
     output_table = replace(output_table, block_pool=output_pool)
+    compact = _compact_zero_boundary_blocks(output_table)
+    if compact is not output_table:
+        output_table = compact
+        labels, topology_revision = _packed_boundary_labels(output_table)
+        moving_environment.release_boundary(side, int(child_bond))
+        moving_environment.install_boundary(
+            side, int(child_bond), output_table.block_pool.data,
+            output_table.block_pool.offsets, labels,
+            int(topology_revision), int(numeric_revision),
+        )
     data = _PackedRankCoupledEnvironmentMap(
         output_table,
         n_channels=int(
@@ -3817,8 +4016,18 @@ def _contract_from_left_blocks_rank_coupled(W, A, E_map, B):
                     _RANK_COUPLED_SMALL_CONTRACTION_WORK,
                 ):
                     continue
+                virtual_products = {}
                 for left_idx, right_idx, w_block in reduced:
                     if left_idx >= len(e_arrays):
+                        continue
+                    e_block = e_arrays[left_idx]
+                    if w_block.shape[2:] == (1, 1) and _rank_coupled_left_work(e_block, A_conj, w_block, B_arr) >= 16384:
+                        products = virtual_products.get(left_idx)
+                        if products is None:
+                            products = _left_virtual_products(e_block, A_conj[:, 0, :], B_arr[:, 0, :])
+                            virtual_products[left_idx] = products
+                        target[right_idx] += (w_block[:, :, 0, 0].T @ products.reshape(products.shape[0], -1)).reshape(
+                            w_block.shape[1], bra_dim, ket_dim)
                         continue
                     target[right_idx] += _contract_rank_coupled_left_step(
                         e_arrays[left_idx],
@@ -4068,8 +4277,18 @@ def _contract_from_right_blocks_rank_coupled(W, A, F_map, B):
                     _RANK_COUPLED_SMALL_CONTRACTION_WORK,
                 ):
                     continue
+                virtual_products = {}
                 for left_idx, right_idx, w_block in reduced:
                     if right_idx >= len(f_arrays):
+                        continue
+                    f_block = f_arrays[right_idx]
+                    if w_block.shape[2:] == (1, 1) and _rank_coupled_right_work(A_conj, w_block, f_block, B_arr) >= 16384:
+                        products = virtual_products.get(right_idx)
+                        if products is None:
+                            products = _right_virtual_products(A_conj[:, 0, :], f_block, B_arr[:, 0, :])
+                            virtual_products[right_idx] = products
+                        target[left_idx] += (w_block[:, :, 0, 0] @ products.reshape(products.shape[0], -1)).reshape(
+                            w_block.shape[0], bra_dim, ket_dim)
                         continue
                     target[left_idx] += _contract_rank_coupled_right_step(
                         A_conj,
@@ -4942,6 +5161,89 @@ def build_dense_bond_operator(sites, mpo_factors, bond, two_site_template):
     )
 
 
+class _ArrayLRU:
+    """A local byte-bounded cache for immutable contraction intermediates."""
+
+    def __init__(self, budget):
+        self.budget = int(budget)
+        self.nbytes = 0
+        self.values = OrderedDict()
+
+    def get(self, key, compute):
+        if key in self.values:
+            self.values.move_to_end(key)
+            return self.values[key]
+        value = compute()
+        if value.nbytes <= self.budget:
+            while self.values and self.nbytes + value.nbytes > self.budget:
+                _, old = self.values.popitem(last=False)
+                self.nbytes -= old.nbytes
+            self.values[key] = value
+            self.nbytes += value.nbytes
+        return value
+
+
+def one_site_reduced_adjoint(bra, ket, core, left, right, *, cache_bytes=8 * 2**20):
+    """Collect reduced adjoint blocks; see ``iter_one_site_reduced_adjoint``."""
+    return dict(iter_one_site_reduced_adjoint(bra, ket, core, left, right,
+                                            cache_bytes=cache_bytes))
+
+
+def iter_one_site_reduced_adjoint(bra, ket, core, left, right, *, cache_bytes=8 * 2**20):
+    """Contract a rank-coupled reduced operator into bra parameter blocks.
+
+    Wigner--Eckart contraction adapted from Weichselbaum, Physical Review B
+    86, 245124 (2012), https://doi.org/10.1103/PhysRevB.86.245124. Inputs use
+    channel-resolved reduced boundaries; this forms no magnetic-state basis.
+    Sparse boundaries are decoded one channel at a time. Weighted-right and
+    ket-absorption caches each retain at most ``cache_bytes``; individual
+    contraction temporaries and the returned action are outside that budget.
+    Ket products are shared across bra blocks with the same left sector and
+    remain valid only for this frozen local action.
+    Channel contributions use compensated accumulation, with one correction
+    array for the current bra block, to reduce cancellation in residual audits.
+    """
+    if not np.isfinite(cache_bytes) or cache_bytes < 0:
+        raise ValueError('The local action cache budget must be finite and nonnegative')
+    ket_blocks = {
+        key: np.ascontiguousarray(value.real)
+        if np.iscomplexobj(value) and not np.any(value.imag) else value
+        for key, value in ket.data.items()
+        if np.any(value)
+    }
+    weighted=_ArrayLRU(cache_bytes)
+    products=_ArrayLRU(cache_bytes)
+    for (lb,pb,rb), template in bra.data.items():
+        out = np.zeros_like(template, dtype=complex)
+        correction = np.zeros_like(out)
+        for (lk,pk,rk),b in ket_blocks.items():
+            e,f=left.get((lb,lk)),right.get((rb,rk))
+            if e is None or f is None: continue
+            terms=_left_reduced_rank_coupled_block(core,lb,lk,pb,pk,rb,rk)
+            for (lc,rc),w in (terms or {}).items():
+                lc,rc=int(lc),int(rc)
+                if lc not in e or rc not in f: continue
+                key=(rb,rk,rc)
+                def weight_right():
+                    irrep=core.right_channel_irreps[rc]
+                    weights=np.array([_component_basis_norm(rb,rk,irrep,m) for m in ordered_two_m_values(irrep)])
+                    return f[rc]*weights[:,None,None]
+                weighted_right=weighted.get(key,weight_right)
+                if w.shape[2:]==(1,1):
+                    components=np.einsum('xy,yrs->xrs',w[:,:,0,0],weighted_right)
+                    product=products.get((lb,lk,pk,rk,lc),lambda: e[lc]@b[:,0,:])
+                    contribution = np.sum(product@components.transpose(0,2,1),axis=0)[:,None,:]
+                else:
+                    contribution = np.einsum('xij,xypq,jqs,yrs->ipr',e[lc],w,b,weighted_right,optimize=True)
+                adjusted = contribution-correction
+                updated = out+adjusted
+                correction[:] = (updated-out)-adjusted
+                out[:] = updated
+                del contribution, adjusted, updated
+        yield (lb, pb, rb), out
+
+
+
 @dataclass
 class BlockSparseEnvironmentChain:
     """
@@ -4967,6 +5269,8 @@ class BlockSparseEnvironmentChain:
         require_symbolic_payloads=False,
         sweep_direction=None,
         reuse_prebuilt_boundary_side=None,
+        boundaries_only=False,
+        target_bond=None,
     ):
         """
         Build block-sparse renormalized environments for a chain.
@@ -4985,9 +5289,18 @@ class BlockSparseEnvironmentChain:
             ``renormalized_blocks`` from the previous sweep.  That side is not
             rebuilt here, making the sweep use the stack as a moving
             environment.
+        :param target_bond: For a standalone local solve, construct only the
+            left and right prefixes needed by this bond. Other entries are
+            unavailable; this chain must not be used for a sweep.
         :returns: :class:`BlockSparseEnvironmentChain`.
+
+        ``boundaries_only=True`` initializes just the two endpoint blocks for
+        subsequent exact checkpoint/recomputation of a frozen chain. It cannot
+        be combined with a persistent renormalized stack.
         """
 
+        if boundaries_only and renormalized_blocks is not None:
+            raise ValueError("Endpoint-only construction cannot use a persistent stack.")
         if len(sites) != len(mpo_factors):
             raise ValueError("BlockSparseEnvironmentChain requires one MPOCore core per site tensor.")
         if len(sites) < 2:
@@ -5010,6 +5323,13 @@ class BlockSparseEnvironmentChain:
                 raise ValueError("A left-to-right sweep can only reuse the right boundary side.")
             if sweep_direction == "rl" and reuse_prebuilt_boundary_side != "left":
                 raise ValueError("A right-to-left sweep can only reuse the left boundary side.")
+        if target_bond is not None:
+            if (renormalized_blocks is not None or boundaries_only
+                    or sweep_direction is not None):
+                raise ValueError("A target bond requires standalone boundary construction.")
+            if int(target_bond) != target_bond or not 0 <= target_bond < len(sites) - 1:
+                raise ValueError("target_bond is outside the chain.")
+            target_bond = int(target_bond)
         sites = [normalize_site_tensor_layout(site) for site in sites]
 
         site_layouts = [_tensor_dense_layout(site) for site in sites]
@@ -5063,8 +5383,12 @@ class BlockSparseEnvironmentChain:
 
         rank_coupled = _is_rank_coupled_chain(sparse_mpo_factors)
         nsites = len(sites)
+        left_stop = nsites - 1 if target_bond is None else target_bond
+        right_stop = 0 if target_bond is None else target_bond + 1
         build_left = sweep_direction is None or sweep_direction == "rl"
         build_right = sweep_direction is None or sweep_direction == "lr"
+        if boundaries_only:
+            build_left = build_right = False
         if reuse_prebuilt_boundary_side == "left":
             build_left = False
         elif reuse_prebuilt_boundary_side == "right":
@@ -5114,7 +5438,7 @@ class BlockSparseEnvironmentChain:
                         ),
                     )
                 left_envs = [initial_left]
-                for i in range(nsites - 1):
+                for i in range(left_stop):
                     left_envs.append(
                         left_envs[-1].advance(
                             sparse_mpo_factors[i],
@@ -5147,7 +5471,7 @@ class BlockSparseEnvironmentChain:
                         ),
                     )
                 right_envs = [initial_right]
-                for i in range(nsites - 1, 0, -1):
+                for i in range(nsites - 1, right_stop, -1):
                     right_envs.append(
                         right_envs[-1].advance(
                             sparse_mpo_factors[i],
@@ -5169,7 +5493,7 @@ class BlockSparseEnvironmentChain:
             )
             if build_left:
                 left_envs = [initial_left]
-                for i in range(nsites - 1):
+                for i in range(left_stop):
                     left_envs.append(
                         left_envs[-1].advance(
                             sparse_mpo_factors[i],
@@ -5187,7 +5511,7 @@ class BlockSparseEnvironmentChain:
             )
             if build_right:
                 right_envs = [initial_right]
-                for i in range(nsites - 1, 0, -1):
+                for i in range(nsites - 1, right_stop, -1):
                     right_envs.append(
                         right_envs[-1].advance(
                             sparse_mpo_factors[i],
@@ -5199,6 +5523,9 @@ class BlockSparseEnvironmentChain:
                 right_envs = list(reversed(right_envs))
             else:
                 right_envs = [None] * (nsites - 1) + [initial_right]
+        if target_bond is not None:
+            left_envs.extend([None] * (nsites - len(left_envs)))
+            right_envs = [None] * (nsites - len(right_envs)) + right_envs
         chain = cls(
             list(sites),
             list(sparse_mpo_factors),
@@ -5211,6 +5538,60 @@ class BlockSparseEnvironmentChain:
         )
         chain.store_boundary_blocks()
         return chain
+
+    def iter_right_boundaries(self, stride):
+        """Yield frozen-chain right blocks in site order, consuming storage.
+
+        Retain segment endpoints, then reconstruct each segment exactly with
+        the same reduced contractions. Storage is O(n/stride + stride) blocks,
+        not a byte limit; a single block can still be large. No truncation or
+        change to the SU(2) representation is introduced. This iterator owns
+        the right stack, including buffers in a core's boundary owner.
+        """
+        if int(stride) != stride or stride < 1:
+            raise ValueError("stride must be a positive integer")
+        stride = int(stride)
+        if self.renormalized_blocks is not None:
+            raise ValueError("Checkpoint iteration cannot use a persistent stack")
+        n = len(self.sites)
+        if len(self.right_envs) != n or self.right_envs[-1] is None:
+            raise ValueError("Checkpoint iteration requires an initialized right endpoint")
+
+        def advance(block, i):
+            return block.advance(
+                self.mpo_factors[i], self.sites[i], self.sites[i],
+                phys_slices=self.site_layouts[i]['sector_slices'][1],
+                moving_environment=getattr(self.mpo_factors[i],
+                                           'normal_complementary_owner', None),
+                parent_bond=i, child_bond=i - 1, numeric_revision=n - i)
+
+        def release(i):
+            owner = getattr(self.mpo_factors[i], 'normal_complementary_owner', None)
+            if owner is not None:
+                owner.release_boundary('right', i)
+
+        try:
+            current = self.right_envs[-1]
+            self.right_envs[:-1] = [None] * (n - 1)
+            for i in range(n - 1, stride - 1, -1):
+                current = advance(current, i)
+                if self.right_envs[i] is None:
+                    release(i)
+                if i % stride == 0:
+                    self.right_envs[i - 1] = current
+            del current
+            for begin in range(0, n, stride):
+                end = min(begin + stride, n) - 1
+                for i in range(end, begin, -1):
+                    self.right_envs[i - 1] = advance(self.right_envs[i], i)
+                for i in range(begin, end + 1):
+                    yield i, self.right_envs[i]
+                    self.right_envs[i] = None
+                    release(i)
+        finally:
+            self.right_envs.clear()
+            for i in range(n):
+                release(i)
 
     def store_boundary_blocks(self):
         """
@@ -6089,7 +6470,10 @@ class LocalTransitionPlan:
     The fixed half of the chain is contracted once.  Each subsequent
     ``contract`` call only absorbs the varying bra/ket tensor and the shorter
     unfixed half.  Rank-coupled MPOCore cores remain in their reduced
-    Wigner--Eckart representation throughout.
+    Wigner--Eckart representation throughout. Optional ``ket_sites`` supplies
+    a distinct fixed ket chain for spatial-group transitions. An optional
+    ``boundary_cache`` shares contracted prefixes/suffixes across plans. It
+    must be scoped to immutable tensor/MPO snapshots and cleared after updates.
     """
 
     site: int
@@ -6099,9 +6483,11 @@ class LocalTransitionPlan:
     rank_coupled: bool
     direction: str
     anchor: object
+    ket_sites: tuple | None = None
 
     @classmethod
-    def build(cls, sites, mpo_factors, site, *, direction=None):
+    def build(cls, sites, mpo_factors, site, *, direction=None, ket_sites=None,
+              boundary_cache=None):
         if len(sites) != len(mpo_factors):
             raise ValueError(
                 "LocalTransitionPlan requires one MPOCore core per site tensor."
@@ -6112,8 +6498,30 @@ class LocalTransitionPlan:
         if site < 0 or site >= len(sites):
             raise IndexError(f"Site {site} is outside a chain of length {len(sites)}.")
 
-        sites = tuple(normalize_site_tensor_layout(tensor) for tensor in sites)
-        layouts = tuple(_tensor_dense_layout(tensor) for tensor in sites)
+        source_sites = tuple(sites)
+        source_ket = source_sites if ket_sites is None else tuple(ket_sites)
+        def prepare(tensor):
+            key = ("tensor_layout", id(tensor))
+            cached = None if boundary_cache is None else boundary_cache.get(key)
+            if cached is None:
+                normalized = normalize_site_tensor_layout(tensor)
+                cached = (tensor, normalized, _tensor_dense_layout(normalized))
+                if boundary_cache is not None:
+                    boundary_cache[key] = cached
+            return cached
+
+        if boundary_cache is None:
+            sites = tuple(normalize_site_tensor_layout(tensor) for tensor in source_sites)
+            ket_sites = sites if ket_sites is None else tuple(
+                normalize_site_tensor_layout(tensor) for tensor in source_ket)
+            layouts = tuple(_tensor_dense_layout(tensor) for tensor in ket_sites)
+        else:
+            sites = tuple(prepare(tensor)[1] for tensor in source_sites)
+            prepared_ket = tuple(prepare(tensor) for tensor in source_ket)
+            ket_sites = tuple(item[1] for item in prepared_ket)
+            layouts = tuple(item[2] for item in prepared_ket)
+        if len(ket_sites) != len(sites):
+            raise ValueError("Bra and ket chains must have equal lengths")
         factors = tuple(
             _normalize_block_sparse_mpo_factors(
                 mpo_factors,
@@ -6142,13 +6550,24 @@ class LocalTransitionPlan:
                     _initial_left_env_blocks(layouts[0], factors[0]),
                     rank_coupled=False,
                 )
+            prefix = ("lr", tuple(id(core) for core in mpo_factors))
+            dependencies = []
             for index in range(site):
+                dependencies.extend((source_sites[index], source_ket[index]))
+                prefix += (id(source_sites[index]), id(source_ket[index]))
+                cached = None if boundary_cache is None else boundary_cache.get(prefix)
+                if cached is not None:
+                    anchor = cached[0]
+                    continue
                 anchor = anchor.advance(
                     factors[index],
                     sites[index],
-                    sites[index],
+                    ket_sites[index],
                     phys_slices=None if rank_coupled else phys_slices[index],
                 )
+                if boundary_cache is not None:
+                    # Hold sources alive: tensor identities must not be recycled.
+                    boundary_cache[prefix] = (anchor, tuple(dependencies), tuple(mpo_factors))
         else:
             direction = "rl"
             if rank_coupled:
@@ -6161,13 +6580,24 @@ class LocalTransitionPlan:
                     _initial_right_env_blocks(layouts[-1], factors[-1]),
                     rank_coupled=False,
                 )
+            prefix = ("rl", tuple(id(core) for core in mpo_factors))
+            dependencies = []
             for index in range(len(sites) - 1, site, -1):
+                dependencies.extend((source_sites[index], source_ket[index]))
+                prefix += (id(source_sites[index]), id(source_ket[index]))
+                cached = None if boundary_cache is None else boundary_cache.get(prefix)
+                if cached is not None:
+                    anchor = cached[0]
+                    continue
                 anchor = anchor.advance(
                     factors[index],
                     sites[index],
-                    sites[index],
+                    ket_sites[index],
                     phys_slices=None if rank_coupled else phys_slices[index],
                 )
+                if boundary_cache is not None:
+                    # Hold sources alive: tensor identities must not be recycled.
+                    boundary_cache[prefix] = (anchor, tuple(dependencies), tuple(mpo_factors))
 
         return cls(
             site=site,
@@ -6177,6 +6607,7 @@ class LocalTransitionPlan:
             rank_coupled=rank_coupled,
             direction=direction,
             anchor=anchor,
+            ket_sites=ket_sites,
         )
 
     @property
@@ -6204,7 +6635,7 @@ class LocalTransitionPlan:
                 env = env.advance(
                     self.mpo_factors[index],
                     self.sites[index],
-                    self.sites[index],
+                    self.ket_sites[index] if self.ket_sites is not None else self.sites[index],
                     phys_slices=(
                         None if self.rank_coupled else self.phys_slices[index]
                     ),
@@ -6214,7 +6645,7 @@ class LocalTransitionPlan:
                 env = env.advance(
                     self.mpo_factors[index],
                     self.sites[index],
-                    self.sites[index],
+                    self.ket_sites[index] if self.ket_sites is not None else self.sites[index],
                     phys_slices=(
                         None if self.rank_coupled else self.phys_slices[index]
                     ),

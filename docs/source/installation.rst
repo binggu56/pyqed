@@ -29,20 +29,22 @@ The PyPI release can lag behind the development branch.  Before following a
 
    python -c "from importlib.metadata import version; print(version('pyqed'))"
 
-Current development tree
-------------------------
+Testing 1.0.0rc1
+----------------
 
-To work from the current ``bg`` development branch:
+To work from the **1.0.0rc1** source candidate:
 
 .. code-block:: bash
 
-   git clone --branch bg https://github.com/binggu56/pyqed.git
+   git clone --branch release/1.0.0rc1 --single-branch https://github.com/binggu56/pyqed.git
    cd pyqed
    python -m pip install -e .
 
 The default source build compiles the required qchem accelerators and needs a
-supported C/C++ toolchain. It builds only the qchem extension group, which
-keeps the normal installation focused:
+supported C/C++ toolchain. It builds the qchem and MPS groups, including
+the reduced SU(2) extension. Use a fresh checkout or install the candidate
+wheel in an empty environment. To install from the checkout without an
+editable link:
 
 .. code-block:: bash
 
@@ -87,11 +89,18 @@ normally use ``-fopenmp``.  On macOS, install Homebrew ``libomp`` or provide a
 runtime with ``PYQED_OPENMP_PREFIX``.  Automatic discovery prefers Homebrew
 over the active Conda environment because an older Conda runtime can be placed
 first on the Python extension search path.  Both the install-time SU(2) kernel
-and runtime-built dense Davidson kernel link the selected runtime by its full
+and optional dense Davidson kernel link the selected runtime by its full
 path so they cannot silently select different ``libomp.dylib`` files.
 ``PYQED_MPS_OPENMP=0`` disables OpenMP, while ``PYQED_MPS_OPENMP=1`` makes a
 missing runtime a build error.  Runtime thread selection is explicit through
 ``DMRG(..., n_threads=N)`` rather than solely through ``OMP_NUM_THREADS``.
+
+The dense Davidson extension is built during installation when supported.
+To request a local rebuild if it is missing, set
+``PYQED_MPS_AUTO_CPP_DAVIDSON=1`` before importing PyQED.
+For the optional TDVP runtime build use ``PYQED_MPS_AUTO_CPP_TDVP=1``.
+Symbolic oscillator operators require ``.[symbolic]``. Dense tensor-train
+conversion in the optional DMRG overlap path requires TensorLy.
 
 For a redistributable macOS wheel, build against a ``libomp`` whose deployment
 target covers the supported macOS versions and bundle or repair that runtime
