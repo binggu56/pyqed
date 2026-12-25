@@ -275,7 +275,7 @@ def _run_h2(atom):
     mol = Molecule(atom=atom, unit="bohr", basis="sto-3g")
     mol.build(eri="dense", aosym="s1", options={"eri_backend": "cpp"})
     mf = RHF(mol).run()
-    casci = CASCI(mf, ncas=2, nelecas=2).run(nstates=1)
+    casci = CASCI(mf, ncas=2, nelecas=2, multiplicity=1).run(nstates=1, method="csf")
     dmrg = DMRG(
         mf,
         ncas=2,
@@ -316,7 +316,10 @@ def test_cross_geometry_su2_overlap_is_exact_and_determinant_free(monkeypatch):
         return_info=True,
     )
 
-    np.testing.assert_allclose(actual, cas_bra.overlap(cas_ket), atol=1.0e-8)
+    # The two solvers choose eigenvector phases independently at each geometry.
+    np.testing.assert_allclose(np.abs(actual), np.abs(cas_bra.overlap(cas_ket)), atol=1.0e-8)
+    reverse = su2_biorthogonal_overlap(dmrg_ket, dmrg_bra)
+    np.testing.assert_allclose(actual, reverse.conj().T, atol=1.0e-8)
     np.testing.assert_allclose(dmrg_bra.overlap(dmrg_bra), [[1.0]], atol=1.0e-10)
     assert info["backend"] == "su2"
     assert info['tol'] == 1e-8

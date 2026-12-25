@@ -138,6 +138,7 @@ jobs:
             tests/test_caspt2.py::test_single_state_caspt2_accepts_csf_coefficients \
             tests/test_multiplet_dmrg.py::test_multiplet_dmrg_rdms_match_ci \
             tests/test_hubbard_su2_dmrg.py::test_owned_reduced_sweeps_match_ed_and_export_current_state \
+            tests/test_su2_orbital_overlap.py::test_cross_geometry_su2_overlap_is_exact_and_determinant_free \
             tests/test_qchem_su2_dmrgscf.py::test_dmrgscf_defaults_to_fully_reduced_su2
 
   heom-extra:
