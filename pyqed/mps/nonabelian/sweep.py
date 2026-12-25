@@ -7,7 +7,6 @@ Minimal sweep drivers for fixed-layout non-Abelian tensor chains.
 from __future__ import annotations
 
 import inspect
-import resource
 import sys
 import time
 import numpy as np
@@ -56,7 +55,16 @@ from .update import _expand_two_site_support, two_site_update
 
 
 def _peak_rss_bytes():
-    """Return this process's peak resident set size in bytes."""
+    """Return this process's peak resident set size in bytes, or zero if unavailable."""
+
+    if sys.platform == "win32":
+        try:
+            import psutil
+        except ImportError:
+            return 0
+        return int(psutil.Process().memory_info().peak_wset)
+
+    import resource
 
     value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     return value if sys.platform == "darwin" else value * 1024

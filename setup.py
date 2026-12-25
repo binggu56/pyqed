@@ -6,6 +6,7 @@
 import glob
 import importlib.util
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -358,6 +359,10 @@ def _extensions_to_build():
                 extra_link_args=accelerate_link_args + mps_openmp_link_args,
                 optional=True,
             ))
+        su2_compile_args = cpp_compile_args
+        if sys.platform == "darwin" and platform.machine() == "x86_64":
+            # Apple Clang 17 crashes on the large generated Cython unit at -O3.
+            su2_compile_args = ["-std=c++17", "-O2", "-g0"]
         extensions.append(
             Extension(
                 "pyqed.mps.nonabelian._su2_kernel",
@@ -380,7 +385,7 @@ def _extensions_to_build():
                 ],
                 include_dirs=cpp_include_dirs,
                 language="c++",
-                extra_compile_args=cpp_compile_args + mps_openmp_compile_args,
+                extra_compile_args=su2_compile_args + mps_openmp_compile_args,
                 extra_link_args=accelerate_link_args + mps_openmp_link_args + (
                     ["-ldl"] if sys.platform.startswith("linux") else []
                 ),

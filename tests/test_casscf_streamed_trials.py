@@ -1,5 +1,6 @@
 """Trial energies must not allocate a complete transformed RI tensor."""
 
+from copy import copy
 from types import SimpleNamespace
 
 import numpy as np
@@ -127,11 +128,18 @@ def test_streamed_casscf_matches_materialized_trials(monkeypatch):
         monkeypatch.setattr(solver, "_RotatedFactorRHF", create)
         make = solver._make_factor_integral_casci
 
-        def checked(*args, **kwargs):
-            mc = make(*args, **kwargs)
-            frozen = kwargs.get("frozen_mf")
+        def checked(h1, pair, coeff, nstates, ci0=None, frozen_mf=None):
+            frozen = frozen_mf
+            mc = make(h1, pair, coeff, nstates, ci0=ci0, frozen_mf=frozen)
             if stream and frozen is not None:
                 assert frozen._materialized is None
+                # Compare roots at identical orbitals without changing solver caches.
+                factors = basis.mo_pair_factors(frozen._source, frozen._rotation, packed=True)
+                reference = copy(solver)
+                full = SecondOrderCASSCF._make_factor_integral_casci(
+                    reference, h1, factors, coeff, nstates, ci0=ci0
+                )
+                np.testing.assert_allclose(mc.e_tot, full.e_tot, atol=5e-9, rtol=0)
                 trials.append(frozen)
             return mc
 
@@ -141,7 +149,8 @@ def test_streamed_casscf_matches_materialized_trials(monkeypatch):
         runs.append(solver)
     assert trials
     assert all(t._materialized is None for t in trials)
-    np.testing.assert_allclose(runs[0].e_tot, runs[1].e_tot, atol=5e-9, rtol=0)
+    # Only the equally weighted mean is stationary at the optimized orbitals.
+    np.testing.assert_allclose(np.mean(runs[0].e_tot), np.mean(runs[1].e_tot), atol=1e-10, rtol=0)
     assert all(s.history[-1]["gradient_norm"] < 1e-7 for s in runs)
 
 

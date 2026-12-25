@@ -87,7 +87,7 @@ def _check_graph(state, name='state'):
     if unsupported or (getattr(state, "graph", ()) and getattr(state, "tie", None) not in {'physical', 'fusion'}):
         raise NotImplementedError(
             f"Unsupported {name} graph ties for orbital transformation: "
-            f"tie={getattr(state, "tie", None)!r}, edges={unsupported or getattr(state, "graph", ())!r}. "
+            f"tie={getattr(state, 'tie', None)!r}, edges={unsupported or getattr(state, 'graph', ())!r}. "
             "Only untied states and NN/NNN physical or fusion ties are supported."
         )
 
