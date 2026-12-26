@@ -129,7 +129,7 @@ test("exports the research-first PyQED homepage", async () => {
     html,
     /<h1[^>]*>[\s\S]*Electronic structure and[\s\S]*quantum dynamics in Python\./i,
   );
-  assert.match(html, /<code>pip install pyqed<\/code>/i);
+  assert.match(html, /<code>pip install pyqed==1\.0\.0<\/code>/i);
   assert.match(html, /Open the User Guide/i);
   assert.match(
     html,
@@ -175,11 +175,15 @@ test("exports the research-first PyQED homepage", async () => {
   );
   assert.ok(jsonLdMatch, "software JSON-LD should be rendered");
   const jsonLd = JSON.parse(jsonLdMatch[1]);
-  assert.equal(jsonLd.softwareVersion, "0.3.0");
-  assert.equal(jsonLd.downloadUrl, "https://pypi.org/project/pyqed/0.3.0/");
-  assert.equal(jsonLd.releaseNotes, "https://github.com/binggu56/pyqed/releases/tag/v0.3.0");
+  assert.equal(jsonLd.softwareVersion, "1.0.0");
+  assert.equal(jsonLd.downloadUrl, "https://pypi.org/project/pyqed/1.0.0/");
+  assert.equal(jsonLd.releaseNotes, "https://github.com/binggu56/pyqed/blob/pyqed-v1.0.0/HISTORY.rst");
   assert.equal(jsonLd.maintainer.name, "Bing Gu");
-  assert.equal(jsonLd.identifier.value, "v0.3.0");
+  assert.equal(jsonLd.identifier.value, "pyqed-v1.0.0");
+  assert.equal(jsonLd.identifier.url, "https://github.com/binggu56/pyqed/tree/pyqed-v1.0.0");
+  assert.ok(html.includes(`href="${jsonLd.releaseNotes}"`));
+  assert.ok(html.includes(`href="${jsonLd.downloadUrl}"`));
+  assert.match(html, /PyQED 1\.0\.0 release notes/);
   assert.equal(jsonLd.isPartOf.identifier.value, "10.5281/zenodo.21316543");
 });
 
@@ -207,12 +211,21 @@ test("exports the release-pinned examples library", async () => {
     assert.match(html, new RegExp(title, "i"));
   }
 
-  assert.match(html, /Final &lt;sigma_z&gt;: -0\.96907844/i);
+  assert.match(html, /Final &lt;sigma_z&gt;: -0\.96880669/i);
   assert.match(html, /Copy code/i);
   assert.match(html, /Copy run command/i);
-  assert.match(html, /Full source · v0\.2\.0/i);
-  assert.match(html, /Full source · v0\.3\.0/i);
-  assert.match(html, /blob\/v0\.3\.0\/examples\/quickstart\.py/i);
+  assert.match(html, /pip install pyqed==1\.0\.0/);
+  assert.match(html, /HighTemperatureHEOM/);
+  assert.match(html, /RHF energy: -1\.116759307480 Eh/);
+  assert.doesNotMatch(html, /HEOMSolver|\b0\.[23]\.0\b/);
+  for (const path of [
+    "quickstart.py",
+    "dvr/fedvr_vs_sine_quartic.py",
+    "heom.py",
+    "namd/ehrenfest_histories.py",
+  ]) {
+    assert.ok(html.includes(`href="https://github.com/binggu56/pyqed/blob/pyqed-v1.0.0/examples/${path}"`));
+  }
   assert.doesNotMatch(html, /chatgpt\.site/i);
 });
 

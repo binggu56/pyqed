@@ -1,4 +1,4 @@
-import { links } from "../site-data";
+import { links, release } from "../site-data";
 
 const h2Rhf = `from pyqed.qchem import Molecule
 
@@ -25,11 +25,11 @@ print(np.array2string(energies, precision=8))`;
 
 const heomSpinBoson = `import numpy as np
 from pyqed import pauli
-from pyqed.oqs import HEOMSolver
+from pyqed.heom import HighTemperatureHEOM
 
 _, sx, _, sz = pauli()
 H, rho0 = -0.5 * (sx + sz), np.diag([0.0, 1.0])
-rho = HEOMSolver(H, c_ops=[sz], e_ops=[sz]).run(
+rho = HighTemperatureHEOM(H, c_ops=[sz], e_ops=[sz]).run(
     rho0, dt=0.02, nt=100, temperature=600,
     cutoff=5, reorganization=0.2, nado=5,
 )
@@ -95,13 +95,12 @@ export const examples = [
       "Build a molecule, select PyQED’s built-in integral path, and require a converged restricted Hartree–Fock result.",
     fileName: "examples/quickstart.py",
     code: h2Rhf,
-    runCommand: "PYTHONPATH=. python examples/quickstart.py",
-    version: "0.3.0",
-    prerequisites: "PyQED 0.3.0 core install",
+    runCommand: "python examples/quickstart.py",
+    prerequisites: `PyQED ${release.version} core install`,
     runtime: "Usually seconds on a laptop CPU",
-    expected: "RHF energy: -1.116759310293 Eh",
-    expectedNote: "STO-3G · 0.74 Å bond length",
-    sourceHref: links.quickstartReleaseSource,
+    expected: "RHF energy: -1.116759307480 Eh",
+    expectedNote: "STO-3G · 0.74 Å bond length · last digits may vary",
+    sourceHref: links.quickstartSource,
     guideHref: links.quickstart,
     guideLabel: "Quickstart guide",
   },
@@ -114,12 +113,12 @@ export const examples = [
       "Build the dense Sine DVR Hamiltonian in a few lines and recover the analytic oscillator ladder directly from its eigenvalues.",
     fileName: "sine_dvr_harmonic.py",
     code: sineDvrOscillator,
-    runCommand:
-      "PYTHONPATH=. python sine_dvr_harmonic.py",
-    prerequisites: "PyQED 0.2.0 core install · NumPy",
+    runCommand: "python sine_dvr_harmonic.py",
+    prerequisites: `PyQED ${release.version} · NumPy`,
     runtime: "Usually seconds on a laptop CPU",
     expected: "[0.5 1.5 2.5 3.5]",
     expectedNote: "First four harmonic-oscillator levels",
+    sourceLabel: "Related quartic example",
     sourceHref: links.sineDvrReleaseSource,
     guideHref: links.dvrGuide,
     guideLabel: "DVR guide",
@@ -130,15 +129,15 @@ export const examples = [
     track: "Open quantum systems",
     title: "Spin–boson dynamics with HEOM",
     summary:
-      "Define a two-level Hamiltonian, couple it to a Drude bath, and propagate a non-Markovian population observable in one compact calculation.",
+      "Couple a two-level system to a Drude bath and track the spin expectation value with the high-temperature HEOM solver.",
     fileName: "heom_spin_boson.py",
     code: heomSpinBoson,
-    runCommand: "PYTHONPATH=. python heom_spin_boson.py",
-    prerequisites: "PyQED 0.2.0 core install · NumPy · SciPy",
+    runCommand: "python heom_spin_boson.py",
+    prerequisites: `PyQED ${release.version} · NumPy · SciPy`,
     runtime: "Usually seconds on a laptop CPU",
-    expected: "Final <sigma_z>: -0.96907844",
-    expectedNote: "100 steps · five-tier hierarchy",
-    sourceHref: links.heomReleaseSource,
+    expected: "Final <sigma_z>: -0.96880669",
+    expectedNote: "100 steps · high-temperature approximation",
+    sourceHref: links.heomSource,
     guideHref: links.openDynamicsGuide,
     guideLabel: "Open-dynamics guide",
   },
@@ -152,8 +151,8 @@ export const examples = [
     fileName: "examples/namd/ehrenfest_histories.py",
     code: shinMetiu,
     runCommand:
-      "PYTHONPATH=. python examples/namd/ehrenfest_histories.py",
-    prerequisites: "PyQED 0.2.0 core install · Matplotlib",
+      "python examples/namd/ehrenfest_histories.py",
+    prerequisites: `PyQED ${release.version} · Matplotlib · tqdm`,
     runtime: "Allow about a minute · 400 steps on a 31×31 grid",
     expected: "Saved examples/namd/ehrenfest_histories.png",
     expectedNote: "Three panels: coordinates, populations, energy and norm",

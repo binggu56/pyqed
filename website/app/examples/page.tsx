@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { CopyButton } from "../copy-button";
-import { links, exampleRelease as release } from "../site-data";
+import { links, release } from "../site-data";
 import { examples } from "./examples-data";
 import { PythonCode } from "./python-code";
 
@@ -105,8 +105,8 @@ export default function ExamplesPage() {
               </h1>
               <p className="examples-hero-lede">
                 Start with four inspectable calculations. Every example names
-                its prerequisites, expected result, runtime class, exact
-                release source, and next guide.
+                its prerequisites, expected result, runtime,
+                source, and next guide.
               </p>
               <div className="hero-actions">
                 <a className="button button-primary" href="#examples">
@@ -119,11 +119,10 @@ export default function ExamplesPage() {
             </div>
 
             <aside className="examples-release-note" aria-label="Example provenance">
-              <p>Source versions</p>
-              <strong>H₂ quickstart · PyQED 0.3.0</strong>
-              <span>{`Python ${release.python}`}</span>
-              <span>{`Other examples · PyQED ${release.version}`}</span>
-              <span>Development branch may differ</span>
+              <p>Stable release</p>
+              <strong>PyQED {release.version}</strong>
+              <span>Python {release.python}</span>
+              <code>{release.installCommand}</code>
             </aside>
           </div>
         </section>
@@ -149,10 +148,8 @@ export default function ExamplesPage() {
               <h2 id="library-heading">Small programs, clear outcomes.</h2>
             </div>
             <p>
-              The H₂ quickstart uses PyQED 0.3.0; the other examples retain their
-              documented 0.2.0 source.
-              Copy it for a quick inspection, or open the full file when you
-              need its repository context.
+              All four examples use PyQED {release.version}. Save each code sample
+              under the filename shown, then run the command beside it.
             </p>
           </div>
 
@@ -182,7 +179,7 @@ export default function ExamplesPage() {
                       <dd>{example.runtime}</dd>
                     </div>
                     <div>
-                      <dt>Run from repository root</dt>
+                      <dt>Run command</dt>
                       <dd>
                         <code>{example.runCommand}</code>
                         <CopyButton label="Copy run command" text={example.runCommand} />
@@ -192,7 +189,8 @@ export default function ExamplesPage() {
 
                   <div className="example-actions">
                     <a href={example.sourceHref}>
-                      {`Full source · v${"version" in example ? example.version : release.version}`} <span aria-hidden="true">↗</span>
+                      {"sourceLabel" in example ? example.sourceLabel : "Full source"} · v{release.version}{" "}
+                      <span aria-hidden="true">↗</span>
                     </a>
                     <a href={example.guideHref}>
                       {example.guideLabel} <span aria-hidden="true">→</span>
@@ -245,9 +243,8 @@ export default function ExamplesPage() {
                 <div>
                   <strong>Pin the software.</strong>
                   <p>
-                    For the H₂ quickstart, install <code>pip install pyqed==0.3.0</code>.
-                    For the other examples, install <code>{release.installCommand}</code>
-                    or work from the v{release.version} source tag.
+                    Run <code>{release.installCommand}</code> in a fresh environment.
+                    For the Shin–Metiu example, also run <code>pip install matplotlib tqdm</code>.
                   </p>
                 </div>
               </li>
@@ -256,8 +253,8 @@ export default function ExamplesPage() {
                 <div>
                   <strong>Reproduce the stated result.</strong>
                   <p>
-                    Run from the repository root so relative output paths and
-                    local imports resolve as documented.
+                    Run the command from the directory containing the examples
+                    folder. Compare the output with the expected result.
                   </p>
                 </div>
               </li>

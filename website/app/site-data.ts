@@ -1,13 +1,13 @@
-export const release = {
-  version: "0.3.0",
-  python: "3.10–3.13",
-  installCommand: "pip install pyqed",
-} as const;
+const version = "1.0.0";
+const tag = `pyqed-v${version}`;
+const github = "https://github.com/binggu56/pyqed";
+const sources = `${github}/blob/${tag}`;
 
-export const exampleRelease = {
-  version: "0.2.0",
+export const release = {
+  version,
+  tag,
   python: "3.10–3.13",
-  installCommand: "python -m pip install pyqed==0.2.0",
+  installCommand: `pip install pyqed==${version}`,
 } as const;
 
 export const paper = {
@@ -47,26 +47,17 @@ export const links = {
     "https://github.com/binggu56/pyqed/blob/main/benchmarks/catalog.json",
   h2Validation:
     "https://github.com/binggu56/pyqed/tree/main/benchmarks/h2-sto3g-rhf-pyscf",
-  github: "https://github.com/binggu56/pyqed",
+  github,
   examples: "https://github.com/binggu56/pyqed/tree/main/examples",
-  releaseExamples:
-    "https://github.com/binggu56/pyqed/tree/v0.2.0/examples",
-  quickstartSource:
-    "https://github.com/binggu56/pyqed/blob/main/examples/quickstart.py",
-  quickstartReleaseSource:
-    "https://github.com/binggu56/pyqed/blob/v0.3.0/examples/quickstart.py",
-  sineDvrReleaseSource:
-    "https://github.com/binggu56/pyqed/blob/v0.2.0/examples/dvr/fedvr_vs_sine_quartic.py",
-  heomReleaseSource:
-    "https://github.com/binggu56/pyqed/blob/v0.2.0/examples/heom.py",
-  ehrenfestHistoriesReleaseSource:
-    "https://github.com/binggu56/pyqed/blob/v0.2.0/examples/namd/ehrenfest_histories.py",
+  releaseExamples: `${github}/tree/${tag}/examples`,
+  quickstartSource: `${sources}/examples/quickstart.py`,
+  sineDvrReleaseSource: `${sources}/examples/dvr/fedvr_vs_sine_quartic.py`,
+  heomSource: `${sources}/examples/heom.py`,
+  ehrenfestHistoriesReleaseSource: `${sources}/examples/namd/ehrenfest_histories.py`,
   dvrGuide: "https://docs.pyqed.org/en/stable/dvr.html",
   tutorials: "https://docs.pyqed.org/en/stable/tutorials.html",
   avoidedCrossingSource:
     "https://github.com/binggu56/pyqed/blob/main/examples/namd/ldrfg_avoided_crossing.py",
-  heomSource:
-    "https://github.com/binggu56/pyqed/blob/main/examples/heom.py",
   nonlinearResponseSource:
     "https://github.com/binggu56/pyqed/blob/main/pyqed/signal/sos.py",
   absorptionSource:
@@ -83,8 +74,9 @@ export const links = {
     "https://github.com/binggu56/pyqed/blob/main/examples/namd/so2_3d_sine_legendre_linked_ldr.py",
   pyrazine24Source:
     "https://github.com/binggu56/pyqed/blob/main/examples/namd/pyrazine_24mode_ldrfg.py",
-  pypi: "https://pypi.org/project/pyqed/0.3.0/",
-  release: "https://github.com/binggu56/pyqed/releases/tag/v0.3.0",
+  pypi: `https://pypi.org/project/pyqed/${version}/`,
+  release: `${sources}/HISTORY.rst`,
+  taggedSource: `${github}/tree/${tag}`,
   citation: paper.url,
   contributing:
     "https://github.com/binggu56/pyqed/blob/main/CONTRIBUTING.md",

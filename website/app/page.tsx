@@ -43,8 +43,8 @@ const workflows = [
     task: "Follow dissipation and environmental memory in a spin–boson HEOM model.",
     description:
       "Use Lindblad, Redfield, and hierarchy methods to evolve reduced density matrices and study relaxation and decoherence.",
-    prerequisites: "Core install · model parameters",
-    expected: "Time-dependent populations and coherences",
+    prerequisites: "Core install · high-temperature HEOM",
+    expected: "Time-dependent spin expectation values",
     exampleHref: links.heomSource,
     exampleLabel: "Run the HEOM example",
     docsHref: links.openDynamicsGuide,
@@ -140,8 +140,6 @@ const studies = [
   },
 ] as const;
 
-const installCommand = "pip install pyqed";
-
 const quickstart = `from pyqed.qchem import Molecule
 
 mol = Molecule(
@@ -167,20 +165,20 @@ const validationCards = [
   {
     label: "Published runtime",
     metric: `Python ${release.python}`,
-    title: "One installable research release",
+    title: "Install PyQED from PyPI",
     description:
-      "Platform wheels and a source archive are published on PyPI. Optional scientific backends are documented separately from the native core path.",
-    href: links.installation,
-    action: "Review installation options",
+      "PyPI provides wheels for Linux and Windows on x86-64 and for both Intel and Apple Silicon Macs. A source archive is also available.",
+    href: links.pypi,
+    action: "View files on PyPI",
   },
   {
     label: "Release provenance",
     metric: `v${release.version}`,
-    title: "Tagged source and verified publishing",
+    title: "New in PyQED 1.0",
     description:
-      "Release artifacts are connected to tagged source, checksums, workflow records, and PyPI provenance attestations.",
+      "This release adds analytic RI and Cholesky RHF Hessians, spin-adapted CAS references, and reduced SU(2) DMRG sweeps.",
     href: links.release,
-    action: `Read the ${release.version} release`,
+    action: `Read the ${release.version} release notes`,
   },
 ] as const;
 
@@ -212,9 +210,9 @@ const softwareJsonLd = {
   license: links.license,
   identifier: {
     "@type": "PropertyValue",
-    propertyID: "GitHub release",
-    value: `v${release.version}`,
-    url: links.release,
+    propertyID: "Git tag",
+    value: release.tag,
+    url: links.taggedSource,
   },
   isPartOf: {
     "@type": "CreativeWorkSeries",
@@ -321,16 +319,20 @@ export default function Home() {
               </p>
 
               <ul className="release-chips" aria-label="Current release status">
-                <li>PyQED {release.version}</li>
+                <li>
+                  <a href={links.release} aria-label={`PyQED ${release.version} release notes`}>
+                    PyQED {release.version} ↗
+                  </a>
+                </li>
                 <li>Python {release.python}</li>
                 <li>MIT</li>
               </ul>
 
               <div className="hero-install" aria-label="Install PyQED">
-                <code>{installCommand}</code>
+                <code>{release.installCommand}</code>
                 <CopyButton
                   analyticsEvent="install_copy"
-                  text={installCommand}
+                  text={release.installCommand}
                 />
               </div>
 
