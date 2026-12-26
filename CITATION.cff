@@ -3,7 +3,8 @@ message: >-
   If you use PyQED, please cite the exact software release or Git commit and
   the method-specific references for the algorithms used.
 title: PyQED
-version: 1.0.0rc1
+version: 1.0.0
+date-released: 2026-12-26
 type: software
 authors:
   - family-names: Gu

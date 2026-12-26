@@ -31,7 +31,7 @@ keywords = [
     "molecular quantum electrodynamics",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -120,7 +120,7 @@ Homepage = "https://pyqed.org"
 Documentation = "https://docs.pyqed.org"
 Repository = "https://github.com/binggu56/pyqed"
 Issues = "https://github.com/binggu56/pyqed/issues"
-Changelog = "https://github.com/binggu56/pyqed/blob/release/1.0.0rc1/HISTORY.rst"
+Changelog = "https://github.com/binggu56/pyqed/blob/pyqed-v1.0.0/HISTORY.rst"
 
 [tool.setuptools]
 include-package-data = false

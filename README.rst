@@ -26,7 +26,6 @@ examples and validation paths.
 Project status
 --------------
 
-This branch contains the **1.0.0rc1** candidate for testing.
 PyQED is active research software.  Interfaces and numerical workflows have
 different maturity levels, and some are experimental.  Consult the
 `capability status <https://docs.pyqed.org/en/latest/capabilities.html>`_ before
@@ -37,17 +36,17 @@ parameter regime.
 Installation
 ------------
 
-For the last published version, install from PyPI:
+Install PyQED 1.0.0 from PyPI with Python 3.10 through 3.13.
 
 .. code-block:: bash
 
-   python -m pip install pyqed
+   python -m pip install pyqed==1.0.0
 
-For the **1.0.0rc1** source candidate:
+To build the same release from source, clone its Git tag.
 
 .. code-block:: bash
 
-   git clone --branch release/1.0.0rc1 --single-branch https://github.com/binggu56/pyqed.git
+   git clone --branch pyqed-v1.0.0 --single-branch https://github.com/binggu56/pyqed.git
    cd pyqed
    python -m pip install -e .
 

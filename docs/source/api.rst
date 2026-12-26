@@ -42,7 +42,7 @@ Dynamics and representations
 API stability
 -------------
 
-The proposed 1.0 interface covers the following calls and results.
+The 1.0 interface covers the following calls and results.
 
 * The :doc:`quickstart` uses ``pyqed.qchem.Molecule``, ``build(eri="auto")``,
   ``RHF().run()``, ``converged`` and the total energy ``e_tot`` in Hartree.
@@ -51,11 +51,9 @@ The proposed 1.0 interface covers the following calls and results.
 * ``pyqed.superoperator.lindblad_dissipator`` and ``liouvillian`` use the
   vectorization convention of ``dm2vec``.
 
-During the release candidate period, report changes to these calls or their
-units. For the final 1.x series we propose retaining these interfaces and
-announcing any planned removal in the release notes with a deprecation
-warning before the next major version. Numerical corrections may change
-results and will be documented. See :doc:`capabilities` for the scope of
+Report unexpected changes to these calls or their units on the issue tracker.
+Check the release notes for deprecation warnings and numerical corrections
+that may change results. See :doc:`capabilities` for the scope of
 the remaining methods, including CAS and DMRG. Their experimental controls,
 private helpers and checkpoint formats can change between releases.
 

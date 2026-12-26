@@ -1,8 +1,8 @@
 Capability maturity
 ===================
 
-Maturity labels communicate the software evidence available on the current
-development branch.  They do not certify physical accuracy outside the tested
+Maturity labels communicate the software evidence available for the
+1.0.0 release.  They do not certify physical accuracy outside the tested
 domain.
 
 Labels
@@ -23,8 +23,8 @@ Experimental
    changes, substantial optional dependencies, or incomplete end-to-end
    release coverage.
 
-1.0.0rc1 capability matrix
----------------------------
+1.0.0 capability matrix
+-----------------------
 
 .. list-table::
    :header-rows: 1

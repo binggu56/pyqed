@@ -2,11 +2,11 @@
 History
 =======
 
-1.0.0rc1 (release candidate)
-----------------------------
+1.0.0 (2026-12-26)
+------------------
 
-This candidate builds on 0.3.0. Test it in a fresh environment and rebuild
-compiled extensions when changing revisions.
+When upgrading from 0.3.0, install PyQED in a fresh environment or rebuild
+compiled extensions from the 1.0.0 sources.
 
 * RHF fills complete symmetry multiplets. Occupied orbitals precede virtual
   orbitals, so use ``mo_occ`` to identify occupations. Added density restarts,
