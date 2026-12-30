@@ -139,9 +139,8 @@ dyn = LDR(dmrg, grid=grid, states=(0, 1), ec=True,
 print(dyn.ec_info["n_training"])
 ```
 
-The same keyword works with CASCI and with
-`mol.ldr(dmrg, dvrs=axes, ec=True,
-training=[R0, R1, R2])`. The first sample sets the EC orbital reference.
+The same keyword works with CASCI. On a configured grid, use
+`mol.ldr(dmrg, ec=True, training=[R0, R1, R2])`. The first sample sets the EC orbital reference.
 The driver adds no other training geometries. The usual grid evaluation
 and root selection still apply. Fixed training sets skip the adaptive
 residual check, so `ec_info["adaptive"]` is false and `max_residual` is
@@ -154,6 +153,24 @@ supplies the coordinates, masses and curvilinear kinetic operator. For
 valence coordinates, supply two bond DVRs in bohr and an angle DVR in radians.
 For Jacobi coordinates, configure the fragment assignment on the molecule.
 
+Call `mol.plot_coordinates()` to see the body-fixed Cartesian axes and
+the three internal values in DVR order. The plot uses the input geometry
+and requires UltraPlot and Arial. It works before building a grid.
+Atoms A, B and C follow the input order. In the default bond frame B→A
+defines $+x$ and C has positive $y$. In the bisector frame $+x$ bisects
+the angle, with A below and C above the axis. In both frames $+z$ points
+out of the page. The valence axes are the B–A and B–C distances followed
+by the angle A–B–C. With `coordinates="qs-qa-theta"` the first two
+values are $(r_1+r_2)/\sqrt{2}$ and $(r_1-r_2)/\sqrt{2}$.
+
+With `coordinates="jacobi", jacobi_atoms=(0, (1, 2))`, the directed B→C
+axis defines $+x$. The plot marks the BC center of mass (COM). The grid
+axes are the BC distance, the distance from that center to A, and the
+angle from $+x$ to the COM→A vector. Distances use bohr and angles use
+radians. Changing the partition changes the displayed vectors.
+Run [the NO₂ example](../examples/namd/no2_coordinates.py) with an output
+directory to save all four views as PNG and PDF.
+
 ```python
 mol.set_dvr(axes)
 ec = EC(dmrg).fit(geometries, states=(0, 1))
@@ -161,10 +178,10 @@ dyn = mol.ldr(ec).build()
 ```
 
 Alternatively, use a spin-adapted CASCI or SU(2) DMRG driver to train on
-the grid. Pass `dvrs=axes` directly to skip the separate `set_dvr` call.
+the configured grid.
 
 ```python
-dyn = mol.ldr(dmrg, dvrs=axes, states=(0, 1), ec=True).build()
+dyn = mol.ldr(dmrg, states=(0, 1), ec=True).build()
 print(dyn.ec_info["n_training"])
 excited = mol.ldr(dyn.electronic, states=(1,)).build()
 ```
@@ -178,22 +195,18 @@ first retained channel regardless of its position in the energy ordering.
 
 ### Automatic triatomic domains
 
-For a fitted EC model, call `mol.ldr(ec, npts=(15, 15, 21)).build()`.
-This uses the fitted model for both grid curvature and the electronic
-scan. An explicit `hessian=H` overrides the curvature. You can also pass
-`nsigma` and `full_angle` directly to `ldr`. When training EC on the grid
-from a driver, the fit does not yet exist during grid construction, so
-supply a Hessian or use the closed-shell RHF default.
-
-For a nonlinear $J=0$ molecule at its ground-state minimum, choose the
-coordinates on `Triatom`, build the molecule and specify only point counts.
+At a nonlinear $J=0$ minimum, configure the grid once with `set_dvr()`.
+For a fitted EC model, pass it once for both curvature and the scan.
 
 ```python
-mol.set_dvr(npts=(15, 15, 21))
-print(mol.coordinate_labels, mol.domain)
+mol.set_dvr(npts=(15, 15, 21), electronic=ec)
+dyn = mol.ldr().build()
 ```
 
-The default runs PyQED RHF and its analytic Hessian for a closed shell.
+Omit `electronic=ec` if the same model was supplied as `driver=ec` to
+`Triatom`. The solver inherits the selected states. Grid options including
+`nsigma`, `full_angle` and `hessian` belong to `set_dvr()`. Without a
+curvature provider, PyQED uses closed-shell RHF and its analytic Hessian.
 To reuse an existing Hessian pass `hessian=H`. Supply an unweighted Cartesian
 matrix in the molecule's atom order and orientation, shaped (9, 9) or
 (atom, xyz, atom, xyz), or a (3, 3) matrix in the active coordinates.
@@ -287,7 +300,8 @@ def prepare(atom, basis, ncas, nelecas, geometries):
     mf = mol.RHF().run()
     dmrg = QCDMRG(mf, ncas=ncas, nelecas=nelecas, D=500)
     ec = EC(dmrg).fit(geometries, states=range(5))
-    dyn = mol.ldr(ec, npts=(15, 15, 21)).build()
+    mol.set_dvr(npts=(15, 15, 21), electronic=ec)
+    dyn = mol.ldr().build()
     psi0 = dyn.vertical(state=1)
     dyn.run(psi0, 0.5, 1000)
     return dyn
@@ -638,8 +652,8 @@ ground, excited = frame.states
 print(frame.energies, frame.mo_coeff.shape)
 ```
 
-For a triatomic grid use
-`mol.ldr(coordinates="valence", dvrs=axes, electronic=dmrg, ec=True).build()`.
+For a triatomic grid use `mol.set_dvr(axes)` followed by
+`mol.ldr(dmrg, ec=True).build()`.
 Charted grids track roots against the reference. Triatomic scans keep
 the lowest roots in energy order. Frame energies are absolute and follow
 the retained order. With a fitted model, omit both `ec=True` and `states`.

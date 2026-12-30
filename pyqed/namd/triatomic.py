@@ -2511,25 +2511,16 @@ class Triatom(Molecule):
         self,
         electronic=None,
         *,
-        dvrs=None,
-        coordinates=None,
-        jacobi_atoms=None,
         states=None,
         ec=False,
         ec_tol=1.e-4,
         training=None,
         overlap="links",
-        npts=None,
-        hessian=None,
-        nsigma=5.,
-        full_angle=True,
     ):
-        """Configure a nuclear representation and return its unified LDR solver.
+        """Return an LDR solver on the grid configured by set_dvr().
 
-        Use mol.ldr(ec, npts=(15, 15, 21)).build() to size the grid from
-        the fitted EC ground root at the current minimum. See set_dvr for
-        hessian, nsigma and full_angle. A supplied Hessian takes precedence.
-        Alternatively call set_dvr first or pass dvrs directly. Matrix-free
+        The electronic driver defaults to the one supplied to set_dvr or
+        the constructor. Configure coordinates on the molecule. Matrix-free
         propagation applies J=0 factors with ordered raw link products
         (adapted from Xie and Gu, arXiv:2501.05003) on nonperiodic axes.
         Reuse the molecule's coordinates and the fitted EC state selection
@@ -2543,20 +2534,6 @@ class Triatom(Molecule):
         Supply training geometries in Cartesian bohr to replace adaptive sampling.
         """
 
-        if coordinates is None:
-            coordinates = self.coordinates
-        coordinates = self._normalize_coordinates(coordinates)
-        if coordinates == _JACOBI_COORDINATE:
-            if jacobi_atoms is None and self.coordinates == _JACOBI_COORDINATE:
-                jacobi_atoms = self._jacobi_atoms
-            if jacobi_atoms is None:
-                raise ValueError(
-                    "jacobi_atoms must specify the A + BC partition for Jacobi coordinates"
-                )
-            jacobi_atoms = self._normalize_jacobi_fragment(jacobi_atoms, self.natom)
-        elif jacobi_atoms is not None:
-            raise ValueError("jacobi_atoms is only valid for coordinates='jacobi'")
-
         if self._rotation_enabled():
             raise NotImplementedError("The unified LDR adapter currently supports J=0.")
 
@@ -2566,14 +2543,8 @@ class Triatom(Molecule):
         from pyqed.ldr.core import _state_indices
 
         states = _state_indices(electronic, states, default=self.nstates)
-        if npts is not None and dvrs is not None:
-            raise ValueError("Choose npts or dvrs")
-        if npts is None and (hessian is not None or nsigma != 5. or not full_angle):
-            raise ValueError("Automatic grid options require npts")
-        if npts is None and dvrs is None:
-            if self.dvrs is None or coordinates != self.coordinates:
-                raise ValueError("Supply dvrs for these coordinates or configure them with set_dvr()")
-            dvrs = self.dvrs
+        if self.dvrs is None:
+            raise ValueError("Configure the nuclear grid with set_dvr() before calling ldr()")
 
         overlap = str(overlap).lower().replace("_", "-")
         if overlap not in {"auto", "links", "full", "none"}:
@@ -2582,28 +2553,7 @@ class Triatom(Molecule):
         from pyqed.dvr import DVR
         from pyqed.ldr import LDR
 
-        self.coordinates = coordinates
-        if jacobi_atoms is not None:
-            self._jacobi_atoms = jacobi_atoms
-        if npts is not None:
-            from pyqed.qchem.ec import EC
-
-            model = electronic if hessian is None and isinstance(electronic, EC) else None
-            self.set_dvr(npts=npts, hessian=hessian, electronic=model,
-                         nsigma=nsigma, full_angle=full_angle)
-            dvrs = self.dvrs
-        if isinstance(dvrs, DVR):
-            dvr = dvrs
-            axes = dvr.axes
-            if dvr.names != tuple(self.coordinate_labels):
-                dvr = DVR.from_axes(axes, names=self.coordinate_labels)
-        else:
-            axes = tuple(dvrs)
-            dvr = DVR.from_axes(axes, names=self.coordinate_labels)
-
-        if npts is None:
-            self._configure_dvr(axes)
-
+        dvr = DVR.from_axes(self.dvrs, names=self.coordinate_labels)
         return LDR(
             dvr,
             len(states),
@@ -3077,6 +3027,42 @@ class Triatom(Molecule):
 
 
 
+    def plot_coordinates(self):
+        """Return a labeled body-fixed xy view with +z towards the viewer.
+
+        Draw the input geometry in the same frame used for electronic scans.
+        Values follow DVR order in bohr and radians. No grid or driver is
+        required. Plotting uses UltraPlot and Arial.
+        """
+        from ._coordinate_plot import plot_triatom
+
+        return plot_triatom(self)
+
+    def xyz_to_internal(self, xyz=None):
+        """Convert Cartesian coordinates in bohr to the active DVR coordinates."""
+        x = np.asarray(self.atom_coords() if xyz is None else xyz, dtype=float)
+        if x.shape != (3, 3) or not np.isfinite(x).all():
+            raise ValueError("Expected three finite Cartesian positions")
+        q = self._internal_coordinates(x, module=np)
+        shortest = (q[0] - abs(q[1]))/SQRT2 if self.coordinates == "qs-qa-theta" else min(q[:2])
+        if shortest <= 0:
+            raise ValueError("Both internal vectors must have positive length")
+        return q
+
+    def _internal_coordinates(self, x, *, module):
+        if self.coordinates == _JACOBI_COORDINATE:
+            a, b, c = self._jacobi_atoms
+            mb, mc = self.mass[b], self.mass[c]
+            u = x[c] - x[b]
+            v = x[a] - (mb*x[b] + mc*x[c]) / (mb+mc)
+        else:
+            u, v = x[0] - x[1], x[2] - x[1]
+        r, s = module.linalg.norm(u), module.linalg.norm(v)
+        angle = module.arctan2(module.linalg.norm(module.cross(u, v)), module.dot(u, v))
+        if self.coordinates == "qs-qa-theta":
+            r, s = (r+s)/SQRT2, (r-s)/SQRT2
+        return module.array([r, s, angle])
+
     def internal_to_xyz(self, q0, q1, q2):
         """Convert the active internal coordinates to Cartesian XYZ.
 
@@ -3116,7 +3102,7 @@ class Triatom(Molecule):
             LDR nuclear representation is configured.
         """
         if self.x is None or self.nx is None:
-            raise RuntimeError("No nuclear grid is configured. Call mol.ldr(...) first.")
+            raise RuntimeError("No nuclear grid is configured. Call mol.set_dvr(...) first.")
         cached = getattr(self, "_cartesian_grid_cache", None)
         if cached is None:
             axes = [np.asarray(axis, dtype=float) for axis in self.x]
@@ -3131,11 +3117,10 @@ class Triatom(Molecule):
     def _configure_dvr(self, dvrs):
         """Install a solver-owned DVR view for electronic scans and KEO assembly."""
 
-        self.dvrs = tuple(dvrs)
-        if not self.dvrs:
-            raise ValueError("dvrs must contain at least one DVR axis")
-        if len(self.dvrs) != self.ndim:
-            raise ValueError(f"dvrs has {len(self.dvrs)} axes; expected {self.ndim}")
+        axes = tuple(dvrs)
+        if len(axes) != self.ndim:
+            raise ValueError(f"dvrs has {len(axes)} axes; expected {self.ndim}")
+        self.dvrs = axes
         self.dvr_type = tuple(
             getattr(dvr, "type", dvr.__class__.__name__.lower())
             for dvr in self.dvrs
@@ -3170,20 +3155,9 @@ class Triatom(Molecule):
         if not np.isfinite(nsigma) or nsigma <= 0:
             raise ValueError("nsigma must be finite and positive")
         xyz = np.asarray(self.atom_coords(), float)
-        mass = np.asarray(self.mass, float)
 
         def internal(x):
-            if self.coordinates == _JACOBI_COORDINATE:
-                a, b, c = self._jacobi_atoms
-                u = x[c] - x[b]
-                v = x[a] - (mass[b]*x[b] + mass[c]*x[c]) / (mass[b]+mass[c])
-            else:
-                u, v = x[0] - x[1], x[2] - x[1]
-            r, s = jnp.linalg.norm(u), jnp.linalg.norm(v)
-            angle = jnp.arctan2(jnp.linalg.norm(jnp.cross(u, v)), jnp.dot(u, v))
-            if self.coordinates == "qs-qa-theta":
-                r, s = (r+s)/SQRT2, (r-s)/SQRT2
-            return jnp.array([r, s, angle])
+            return self._internal_coordinates(x, module=jnp)
 
         with jax.enable_x64(True):
             center = np.asarray(internal(jnp.asarray(xyz)))
@@ -3191,18 +3165,18 @@ class Triatom(Molecule):
                 raise ValueError("Automatic grids require a nonlinear equilibrium geometry")
             # Wilson B in the original Cartesian orientation and atom order.
             b = np.asarray(jax.jacfwd(internal)(jnp.asarray(xyz))).reshape(3, 9)
-        mb = b.T / np.repeat(mass, 3)[:, None]
+        mb = b.T / np.repeat(self.mass, 3)[:, None]
         metric = b @ mb
         directions = np.linalg.solve(metric, mb.T)
         if electronic is not None:
-            if hessian is not None:
-                raise ValueError("Choose electronic or hessian")
             _, _, curvature = electronic.hamiltonian_derivatives(
                 xyz, directions.reshape(3, 3, 3), [0])
             hessian = np.real_if_close(curvature[:, :, 0, 0])
         elif hessian is None:
-            if self.spin:
+            if self.spin or self.nelec % 2:
                 raise ValueError("Supply a ground-state hessian for an open-shell molecule")
+            if self.nao is None:
+                self.build(eri="s8")
             hessian = self.RHF().run().Hessian().run()
         h = np.asarray(hessian)
         if h.shape == (3, 3, 3, 3):
@@ -3232,10 +3206,12 @@ class Triatom(Molecule):
         """Install three axes or build them from domains and point counts.
 
         With npts alone, assume the current nonlinear geometry is a minimum.
-        Use the PyQED RHF ground-state Hessian, a supplied unweighted Cartesian
-        (9,9) or internal (3,3) Hessian in atomic units, or electronic=ec for
-        the fitted model's isolated lowest Ritz root. No geometry optimization
-        or nonstationary gradient corrections are performed.
+        A fitted EC model supplied here as electronic=ec or at construction
+        as driver=ec provides the isolated ground root and is reused by ldr().
+        Otherwise the default is closed-shell RHF. A supplied unweighted
+        Cartesian (9,9) or internal (3,3) Hessian in atomic units overrides
+        either curvature estimate. No geometry optimization or nonstationary
+        gradient corrections are performed.
 
         Adapt Wilson, Decius and Cross (Molecular Vibrations, 1955) to set
         stretch limits at nsigma marginal ground-state standard deviations.
@@ -3244,23 +3220,28 @@ class Triatom(Molecule):
         and Manthe (doi:10.1016/j.chemphys.2010.07.006). Set full_angle=False
         for a local harmonic window. Automatic grids require J=0.
         """
-        from pyqed.dvr import SinCotDVR
+        from pyqed.dvr import DVR, SinCotDVR
 
         auto = dvrs is None and domains is None
-        if not auto and (hessian is not None or electronic is not None
-                         or nsigma != 5. or not full_angle):
+        driver = self.driver if electronic is None else electronic
+        if not auto and (hessian is not None or nsigma != 5. or not full_angle):
             raise ValueError("Harmonic grid options require npts without dvrs or domains")
         if dvrs is not None:
             if domains is not None or npts is not None:
                 raise ValueError("Choose dvrs or grid parameters")
-            return self._configure_dvr(dvrs)
+            self._configure_dvr(dvrs.axes if isinstance(dvrs, DVR) else dvrs)
+            self.driver = driver
+            return self
         if npts is None or len(npts) != 3 or any(
                 not isinstance(n, (int, np.integer)) or n < 1 for n in npts):
             raise ValueError("Supply three positive integer point counts")
         if auto:
             if full_angle and npts[2] < 4:
                 raise ValueError("Full angles require at least four angular points")
-            domains = self._harmonic_domains(hessian, electronic, nsigma, full_angle)
+            model = None
+            if hessian is None and callable(getattr(driver, "hamiltonian_derivatives", None)):
+                model = driver
+            domains = self._harmonic_domains(hessian, model, nsigma, full_angle)
         if len(domains) != 3:
             raise ValueError("Supply three coordinate domains")
         if dvr_type is None:
@@ -3311,6 +3292,7 @@ class Triatom(Molecule):
                 raise ValueError(f"Unsupported DVR type: {kind!r}.")
 
         self._configure_dvr(axes)
+        self.driver = driver
         self.dvr_type = dvr_types
         self.domain = domains
         return self
@@ -4029,7 +4011,7 @@ class Triatom(Molecule):
         n_workers = resolve_workers(n_workers)
         if self.x is None:
             raise RuntimeError(
-                "No nuclear grid is configured. Scan through mol.ldr(...).scan()."
+                "No nuclear grid is configured. Call mol.set_dvr(...) first."
             )
         if not hasattr(self, "internal_to_xyz"):
             raise NotImplementedError("Method 'internal_to_xyz' must be implemented.")

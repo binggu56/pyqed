@@ -412,6 +412,8 @@ def main():
         charge=1,
         spin=0,
         unit="bohr",
+        coordinates="jacobi",
+        jacobi_atoms=(0, (1, 2)),
     )
 
     dvrs = [
@@ -427,13 +429,8 @@ def main():
         ncas=args.ncas,
         nelecas=args.nelecas,
     )
-    solver = mol.ldr(
-        coordinates="jacobi",
-        jacobi_atoms=(0, (1, 2)),
-        dvrs=dvrs,
-        electronic=electronic,
-        overlap=args.overlap,
-    )
+    mol.set_dvr(dvrs, electronic=electronic)
+    solver = mol.ldr(overlap=args.overlap)
 
     solver.scan(
         n_workers=args.n_workers,

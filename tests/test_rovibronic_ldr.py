@@ -1232,14 +1232,16 @@ def test_triatom_ldr_builds_unified_solver_from_ab_initio_fields():
         nstates=2,
         charge=1,
         unit="bohr",
+        coordinates="jacobi",
+        jacobi_atoms=(0, (1, 2)),
     )
     dvrs = (
         SineDVR(1.0, 2.0, 2),
         SineDVR(2.0, 3.0, 2),
         LegendreDVR(0.8, 1.6, 2),
     )
-    with pytest.raises(ValueError, match="jacobi_atoms"):
-        mol.ldr(coordinates="jacobi", dvrs=dvrs)
+    with pytest.raises(ValueError, match="set_dvr"):
+        mol.ldr(object())
     shape = (2, 2, 2)
     ngrid = int(np.prod(shape))
     energies = np.arange(ngrid * mol.nstates, dtype=float).reshape(
@@ -1276,12 +1278,8 @@ def test_triatom_ldr_builds_unified_solver_from_ab_initio_fields():
         return energies, overlap_data, mol.electronic_data
 
     mol.scan_pes = scan_pes
-    linked_solver = mol.ldr(
-        coordinates="jacobi",
-        jacobi_atoms=(0, (1, 2)),
-        dvrs=dvrs,
-        electronic=electronic,
-    )
+    mol.set_dvr(dvrs, electronic=electronic)
+    linked_solver = mol.ldr()
     assert linked_solver.scan() is linked_solver
 
     assert isinstance(linked_solver, LDR)
@@ -1290,13 +1288,7 @@ def test_triatom_ldr_builds_unified_solver_from_ab_initio_fields():
     assert linked_solver.links is links
     np.testing.assert_allclose(linked_solver.energies, energies)
 
-    full_solver = mol.ldr(
-        coordinates="jacobi",
-        jacobi_atoms=(0, (1, 2)),
-        dvrs=dvrs,
-        electronic=electronic,
-        overlap="full",
-    )
+    full_solver = mol.ldr(overlap="full")
     full_solver.scan()
     np.testing.assert_allclose(full_solver.overlaps, overlaps)
     np.testing.assert_allclose(

@@ -133,6 +133,8 @@ def main():
         nstates=2,
         charge=1,
         unit="bohr",
+        coordinates="jacobi",
+        jacobi_atoms=(0, (1, 2)),
     )
 
     dvrs = [
@@ -142,12 +144,8 @@ def main():
     ]
     electronic = mol.casci(ncas=3, nelecas=2)
 
-    solver = mol.ldr(
-        coordinates="jacobi",
-        jacobi_atoms=(0, (1, 2)),
-        dvrs=dvrs,
-        electronic=electronic,
-    )
+    mol.set_dvr(dvrs, electronic=electronic)
+    solver = mol.ldr()
     solver.scan(n_workers=4)
 
     r, R, gamma = np.meshgrid(*solver.x, indexing="ij")

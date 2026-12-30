@@ -7,9 +7,70 @@ from pyqed.namd import Triatom
 from pyqed.qchem import CASCI, EC, Molecule
 
 
-def hydrogen(spin):
+@pytest.mark.parametrize("options", [
+    {}, {"body_frame": "bisector"}, {"coordinates": "qs-qa-theta"},
+    {"coordinates": "jacobi", "jacobi_atoms": (1, (2, 0))},
+])
+def test_triatom_coordinate_chart(options):
+    atoms = [("H", (.8, 1.2, .5)), ("O", (.1, -.1, .3)), ("F", (-1., .2, -.4))]
+    mol = Triatom(atoms, unit="bohr", **options)
+    q = mol.xyz_to_internal()
+    xyz = mol.internal_to_xyz(*q)
+    np.testing.assert_allclose(mol.xyz_to_internal(xyz), q, atol=1.e-13)
+    ref = mol.atom_coords()
+    np.testing.assert_allclose(np.linalg.norm(xyz[:, None] - xyz, axis=-1),
+                               np.linalg.norm(ref[:, None] - ref, axis=-1), atol=1.e-13)
+    np.testing.assert_allclose(xyz[:, 2], 0., atol=1.e-14)
+    if mol.coordinates == "jacobi":
+        np.testing.assert_allclose(mol.mass[[2, 0]] @ xyz[[2, 0]], 0., atol=1.e-11)
+        assert xyz[2, 0] < 0 < xyz[0, 0] and xyz[1, 1] > 0
+    elif mol.body_frame == "bisector":
+        assert xyz[0, 1] < 0 < xyz[2, 1]
+    else:
+        assert xyz[0, 0] > 0 and xyz[0, 1] == 0 and xyz[2, 1] > 0
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"body_frame": "bisector"}, {"coordinates": "qs-qa-theta"},
+    {"coordinates": "jacobi", "jacobi_atoms": (1, (2, 0))},
+])
+def test_triatom_plot(options):
+    pytest.importorskip("ultraplot")
+    from matplotlib import pyplot as plt
+    from matplotlib.font_manager import findfont
+
+    try:
+        findfont("Arial", fallback_to_default=False)
+    except ValueError:
+        pytest.skip("Plot requires Arial")
+    mol = Triatom([("O", (1., -1.7, 0.)), ("N", (0., 0., 0.)), ("O", (1., 1.7, 0.))],
+                  spin=1, unit="bohr", **options)
+    fig = mol.plot_coordinates()
+    try:
+        fig.canvas.draw()
+        labels = {t.get_text(): t.get_position() for t in fig.axes[0].texts}
+        assert {"A", "B", "C", "+x", "+y", "+z"} <= labels.keys()
+        assert labels["+x"][0] > labels["+y"][0]
+        assert labels["+y"][1] > labels["+x"][1]
+        assert ("COM" in labels) == (mol.coordinates == "jacobi")
+        xy = np.asarray([labels[key] for key in "ABC"])
+        expected = mol.internal_to_xyz(*mol.xyz_to_internal())[:, :2]
+        for positions in (xy, expected):
+            positions -= positions.mean(axis=0)
+            positions /= np.linalg.norm(positions)
+        np.testing.assert_allclose(xy, expected, atol=1.e-12)
+        values = [label for label in labels if label.endswith((" bohr", " rad"))]
+        assert len(values) == 3
+        for label, value in zip(values, mol.xyz_to_internal()):
+            assert f"{value:.3f}" in label
+        assert mol.dvrs is None
+    finally:
+        plt.close(fig)
+
+
+def hydrogen(spin, **options):
     mol = Triatom([("H", (1.5, 0., 0.)), ("H", (0., 0., 0.)), ("H", (-.7, 1.4, 0.))],
-                  basis="sto-3g", nstates=2, charge=1-spin, spin=spin, unit="bohr")
+                  basis="sto-3g", nstates=2, charge=1-spin, spin=spin, unit="bohr", **options)
     mol.build(eri="s8")
     mf = (mol.ROHF() if spin else mol.RHF()).run(tol=1.e-10)
     mc = mol.casci(3, 2+spin, mf=mf, multiplicity=1+spin, method="csf")
@@ -21,7 +82,8 @@ def hydrogen(spin):
 def test_triatom_ec_scan(spin, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(spin)
-    dyn = mol.ldr(coordinates="valence", dvrs=axes, electronic=mc, ec=True)
+    mol.set_dvr(axes)
+    dyn = mol.ldr(mc, ec=True)
     assert dyn.ec_info is None
     dyn.build(n_workers=1)
     assert dyn.ec_info["max_residual"] <= dyn.ec_tol
@@ -66,7 +128,8 @@ def test_triatom_vertical_preparation(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(0)
-    dyn = mol.ldr(mc, dvrs=axes, ec=True).build(n_workers=1)
+    mol.set_dvr(axes)
+    dyn = mol.ldr(mc, ec=True).build(n_workers=1)
     chi = dyn.ground_state(state=0)
     kinetic = mol.buildK(sparse=False).reshape(dyn.ngrid, dyn.ngrid)
     reference = np.linalg.eigh(kinetic + np.diag(dyn.energies[..., 0].ravel()))[1][:, 0]
@@ -92,7 +155,10 @@ def test_triatom_mass_metric_and_harmonic_packet():
     gtt = g11/r**2 + g22/s**2 - 2*g12/(r*s)
     np.testing.assert_allclose(mol.inverse_mass_metric([r, s, theta]),
                                [[g11, g12, g1t], [g12, g22, g2t], [g1t, g2t, gtt]], atol=1e-12)
-    dyn = mol.ldr(mc, dvrs=axes, coordinates="jacobi", jacobi_atoms=(0, (1, 2)))
+    mol = Triatom(atom=list(zip(mol.atom_symbols(), mol.atom_coords())), unit="bohr", charge=1, coordinates="jacobi",
+                  jacobi_atoms=(0, (1, 2)))
+    mol.set_dvr(axes)
+    dyn = mol.ldr(mc)
     center = [1.5, 2., 1.5]
     gr, gR = 1/b + 1/c, 1/a + 1/(b+c)
     g = np.diag([gr, gR, gr/1.5**2 + gR/2**2])
@@ -139,7 +205,8 @@ def test_triatom_reuses_grid_and_fitted_order(tmp_path, monkeypatch):
 def test_triatom_direct_state_order(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(0)
-    dyn = mol.ldr(mc, dvrs=axes, states=(1, 0)).build(n_workers=1)
+    mol.set_dvr(axes)
+    dyn = mol.ldr(mc, states=(1, 0)).build(n_workers=1)
     left, right = mol.grid_mc_objects[0, 0, 0], mol.grid_mc_objects[1, 0, 0]
     np.testing.assert_allclose(dyn.links[0, (0, 0, 0)], left.overlap(right)[::-1, ::-1])
     np.testing.assert_allclose(dyn.energies[0, 0, 0], left.e_tot[::-1])
@@ -148,8 +215,8 @@ def test_triatom_direct_state_order(tmp_path, monkeypatch):
 def test_triatom_supplied_training(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(0)
-    dyn = mol.ldr(coordinates="valence", dvrs=axes, electronic=mc, ec=True,
-                  training=[mol.atom_coords()]).build(n_workers=1)
+    mol.set_dvr(axes)
+    dyn = mol.ldr(mc, ec=True, training=[mol.atom_coords()]).build(n_workers=1)
     assert not dyn.ec_info["adaptive"] and dyn.ec_info["n_training"] == 1
     assert dyn.ec_info["probe_residuals"] == {}
     assert dyn.electronic.rank == 2 and len(dyn.links) == 12
@@ -161,7 +228,7 @@ def test_triatom_supplied_training(tmp_path, monkeypatch):
 def test_triatom_scan_pes_auto_ec(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(0)
-    mol.ldr(coordinates="valence", dvrs=axes, electronic=mc)
+    mol.set_dvr(axes)
     with pytest.raises(ValueError, match="ec_tol"):
         mol.scan_pes(driver=mc, ec=True, ec_tol=0.)
     e, links, data = mol.scan_pes(driver=mc, ec=True, scan_roots=3,
@@ -177,13 +244,14 @@ def test_open_shell_dmrg_ec_scanner(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(1)
     dmrg = QCDMRG(mc.mf, 3, 3, spin=1, D=12, tol=1e-10, ordering="fiedler")
-    direct = mol.ldr(coordinates="valence", dvrs=axes, electronic=mc, ec=True).build(n_workers=1)
+    mol.set_dvr(axes)
+    direct = mol.ldr(mc, ec=True).build(n_workers=1)
     # EC training and all target evaluations must stay in the MPS path.
     def forbidden(*args, **kwargs):
         pytest.fail("Unexpected CASCI solve")
 
     monkeypatch.setattr(CASCI, "run", forbidden)
-    dyn = mol.ldr(coordinates="valence", dvrs=axes, electronic=dmrg, ec=True).build(n_workers=1)
+    dyn = mol.ldr(dmrg, ec=True).build(n_workers=1)
     assert dyn.ec_info["max_residual"] <= dyn.ec_tol
     assert dyn.electronic.link_method == "second_order"
     assert dyn.electronic.tdm2 is not None
@@ -199,8 +267,7 @@ def test_open_shell_dmrg_ec_scanner(tmp_path, monkeypatch):
     assert dyn.electronic_data["ec_info"] == dyn.ec_info
     np.testing.assert_allclose(dyn.hamiltonian(), serial, atol=1e-10, rtol=0)
     with pytest.raises(ValueError, match="spin projection"):
-        mol.ldr(coordinates="valence", dvrs=axes,
-                electronic=QCDMRG(mc.mf, 3, 3, spin=0, D=12), ec=True)
+        mol.ldr(QCDMRG(mc.mf, 3, 3, spin=0, D=12), ec=True)
 
 
 def test_explicit_doublet_mps_links(tmp_path, monkeypatch):
@@ -209,7 +276,8 @@ def test_explicit_doublet_mps_links(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol, mc, axes = hydrogen(1)
     dmrg = QCDMRG(mc.mf, 3, 3, spin=1, D=12, ordering="fiedler")
-    dyn = mol.ldr(coordinates="valence", dvrs=axes, electronic=dmrg, ec=True)
+    mol.set_dvr(axes)
+    dyn = mol.ldr(dmrg, ec=True)
     dyn.build(n_workers=1)
     ec = dyn.electronic
     mu = dyn.transition_dipole()
@@ -306,7 +374,8 @@ def test_dmrg_sao_bend_exchange(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="outside"):
         fitted.point(mol.internal_to_xyz(1.5, 1.5, 2.16))
     axes = (SineDVR(1.45, 1.55, 2), SineDVR(1.45, 1.55, 2), SineDVR(2., 2.15, 2))
-    dyn = mol.ldr(coordinates="valence", dvrs=axes, electronic=fitted).build(n_workers=1)
+    mol.set_dvr(axes)
+    dyn = mol.ldr(fitted).build(n_workers=1)
     xyz = mol.cartesian_grid()
     np.testing.assert_allclose(xyz.swapaxes(0, 1), xyz[..., ::-1, :]*[1., -1., 1.])
     np.testing.assert_allclose(dyn.energies, dyn.energies.swapaxes(0, 1), atol=1e-9, rtol=0)
@@ -461,6 +530,11 @@ def test_automatic_rhf_grid(tmp_path, monkeypatch):
     ec = EC(QCDMRG(mf, 3, 2, D=16)).fit([mol.atom_coords()], states=(0, 1))
     mol.set_dvr(npts=(3, 3, 5), electronic=ec)
     expected = mol.domain
+    other = Triatom(list(zip(mol.atom_symbols(), mol.atom_coords())), charge=1,
+                    unit="bohr", driver=ec)
+    other.set_dvr(npts=(3, 3, 5))
+    np.testing.assert_allclose(other.domain, expected)
+    assert other.ldr().electronic is ec
     from pyqed.ldr.keo import SOP
 
     def forbid_assembly(*args, **kwargs):
@@ -469,7 +543,8 @@ def test_automatic_rhf_grid(tmp_path, monkeypatch):
     monkeypatch.setattr(mol, "buildK", forbid_assembly)
     monkeypatch.setattr(SOP, "to_sparse", forbid_assembly)
     monkeypatch.setattr(SOP, "to_dense", forbid_assembly)
-    dyn = mol.ldr(ec, npts=(3, 3, 5)).build(n_workers=1)
+    dyn = mol.ldr().build(n_workers=1)
+    assert dyn.electronic is ec
     np.testing.assert_allclose(mol.domain, expected)
     assert mol.cartesian_grid().shape == (3, 3, 5, 3, 3)
     assert dyn.shape == (3, 3, 5)
@@ -513,10 +588,9 @@ def test_triatom_factorized_propagation(coordinates, tmp_path, monkeypatch):
     from pyqed.ldr import kinetic, overlap
 
     monkeypatch.chdir(tmp_path)
-    mol, mc, _ = hydrogen(0)
-    kwargs = {"jacobi_atoms": (0, 1, 2)} if coordinates == "jacobi" else {}
-    dyn = mol.ldr(mc, coordinates=coordinates, npts=(3, 2, 4),
-                  hessian=np.diag([.4, .6, .3]), **kwargs)
+    mol, mc, _ = hydrogen(0, coordinates=coordinates)
+    mol.set_dvr(npts=(3, 2, 4), hessian=np.diag([.4, .6, .3]))
+    dyn = mol.ldr(mc)
     rng = np.random.default_rng(42)
 
     def link(i, j):
