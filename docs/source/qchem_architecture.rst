@@ -247,12 +247,45 @@ RT-TDDFT KS-build reuse
 ``RKS.get_fock_energy(dm)`` returns the field-free Fock matrix and electronic
 energy from one XC evaluation and one full-range J/K contraction for hybrids.
 Range-separated hybrids also evaluate short-range exchange.
-``RTTDDFT.energy_and_fock`` adds the nuclear energy and external-field coupling,
-then passes the starting Fock into the midpoint step. Thus a trajectory with
-``n`` steps uses ``2*n+1`` KS builds, including energies at every stored time,
-instead of ``3*n+1``. There is no persistent density cache; changing the field,
-density, grid, or functional cannot reuse a stale build. Subclasses supplying
-an alternative potential should also override ``energy_and_fock``.
+The default ``propagator="midpoint"`` reuses each endpoint Fock in the
+half-step predictor. A trajectory of ``n`` steps costs ``2*n+1`` KS builds.
+For one new build per fixed step, select ``propagator="extrapolated"``::
+
+    rt = mf.RTTDDFT().run(dt=0.05, nsteps=80, propagator="extrapolated",
+                          kick=dict(axis="x", strength=0.01))
+
+Both the orbital and density representations evaluate the true endpoint KS
+energy, including the nuclear contribution and excluding the applied field.
+The extrapolated method needs ``n+1`` KS builds in total, including the initial
+state. It uses one matrix exponential per step. Given the field-free endpoint
+Focks :math:`F_n`, the internal midpoint prediction is
+
+.. math::
+
+    \widetilde{F}_{n+1/2} = (15 F_n - 10 F_{n-1} + 3 F_{n-2})/8.
+
+This is quadratic Lagrange extrapolation. The first two steps use
+:math:`F_0` and :math:`2F_1-F_0`, so their sum integrates a linearly varying
+internal Fock over the two steps. The applied field is sampled directly at
+each midpoint, including startup. Each run starts with empty history, even
+when ``dm0`` comes from a prior run. Splitting a trajectory into short calls
+repeats startup and can change the result.
+
+This fixed-step, second-order adaptation of exponential midpoint (Castro,
+Marques and Rubio, https://doi.org/10.1063/1.1774980) uses endpoint prediction
+only. It omits the self-consistent corrections studied by Zhu and Herbert,
+J. Chem. Phys. **148**, 044117 (2018), https://doi.org/10.1063/1.5004675.
+The unitary update preserves orbital orthonormality but does not guarantee
+time reversibility or bounded energy drift. Check the timestep against the
+desired observable and duration. ``run_adaptive`` retains midpoint step doubling.
+
+``benchmarks/benchmark_rt_propagators.py`` compares the two fixed-step methods
+at the same timestep and at equal build counts. It reports warmed runtimes,
+dipole and orthogonal-basis density errors at common times against midpoint
+with eightfold refinement, and field-free energy drift. Timings exclude SCF,
+grid construction and dipole integrals. Run from the repository root::
+
+    PYTHONPATH=. python benchmarks/benchmark_rt_propagators.py /tmp/cam-rt --systems water benzene
 
 For Hermitian densities, the packed s8 kernel contracts complex exchange
 directly. Only the real symmetric density contributes to Coulomb. General
@@ -273,7 +306,7 @@ The full Fock matrix and its matrix exponential are still used. This reduces
 exchange work without approximating the density by discarding eigenvalues.
 Fractional/nonprojector initial densities must use ``representation='density'``.
 
-The orbital step uses the same explicit exponential midpoint predictor as the
+The default orbital step uses the same explicit exponential midpoint predictor as the
 density path. This is a second-order adaptation of the exponential integration
 approach discussed by A. Castro, M. A. L. Marques and A. Rubio, *Propagators for
 the time-dependent Kohn–Sham equations*, J. Chem. Phys. **121**, 3425–3433 (2004),

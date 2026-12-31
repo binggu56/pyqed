@@ -4,6 +4,8 @@
 Real-time TDHF propagation in an AO basis.
 """
 
+from collections import deque
+
 import numpy as np
 from scipy.linalg import eigh, expm
 
@@ -176,16 +178,15 @@ class RTTDHF:
             raise ValueError("field must evaluate to a scalar or a length-3 vector.")
         return vec
 
-    def get_fock(self, dm, time=0.0, field=None):
-        """
-        Instantaneous AO Fock matrix, optionally including an external field.
-        """
-        fock = self.hcore + get_veff(self.mol, dm)
+    def _with_field(self, fock, time, field):
         field_vec = self.field_vector(time, field=field)
         if np.any(field_vec):
-            interaction = self.get_interaction_ao()
-            fock = fock - np.einsum('x,xij->ij', field_vec, interaction, optimize=True)
+            fock = fock - np.einsum('x,xij->ij', field_vec, self.get_interaction_ao())
         return 0.5 * (fock + fock.conj().T)
+
+    def get_fock(self, dm, time=0.0, field=None):
+        """Instantaneous AO Fock matrix, optionally including an external field."""
+        return self._with_field(self.hcore + get_veff(self.mol, dm), time, field)
 
     def energy(self, dm=None):
         """
@@ -228,7 +229,30 @@ class RTTDHF:
 
     def energy_and_fock(self, dm, time=0.0, field=None):
         """Evaluate stored energy and the starting Fock for a propagation step."""
-        return self.energy(dm), self.get_fock(dm, time=time, field=field)
+        vhf = get_veff(self.mol, dm)
+        energy = energy_elec(dm, self.hcore, vhf) + self.e_nuc
+        return energy, self._with_field(self.hcore + vhf, time, field)
+
+    def _start_propagator(self, propagator):
+        if propagator not in ('midpoint', 'extrapolated'):
+            raise ValueError("propagator must be 'midpoint' or 'extrapolated'.")
+        self.propagator = propagator
+        return deque(maxlen=2) if propagator == 'extrapolated' else None
+
+    def _extrapolated_unitary(self, current, history, time, dt, field):
+        """Predict the internal midpoint Fock and sample the known field directly."""
+        if not history:
+            midpoint = current
+        elif len(history) == 1:
+            # Compensate the first frozen step: the first two internal
+            # generators sum to 2 F_1, the midpoint rule over the pair.
+            midpoint = 2*current - history[-1]
+        else:
+            # Quadratic Lagrange extrapolation from t, t-h and t-2h to t+h/2.
+            midpoint = (15*current - 10*history[-1] + 3*history[-2]) / 8
+        history.append(current)
+        midpoint = self._with_field(midpoint, time + .5*dt, field)
+        return expm(-1j * dt * self.operator_to_orth(midpoint))
 
     def step(self, dm, time, dt, field=None, fock=None):
         """
@@ -252,7 +276,7 @@ class RTTDHF:
         return 0.5 * (dm_new + dm_new.conj().T)
 
     def run(self, dt, nsteps, dm0=None, field=None, t0=0.0, store_dm=True,
-            kick=None):
+            kick=None, *, propagator='midpoint'):
         """
         Propagate the density matrix for ``nsteps`` steps of size ``dt``.
 
@@ -275,7 +299,15 @@ class RTTDHF:
         kick : dict, optional
             Optional delta-kick parameters forwarded to ``kick()`` before the
             first propagation step.
+        propagator : {'midpoint', 'extrapolated'}
+            Use the explicit midpoint predictor or quadratically extrapolate
+            the field-free Fock from three endpoints. Each run starts with
+            F_0 and then 2 F_1 - F_0 for the first two steps. This predictor-only
+            adaptation of exponential midpoint (doi:10.1063/1.1774980) has
+            no self-consistent correction or guarantee of time reversibility.
         """
+        history = self._start_propagator(propagator)
+        build_field = field if history is None else 0.
         dm = np.asarray(self._scf.dm if dm0 is None else dm0, dtype=complex)
         if kick is not None:
             dm = self.kick(dm=dm, **kick)
@@ -292,14 +324,19 @@ class RTTDHF:
             if store_dm:
                 dms[istep] = dm
             if istep < nsteps:
-                energies[istep], fock = self.energy_and_fock(dm, time=time, field=field)
+                energies[istep], fock = self.energy_and_fock(dm, time=time, field=build_field)
             else:
                 energies[istep] = self.energy(dm)
             dipoles[istep] = self.dipole_moment(dm)
             fields[istep] = self.field_vector(time, field=field)
 
             if istep < nsteps:
-                dm = self.step(dm, time, dt, field=field, fock=fock)
+                if history is not None:
+                    u = self._extrapolated_unitary(fock, history, time, dt, field)
+                    dm = self.orth_to_ao(u @ self.ao_to_orth(dm) @ u.conj().T)
+                    dm = .5 * (dm + dm.conj().T)
+                else:
+                    dm = self.step(dm, time, dt, field=field, fock=fock)
 
         self.times = times
         self.dms = dms

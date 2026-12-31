@@ -20,9 +20,9 @@ class RTTDDFT(RTTDHF):
     """
     Real-time TDDFT propagation starting from a converged RKS reference.
 
-    The propagation is carried out in a Löwdin-orthogonalized AO basis using
-    the same midpoint unitary step as ``RTTDHF``, but with the instantaneous
-    Kohn-Sham Fock matrix. By default use the reference functional. Passing
+    Propagation uses a Löwdin-orthogonalized AO basis. Fixed steps support
+    explicit midpoint and a one-build extrapolated midpoint predictor
+    (see :meth:`run`). By default use the reference functional. Passing
     ``xc`` selects a different adiabatic functional for all energy and Fock
     evaluations without rerunning SCF. The initial density may then evolve
     even without a field. The reference and its integration grid are unchanged.
@@ -73,12 +73,11 @@ class RTTDDFT(RTTDHF):
         jk = None if self.ri_exchange is None else self.ri_exchange.get_jk(coefficients, dm)
         short_k = None if self.short_ri is None else self.short_ri.get_k(coefficients)
         fock, energy = self._ks.get_fock_energy(dm, jk=jk, occupied=coefficients, short_k=short_k)
-        fock = fock - np.einsum('x,xij->ij', self.field_vector(time, field),
-                                 self.get_interaction_ao())
-        return energy + self.e_nuc, .5 * (fock + fock.conj().T)
+        return energy + self.e_nuc, self._with_field(fock, time, field)
 
     def run(self, dt, nsteps, dm0=None, field=None, t0=0.0, store_dm=True,
-            kick=None, representation='orbitals', ri_cache_bytes=64*1024**2):
+            kick=None, representation='orbitals', ri_cache_bytes=64*1024**2,
+            *, propagator='midpoint'):
         """Propagate occupied orbitals (default) or the reference density.
 
         The explicit exponential midpoint predictor evaluates F at the start
@@ -88,6 +87,16 @@ class RTTDDFT(RTTDHF):
         (2004), DOI:10.1063/1.1774980; not a reproduction of self-consistent
         ETRS or a higher-order Magnus method. No timestep error guarantee is
         implied. Orbitals span the full AO basis; only occupied columns evolve.
+
+        ``propagator='extrapolated'`` uses quadratic extrapolation from the
+        three latest field-free endpoint Focks and samples the applied field
+        at the midpoint. The first two steps use F_0 and 2 F_1 - F_0, including
+        after a density restart. The exponential step remains second order.
+        This adaptation uses endpoint history and omits the self-consistent
+        correction of Zhu and Herbert (JCP 148, 044117, 2018,
+        doi:10.1063/1.5004675). It needs one initial KS build and one per
+        step, including the final energy. Check timestep convergence and
+        energy drift. Unitarity alone does not ensure long-time stability.
 
         Restricted closed-shell projectors only in orbital mode. Fractional
         occupations require ``representation='density'``. ``dm0`` is validated
@@ -112,9 +121,10 @@ class RTTDDFT(RTTDHF):
         self.representation = representation
         if representation == 'density':
             return super().run(dt, nsteps, dm0=dm0, field=field, t0=t0,
-                               store_dm=store_dm, kick=kick)
+                               store_dm=store_dm, kick=kick, propagator=propagator)
         if representation != 'orbitals':
             raise ValueError("representation must be 'orbitals' or 'density'.")
+        history = self._start_propagator(propagator)
         dm = np.asarray(self._scf.dm if dm0 is None else dm0, dtype=complex)
         if not np.allclose(dm, dm.conj().T, atol=1e-10, rtol=0):
             raise ValueError('Initial density must be Hermitian.')
@@ -147,10 +157,11 @@ class RTTDDFT(RTTDHF):
         self.fields = np.empty((nsteps+1,3))
         self.electron_counts = np.empty(nsteps+1)
         self.orthogonality_errors = np.empty(nsteps+1)
+        build_field = field if history is None else 0.
         for step, time in enumerate(self.times):
             c = x @ q
             dm = 2*c@c.conj().T
-            energy, fock = self._orbital_fock_energy(c,time,field)
+            energy, fock = self._orbital_fock_energy(c, time, build_field)
             self.energies[step] = energy
             self.dipoles[step] = self.dipole_moment(dm)
             self.fields[step] = self.field_vector(time,field)
@@ -159,7 +170,11 @@ class RTTDDFT(RTTDHF):
             if store_dm:
                 self.dms[step] = dm
             if step < nsteps:
-                q = self._orbital_step(q, time, dt, field, fock)
+                if history is not None:
+                    u = self._extrapolated_unitary(fock, history, time, dt, field)
+                    q = u @ q
+                else:
+                    q = self._orbital_step(q, time, dt, field, fock)
         self.orbitals = c
         self.dm = dm
         return self
@@ -252,18 +267,12 @@ class RTTDDFT(RTTDHF):
         Instantaneous AO Kohn-Sham Fock matrix, optionally including a field.
         """
         fock = np.asarray(self._ks.get_fock(dm), dtype=complex)
-        field_vec = self.field_vector(time, field=field)
-        if np.any(field_vec):
-            interaction = self.get_interaction_ao()
-            fock = fock - np.einsum('x,xij->ij', field_vec, interaction, optimize=True)
-        return 0.5 * (fock + fock.conj().T)
+        return self._with_field(fock, time, field)
 
     def energy_and_fock(self, dm, time=0.0, field=None):
         """Share the instantaneous KS build between energy and propagation."""
         fock, energy = self._ks.get_fock_energy(dm)
-        fock = fock - np.einsum('x,xij->ij', self.field_vector(time, field),
-                                 self.get_interaction_ao())
-        return energy + self.e_nuc, 0.5 * (fock + fock.conj().T)
+        return energy + self.e_nuc, self._with_field(fock, time, field)
 
     def energy(self, dm=None):
         """

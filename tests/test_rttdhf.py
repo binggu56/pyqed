@@ -18,6 +18,18 @@ def test_rttdhf_ground_state_is_stationary_without_field():
     np.testing.assert_allclose(rt.electron_count(), mol.nelec, atol=1e-8)
 
 
+def test_extrapolated_hf_shares_endpoint_potential():
+    from unittest.mock import patch
+    from pyqed.qchem import rttdhf
+
+    mol = Molecule(atom='H 0 0 0; H 0 0 1.4', unit='bohr', basis='sto-3g').build()
+    rt = RTTDHF(RHF(mol).run())
+    with patch.object(rttdhf, 'get_veff', wraps=rttdhf.get_veff) as builds:
+        rt.run(.05, 6, kick=dict(axis='z', strength=.01), propagator='extrapolated')
+        assert builds.call_count == 7
+    np.testing.assert_allclose(rt.energies, [rt.energy(dm) for dm in rt.dms], atol=1e-12, rtol=0)
+
+
 def test_rttdhf_small_kick_shows_spectral_weight_near_pyscf_tdhf_root():
     atom = 'H 0 0 0; H 0 0 1.4'
 

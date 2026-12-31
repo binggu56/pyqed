@@ -31,9 +31,10 @@ def mf():
 
 
 @pytest.mark.parametrize('budget',[0, 64*1024**2])
-def test_orbitals_match_density_with_field_and_kick(mf,budget):
+@pytest.mark.parametrize('propagator', ['midpoint', 'extrapolated'])
+def test_orbitals_match_density_with_field_and_kick(mf,budget,propagator):
     pulse=gaussian_pulse(.02,.3,.12,omega=.4,polarization=(0,0,1))
-    params=dict(dt=.04,nsteps=20,field=pulse,kick={'strength':.01,'axis':'x'})
+    params=dict(dt=.04,nsteps=20,field=pulse,kick={'strength':.01,'axis':'x'},propagator=propagator)
     density=RTTDDFT(mf).run(**params,representation='density')
     rt=RTTDDFT(mf).run(**params,ri_cache_bytes=budget)
     np.testing.assert_allclose(rt.dms,density.dms,atol=2e-11,rtol=0)
@@ -44,6 +45,66 @@ def test_orbitals_match_density_with_field_and_kick(mf,budget):
     rt.run(dt=.04,nsteps=2,dm0=rt.dm,store_dm=False)
     assert rt.ri_exchange is not previous
     assert rt.dms is None
+
+
+@pytest.mark.parametrize('representation', ['orbitals', 'density'])
+def test_extrapolated_build_count_and_field(mf, representation, monkeypatch):
+    from scipy.linalg import expm
+
+    field = lambda t: np.array([0., 0., .1*np.sin(5*t)])
+    rt = RTTDDFT(mf, field=field)
+    builds = []
+    original = mf.get_fock_energy
+
+    def counted(dm, **kwargs):
+        fock, energy = original(dm, **kwargs)
+        builds.append((dm.copy(), fock.copy(), energy))
+        return fock, energy
+
+    monkeypatch.setattr(mf, 'get_fock_energy', counted)
+    rt.run(.05, 4, t0=.2, kick=dict(axis='x', strength=.01),
+           representation=representation, propagator='extrapolated')
+    assert len(builds) == 5
+    for i, (dm, fock, energy) in enumerate(builds):
+        np.testing.assert_allclose(dm, rt.dms[i], atol=1e-12)
+        assert rt.energies[i] == pytest.approx(energy + rt.e_nuc, abs=1e-12)
+        if i == 4:
+            break
+        internal = fock
+        if i == 1:
+            internal = 2*fock - builds[0][1]
+        elif i >= 2:
+            slope = fock - builds[i-1][1]
+            curvature = slope - (builds[i-1][1] - builds[i-2][1])
+            internal = fock + .5*slope + .375*curvature
+        mid = internal - field(rt.times[i] + .025)[2]*rt.get_interaction_ao()[2]
+        u = expm(-.05j*rt.operator_to_orth(mid))
+        expected = rt.orth_to_ao(u @ rt.ao_to_orth(dm) @ u.conj().T)
+        np.testing.assert_allclose(rt.dms[i+1], expected, atol=1e-12, rtol=0)
+    builds.clear()
+    rt.run(.05, 4, representation=representation)
+    assert len(builds) == 9 and rt.propagator == 'midpoint'
+
+
+def test_extrapolated_convergence_and_fresh_start(mf):
+    rt = RTTDDFT(mf)
+    dm0 = rt.kick(strength=.02, axis='z')
+    ref = rt.run(.0025, 160, dm0=dm0).dm
+    errors = []
+    for n in (10, 20, 40):
+        rt.run(.4/n, n, dm0=dm0, propagator='extrapolated', store_dm=False)
+        errors.append(np.linalg.norm(rt.dm-ref))
+        assert rt.dms is None
+        np.testing.assert_allclose(rt.electron_counts, mf.mol.nelec, atol=1e-11, rtol=0)
+    assert np.all(np.array(errors[:-1]) / errors[1:] > 3)
+    start = rt.dm
+    rt.run(.02, 2, dm0=start, propagator='extrapolated')
+    fresh = RTTDDFT(mf).run(.02, 2, dm0=start, propagator='extrapolated')
+    np.testing.assert_allclose(rt.dm, fresh.dm, atol=1e-13)
+    rt.run(.02, 0, dm0=start, propagator='extrapolated')
+    np.testing.assert_allclose(rt.dm, start, atol=1e-12)
+    with pytest.raises(ValueError, match='propagator'):
+        rt.run(.02, 1, propagator='unknown')
 
 
 def test_orbital_restart_and_reject_fractional(mf):
