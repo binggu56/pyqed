@@ -66,7 +66,8 @@ def test_ri_propagation_uses_shared_factors_without_quartets(xc, budget, monkeyp
         pytest.fail('Fitted exchange must not build packed four-center integrals')
 
     monkeypatch.setattr(ShortRangeExchange, '__init__', no_quartets)
-    mol = molecule()
+    storage = 'packed' if xc == 'lc-wpbe' else 'full'
+    mol = molecule(ri_storage=storage)
     grid = AOGrid.atom_centered(mol, n_radial=12, n_angular=50, with_grad=True)
     mf = RKS(mol, xc=xc, grid=grid).run(conv_tol=1e-12)
     assert mf.converged
@@ -74,6 +75,8 @@ def test_ri_propagation_uses_shared_factors_without_quartets(xc, budget, monkeyp
     kick = dict(axis='z', strength=.01)
     rt = RTTDDFT(mf).run(.05, 4, kick=kick, ri_cache_bytes=budget)
     assert rt.short_ri.factors is factors
+    assert rt.short_ri.cache_limit == (budget if storage == 'full' else budget//2)
+    assert rt.ri_exchange.cache_limit + rt.short_ri.cache_limit == budget
     assert rt.short_ri.cache_bytes + rt.ri_exchange.cache_bytes <= budget
     ref = RTTDDFT(mf).run(.05, 4, kick=kick, representation='density')
     np.testing.assert_allclose(rt.dms, ref.dms, atol=2e-12, rtol=0)

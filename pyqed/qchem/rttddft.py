@@ -133,7 +133,10 @@ class RTTDDFT(RTTDHF):
             if omega:
                 short = short_range_exchange(self.mol, omega)
                 if short.factors is not None:
-                    budget = ri_cache_bytes // 2
+                    # Full contiguous factors already expose the BLAS layout as a view.
+                    full_view = (isinstance(factors, np.ndarray) and factors.ndim == 3
+                                 and factors.flags.c_contiguous)
+                    budget = ri_cache_bytes if full_view else ri_cache_bytes // 2
                     self.short_ri = OccupiedRI(short.factors, self.mol.nao, cache_bytes=budget)
                     ri_cache_bytes -= budget
             self.ri_exchange = OccupiedRI(factors, self.mol.nao, cache_bytes=ri_cache_bytes)

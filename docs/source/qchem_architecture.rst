@@ -232,8 +232,10 @@ For CAM-B3LYP (Yanai, Tew and Handy, https://doi.org/10.1016/j.cplett.2004.06.01
 the exchange combination is :math:`0.65 K - 0.46 K_{\mathrm{SR}}`.
 
 RKS and both real-time representations share the same fit. Orbital propagation
-contracts occupied columns directly and divides the single ``ri_cache_bytes``
-budget between both ranges. Density propagation accepts general densities.
+contracts occupied columns directly. Both ranges share the ``ri_cache_bytes``
+budget. When the full-range factors are already contiguous AO matrices,
+the entire budget goes to unpacking short-range factors. Density propagation
+accepts general densities.
 The fit requires complete supported Gaussian shells and the compiled RI
 builder. Check the auxiliary basis and metric cutoff against the observable
 of interest. Nuclear derivatives for range-separated hybrids
