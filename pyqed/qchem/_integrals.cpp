@@ -3888,6 +3888,17 @@ inline void os_vrr_set(
     table[os_vrr_idx(ax, ay, az, cx, cy, cz, m, adim, cdim, mdim)] = value;
 }
 
+// Incomplete Boys moments seed the same angular recurrence for erfc exchange.
+inline void range_boys_values(int order, double T, double alpha, double omega, double* out) {
+    if (omega == 0.) {
+        fill_boys_values(order, T, out);
+    } else {
+        const double z = std::hypot(omega, std::sqrt(alpha));
+        const double width = (alpha/z)/(z + omega);
+        pyqed::qchem::short_range_boys(order, T, width, out);
+    }
+}
+
 template <int FixedA, int FixedC, int Reduction = 0>
 void os_fill_vrr_table_impl(
     double* table,
@@ -3901,7 +3912,7 @@ void os_fill_vrr_table_impl(
     double base_pref,
     const double* PA,
     const double* QC,
-    const double* PQ
+    const double* PQ, double omega = 0.
 ) {
     const int active_max_a = FixedA >= 0 ? FixedA : max_a;
     const int active_max_c = FixedC >= 0 ? FixedC : max_c;
@@ -3912,7 +3923,7 @@ void os_fill_vrr_table_impl(
     const int cdim = active_max_c + 1;
     const int mdim = active_max_m + 1;
     double boys_values[2 * OS_VRR_PAIR_MAX_L + 3];
-    fill_boys_values(active_max_m, T, boys_values);
+    range_boys_values(active_max_m, T, p*q/z, omega, boys_values);
     for (int m = 0; m <= active_max_m; ++m) {
         os_vrr_set(table, 0, 0, 0, 0, 0, 0, m, adim, cdim, mdim, base_pref * boys_values[m]);
     }
@@ -4014,7 +4025,7 @@ void os_fill_vrr_table_impl(
 using OSVRRFillFunction = void (*)(
     double*, int, int, int,
     double, double, double, double, double,
-    const double*, const double*, const double*
+    const double*, const double*, const double*, double
 );
 
 void os_fill_vrr_table(
@@ -4029,7 +4040,7 @@ void os_fill_vrr_table(
     double base_pref,
     const double* PA,
     const double* QC,
-    const double* PQ
+    const double* PQ, double omega = 0.
 ) {
     // First derivatives of s/p quartets share one raise across both pairs.
     static constexpr OSVRRFillFunction first_derivatives[3][3] = {
@@ -4040,7 +4051,7 @@ void os_fill_vrr_table(
     if (max_a >= 1 && max_a <= 3 && max_c >= 1 && max_c <= 3
         && max_m == max_a + max_c - 1) {
         first_derivatives[max_a - 1][max_c - 1](
-            table, max_a, max_c, max_m, p, q, z, T, base_pref, PA, QC, PQ);
+            table, max_a, max_c, max_m, p, q, z, T, base_pref, PA, QC, PQ, omega);
         return;
     }
     static constexpr std::array<std::array<OSVRRFillFunction, 5>, 5> specialized = {{
@@ -4052,12 +4063,12 @@ void os_fill_vrr_table(
     }};
     if (max_a <= 4 && max_c <= 4 && max_m == max_a + max_c) {
         specialized[static_cast<std::size_t>(max_a)][static_cast<std::size_t>(max_c)](
-            table, max_a, max_c, max_m, p, q, z, T, base_pref, PA, QC, PQ
+            table, max_a, max_c, max_m, p, q, z, T, base_pref, PA, QC, PQ, omega
         );
         return;
     }
     os_fill_vrr_table_impl<-1, -1>(
-        table, max_a, max_c, max_m, p, q, z, T, base_pref, PA, QC, PQ
+        table, max_a, max_c, max_m, p, q, z, T, base_pref, PA, QC, PQ, omega
     );
 }
 
@@ -4482,7 +4493,8 @@ bool compute_shell_quartet_vrr_hrr_target_values(
     OSHRRExpansionPlan* reusable_hrr_plan = nullptr,
     bool reuse_existing_targets = false,
     OSPrimitiveWeightPlan* reusable_weight_plan = nullptr,
-    double* secondary_vrr_table = nullptr
+    double* secondary_vrr_table = nullptr,
+    double omega = 0.
 ) {
     const bool have_reusable_targets = reuse_existing_targets && !targets.empty();
     if (!have_reusable_targets) {
@@ -4651,9 +4663,12 @@ bool compute_shell_quartet_vrr_hrr_target_values(
                 const double pqy = pq_py[idx_pq] - rs_py[idx_rs];
                 const double pqz = pq_pz[idx_pq] - rs_pz[idx_rs];
                 const double pq2 = pqx * pqx + pqy * pqy + pqz * pqz;
+                double moment;
+                if (omega == 0.) moment = boys0(alpha * pq2);
+                else range_boys_values(0, alpha * pq2, alpha, omega, &moment);
                 const double primitive =
                     ERI_PREFAC * pq_k[idx_pq] * rs_k[idx_rs] *
-                    boys0(alpha * pq2) /
+                    moment /
                     (pq_p[idx_pq] * rs_p[idx_rs] * std::sqrt(zeta));
                 for (std::size_t it = 0; it < targets.size(); ++it) {
                     const ShellQuartetTarget& target = targets[it];
@@ -4770,7 +4785,7 @@ bool compute_shell_quartet_vrr_hrr_target_values(
                 os_fill_vrr_table(
                     tables[lane], max_a_l, max_c_l, max_m_l,
                     pq_p[idx_pq], rs_p[rs_index], zeta, alpha * pq2,
-                    base_pref, PA, QC, PQ
+                    base_pref, PA, QC, PQ, omega
                 );
                 right_weights[lane] = reusable_weight_plan
                     ? reusable_weight_plan->right.data() +
@@ -9993,7 +10008,7 @@ bool compute_eri_s8_cartesian_blocked(
     double* eri_s8,
     long long& computed,
     long long& skipped,
-    int workers
+    int workers, double omega = 0.
 ) {
     std::vector<ShellBlock> shell_blocks;
     if (!try_build_shell_blocks(shells, origins, exps, nprim, nao, max_prim, shell_blocks)) {
@@ -10130,7 +10145,7 @@ bool compute_eri_s8_cartesian_blocked(
                             vrr_table_cap,
                             targets,
                             target_values,
-                            target_screened
+                            target_screened, nullptr, 0., nullptr, false, nullptr, nullptr, omega
                         )) {
                         failed.store(true, std::memory_order_relaxed);
                         break;
@@ -13565,13 +13580,13 @@ PyObject* compute_eri_s8_cartesian(PyObject*, PyObject* args) {
     PyObject* weights_obj = nullptr;
     PyObject* nprim_obj = nullptr;
     PyObject* pair_bounds_obj = nullptr;
-    double screen_tol = 0.0;
+    double screen_tol = 0.0, omega = 0.;
     int max_l = CARTESIAN_SCALAR_MAX_L;
     int workers = 1;
 
     if (!PyArg_ParseTuple(
             args,
-            "OOOOOOdi|i",
+            "OOOOOOdi|id",
             &shells_obj,
             &origins_obj,
             &exps_obj,
@@ -13580,11 +13595,15 @@ PyObject* compute_eri_s8_cartesian(PyObject*, PyObject* args) {
             &pair_bounds_obj,
             &screen_tol,
             &max_l,
-            &workers
+            &workers, &omega
         )) {
         return nullptr;
     }
 
+    if (!std::isfinite(omega) || omega < 0.) {
+        PyErr_SetString(PyExc_ValueError, "Invalid range-separation parameter.");
+        return nullptr;
+    }
     ArrayRef shells(shells_obj, NPY_INT64, NPY_ARRAY_IN_ARRAY);
     ArrayRef origins(origins_obj, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
     ArrayRef exps(exps_obj, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
@@ -13635,11 +13654,16 @@ PyObject* compute_eri_s8_cartesian(PyObject*, PyObject* args) {
             eri_s8,
             computed,
             skipped,
-            workers
+            workers, omega
         )) {
         return Py_BuildValue("NLL", eri_obj, computed, skipped);
     }
 
+    if (omega > 0.) {
+        Py_DECREF(eri_obj);
+        PyErr_SetString(PyExc_NotImplementedError, "Short-range shell blocking unavailable for this basis.");
+        return nullptr;
+    }
     std::fill(eri_s8, eri_s8 + ns8, 0.0);
     computed = 0;
     skipped = 0;

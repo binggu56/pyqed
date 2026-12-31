@@ -81,21 +81,25 @@ def get_k(mol, dm):
 def get_dft_jk(mol, dm, xc, *, coulomb_only=False, orbitals=None, jk=None):
     """Build J and the exchange matrix normalized to the functional's HF fraction.
 
-    Precomputed full-range J/K and real occupied factor contractions are used
-    for global hybrids.
+    Supplied J/K are full-range. Range-separated hybrids also require the
+    short-range exchange contraction for the same density.
     """
-    if jk is not None:
-        return jk
+    from .range_separation import parameters, short_range_exchange
+
+    omega, alpha, beta = parameters(xc)
     if coulomb_only:
         return get_j(mol, dm), None
-    if orbitals is not None and getattr(mol, 'eri_factors', None) is not None:
+    if jk is None and orbitals is not None and getattr(mol, 'eri_factors', None) is not None:
         coefficients, occupations = orbitals
         if np.isrealobj(coefficients):
             from pyqed.qchem.basis import contract_jk_ri_mo
-            return contract_jk_ri_mo(mol.eri_factors, coefficients, occupations, mol.nao)
-
-    from pyqed.qchem.hf.rhf import get_jk
-    j, k = get_jk(mol, dm)
+            jk = contract_jk_ri_mo(mol.eri_factors, coefficients, occupations, mol.nao)
+    if jk is None:
+        from pyqed.qchem.hf.rhf import get_jk
+        jk = get_jk(mol, dm)
+    j, k = jk
+    if omega:
+        k = k - beta / (alpha + beta) * short_range_exchange(mol, omega).contract(dm)
     return j, k
 
 
@@ -117,7 +121,8 @@ def build_xc(dm, grid, xc='lda_x', *, occupied=None, workers=None):
     """
     Build grid density, XC potential matrix, and XC energy.
     """
-    is_lda = xc_type(xc) == 'LDA'
+    family = xc_type(xc)
+    is_lda = family == 'LDA'
     ao_grad = None if is_lda else getattr(grid, 'ao_grad', None)
     if not is_lda and ao_grad is None:
         raise ValueError(f"XC functional '{xc}' requires AO gradients on the grid.")
@@ -140,6 +145,19 @@ def build_xc(dm, grid, xc='lda_x', *, occupied=None, workers=None):
             if is_lda:
                 eps, vrho = eval_xc(density, xc=xc)
                 potential += build_local_potential_matrix(vrho, weights, values)
+            elif family == 'MGGA':
+                # Positive kinetic energy density, with spin-summed density matrix.
+                tau = np.zeros(len(values))
+                for da in gradients:
+                    if occupied is None:
+                        tau += .5*np.einsum('gi,gi->g', da @ dm, da.conj()).real
+                    else:
+                        dpsi = da @ occupied
+                        tau += np.einsum('gi,gi->g', dpsi, dpsi.conj()).real
+                eps, (vrho, vsigma, vtau) = eval_xc(density, xc, grad, tau=tau)
+                potential += build_gga_potential_matrix(vrho, vsigma, grad, weights, values, gradients)
+                for da in gradients:
+                    potential += da.conj().T @ ((.5*weights*vtau)[:, None]*da)
             else:
                 eps, (vrho, vsigma) = eval_xc(density, xc=xc, grad_rho=grad)
                 potential += build_gga_potential_matrix(vrho, vsigma, grad, weights, values, gradients)

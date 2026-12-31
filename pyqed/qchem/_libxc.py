@@ -16,44 +16,40 @@ from pathlib import Path
 import numpy as np
 
 
+def _range_hybrid(name, omega, short, long):
+    return {'libxc_name': name, 'xctype': 'GGA', 'hyb': long,
+            'range': (omega, short, long - short)}
+
+
 _SUPPORTED_XC = {
+    'm06': {'libxc_names': ('HYB_MGGA_X_M06', 'MGGA_C_M06'), 'xctype': 'MGGA', 'hyb': .27},
+    'm06-2x': {'libxc_names': ('HYB_MGGA_X_M06_2X', 'MGGA_C_M06_2X'), 'xctype': 'MGGA', 'hyb': .54},
+    **{name.lower(): {'libxc_names': (f'MGGA_X_{name}', f'MGGA_C_{name}'),
+                      'xctype': 'MGGA', 'hyb': 0.}
+       for name in ('TPSS', 'SCAN', 'R2SCAN')},
+    'pz': {'libxc_names': ('LDA_X', 'LDA_C_PZ'), 'xctype': 'LDA', 'hyb': 0.0},
+    'bp86': {'libxc_names': ('GGA_X_B88', 'GGA_C_P86'), 'xctype': 'GGA', 'hyb': 0.},
+    'pw91': {'libxc_names': ('GGA_X_PW91', 'GGA_C_PW91'), 'xctype': 'GGA', 'hyb': 0.},
+    'b3pw91': {'libxc_name': 'HYB_GGA_XC_B3PW91', 'xctype': 'GGA', 'hyb': .20},
+    'cam-b3lyp': _range_hybrid('HYB_GGA_XC_CAM_B3LYP', .33, .19, .65),
+    'wb97x': _range_hybrid('HYB_GGA_XC_WB97X', .30, .157706, 1.),
+    'lc-wpbe': _range_hybrid('HYB_GGA_XC_LC_WPBE', .40, 0., 1.),
     'pbe0': {'libxc_name': 'HYB_GGA_XC_PBEH', 'xctype': 'GGA', 'hyb': 0.25},
-    'pbe1pbe': {'libxc_name': 'HYB_GGA_XC_PBEH', 'xctype': 'GGA', 'hyb': 0.25},
-    'hyb_gga_xc_pbeh': {'libxc_name': 'HYB_GGA_XC_PBEH', 'xctype': 'GGA', 'hyb': 0.25},
-    'pbe': {
-        'libxc_names': ('GGA_X_PBE', 'GGA_C_PBE'),
-        'xctype': 'GGA',
-        'hyb': 0.0,
-    },
-    'gga_xc_pbe': {
-        'libxc_names': ('GGA_X_PBE', 'GGA_C_PBE'),
-        'xctype': 'GGA',
-        'hyb': 0.0,
-    },
-    'blyp': {
-        'libxc_names': ('GGA_X_B88', 'GGA_C_LYP'),
-        'xctype': 'GGA',
-        'hyb': 0.0,
-    },
-    'gga_xc_blyp': {
-        'libxc_names': ('GGA_X_B88', 'GGA_C_LYP'),
-        'xctype': 'GGA',
-        'hyb': 0.0,
-    },
-    'b3lyp': {
-        'libxc_name': 'HYB_GGA_XC_B3LYP',
-        'xctype': 'GGA',
-        'hyb': 0.20,
-    },
-    'hyb_gga_xc_b3lyp': {
-        'libxc_name': 'HYB_GGA_XC_B3LYP',
-        'xctype': 'GGA',
-        'hyb': 0.20,
-    },
+    'pbe': {'libxc_names': ('GGA_X_PBE', 'GGA_C_PBE'), 'xctype': 'GGA', 'hyb': 0.},
+    'blyp': {'libxc_names': ('GGA_X_B88', 'GGA_C_LYP'), 'xctype': 'GGA', 'hyb': 0.},
+    'b3lyp': {'libxc_name': 'HYB_GGA_XC_B3LYP', 'xctype': 'GGA', 'hyb': 0.20},
 }
 
+_ALIASES = {
+    'gga_xc_pbe': 'pbe', 'gga_xc_blyp': 'blyp', 'pbe1pbe': 'pbe0', 'camb3lyp': 'cam-b3lyp',
+    'm062x': 'm06-2x', 'ωb97x': 'wb97x', 'lc-ωpbe': 'lc-wpbe', 'lcwpbe': 'lc-wpbe',
+    **{info['libxc_name'].lower(): name for name, info in _SUPPORTED_XC.items()
+       if 'libxc_name' in info},
+}
+_SUPPORTED_XC.update({alias: _SUPPORTED_XC[name] for alias, name in _ALIASES.items()})
 
 LIBXC_NAMES = frozenset(_SUPPORTED_XC)
+RANGE_PARAMETERS = {name: info['range'] for name, info in _SUPPORTED_XC.items() if 'range' in info}
 
 
 def _find_libxc_backend():
@@ -87,6 +83,7 @@ class _LibXC:
             'xc_gga_exc_vxc': ([c_void_p, c_size_t]+[c_void_p]*5, None),
             'xc_gga_fxc': ([c_void_p, c_size_t]+[c_void_p]*5, None),
             'xc_gga_kxc': ([c_void_p, c_size_t]+[c_void_p]*6, None),
+            'xc_mgga_exc_vxc': ([c_void_p, c_size_t]+[c_void_p]*9, None),
         }
         for name, (args, result) in signatures.items():
             function = getattr(self._lib, name)
@@ -179,12 +176,12 @@ class RestrictedLibXCFunctional:
             raise ValueError(f"Failed to initialize libxc functional '{xc}'.")
 
         self.xctype = info['xctype']
-        self.nvar = 1 if self.xctype == 'LDA' else 4
+        self.nvar = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[self.xctype]
         self.hyb = info['hyb']
         self.facs = (1.0,) * len(numbers)
         self._pbe_derivatives_validated = 0
 
-    def eval(self, rho, grad_rho=None):
+    def eval(self, rho, grad_rho=None, *, tau=None):
         """
         Evaluate ``exc`` and first derivatives for a restricted density.
         """
@@ -199,6 +196,21 @@ class RestrictedLibXCFunctional:
         if grad_rho.shape[0] != 3:
             raise ValueError("grad_rho must have shape (3, ngrids).")
 
+        if self.xctype == 'MGGA':
+            if rho.ndim != 1 or grad_rho.shape != (3, rho.size) or np.shape(tau) != rho.shape:
+                raise ValueError(f'{self.name} requires rho, its gradient, and kinetic energy density tau.')
+            inputs = np.ascontiguousarray([rho, np.sum(grad_rho**2, axis=0),
+                                           np.zeros_like(rho), tau], dtype=float)
+            result = np.zeros((5, rho.size))
+            for handle in self.handle:
+                out = np.zeros_like(result)
+                self._libxc._lib.xc_mgga_exc_vxc(
+                    handle, rho.size, *(a.ctypes.data_as(c_void_p) for a in (*inputs, *out)))
+                result += out
+            if np.any(result[3]):
+                raise NotImplementedError('Laplacian dependence is not supported')
+            return result[0], result[1], result[2], result[4]
+
         out = self._libxc.eval_xc(
             self.handle,
             self.facs,
@@ -208,8 +220,14 @@ class RestrictedLibXCFunctional:
         )
         return out[0], out[1], out[2]
 
-    def eval_second(self, rho, grad_rho):
-        """Return exc, vrho, vsigma, f_rhorho, f_rhosigma, f_sigmasigma."""
+    def eval_second(self, rho, grad_rho=None):
+        """Return exc and derivatives through fxc, omitting sigma terms for LDA."""
+        if self.xctype == 'MGGA':
+            raise NotImplementedError(f'{self.name} response is not implemented')
+        if self.xctype == 'LDA':
+            return self._libxc.eval_xc(self.handle, self.facs, rho, nvar=1, deriv=2)
+        if grad_rho is None:
+            raise ValueError("GGA functionals require density gradients.")
         self._validate_pbe_derivatives(2)
         return self._libxc.eval_xc(self.handle, self.facs,
             np.vstack((rho, grad_rho)), nvar=4, deriv=2)
@@ -221,6 +239,8 @@ class RestrictedLibXCFunctional:
         to eval_second. Uses the public xc_gga_kxc API, with no numerical
         differentiation: https://libxc.gitlab.io/manual/libxc-5.1.x/.
         """
+        if self.xctype != 'GGA':
+            raise NotImplementedError("Third derivatives require a GGA functional here.")
         self._validate_pbe_derivatives(3)
         return self._libxc.eval_xc(self.handle, self.facs,
             np.vstack((rho, grad_rho)), nvar=4, deriv=3)

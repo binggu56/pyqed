@@ -2473,6 +2473,12 @@ def get_jk(mol, dm, eri_factors=None):
 
     direct_jk_data = getattr(mol, '_builtin_direct_jk_data', None)
     if direct_jk_data is not None:
+        if np.iscomplexobj(dm):
+            # Direct kernels accept real densities, including the antisymmetric
+            # imaginary component needed for exchange in real-time propagation.
+            jr, kr = get_jk(mol, dm.real)
+            ji, ki = get_jk(mol, dm.imag)
+            return jr + 1j*ji, kr + 1j*ki
         transform = getattr(mol, '_ao_cart2sph', None)
         kernel = str(direct_jk_data.get("kernel", "")).lower()
         spherical_kernel = kernel.endswith("spherical-direct-jk")

@@ -66,7 +66,10 @@ class Gradients:
             )
 
     def _unsupported_reasons(self):
+        from .range_separation import parameters
         reasons = []
+        if parameters(self.base.xc)[0]:
+            reasons.append("Range-separated hybrids require short-range exchange derivatives.")
         if xc_type(self.base.xc) not in ('LDA', 'GGA'):
             reasons.append(
                 f"XC functional '{self.base.xc}' needs native {xc_type(self.base.xc)} response terms."

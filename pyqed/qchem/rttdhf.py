@@ -226,13 +226,19 @@ class RTTDHF:
         dm_new = self.orth_to_ao(u @ p @ u.conj().T)
         return 0.5 * (dm_new + dm_new.conj().T)
 
-    def step(self, dm, time, dt, field=None):
+    def energy_and_fock(self, dm, time=0.0, field=None):
+        """Evaluate stored energy and the starting Fock for a propagation step."""
+        return self.energy(dm), self.get_fock(dm, time=time, field=field)
+
+    def step(self, dm, time, dt, field=None, fock=None):
         """
         Propagate the AO density matrix by one midpoint time step.
         """
         p = self.ao_to_orth(dm)
 
-        fock_0 = self.operator_to_orth(self.get_fock(dm, time=time, field=field))
+        if fock is None:
+            fock = self.get_fock(dm, time=time, field=field)
+        fock_0 = self.operator_to_orth(fock)
         u_half = expm(-0.5j * dt * fock_0)
         p_half = u_half @ p @ u_half.conj().T
         dm_half = self.orth_to_ao(p_half)
@@ -285,12 +291,15 @@ class RTTDHF:
         for istep, time in enumerate(times):
             if store_dm:
                 dms[istep] = dm
-            energies[istep] = self.energy(dm)
+            if istep < nsteps:
+                energies[istep], fock = self.energy_and_fock(dm, time=time, field=field)
+            else:
+                energies[istep] = self.energy(dm)
             dipoles[istep] = self.dipole_moment(dm)
             fields[istep] = self.field_vector(time, field=field)
 
             if istep < nsteps:
-                dm = self.step(dm, time, dt, field=field)
+                dm = self.step(dm, time, dt, field=field, fock=fock)
 
         self.times = times
         self.dms = dms

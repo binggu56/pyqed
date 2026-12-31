@@ -16,7 +16,8 @@ VWN_C = 12.9352
 VWN_X0 = -0.10498
 _LDA_EXCHANGE = {'lda_x', 'lda'}
 _LDA_CORRELATION = {'lda_c_vwn', 'vwn'}
-_LDA_XC = {'svwn', 'lda_vwn', 'lda_xc_vwn', 'lda_x,vwn', 'lda,vwn', 'slater,vwn', 'slater,vwn5'}
+_LDA_XC = {'svwn', 'svwn5', 'alda', 'lda_vwn', 'lda_xc_vwn', 'lda_x,vwn', 'lda,vwn',
+           'slater,vwn', 'slater,vwn5'}
 _LDA_NAMES = _LDA_EXCHANGE | _LDA_CORRELATION | _LDA_XC
 
 
@@ -43,7 +44,7 @@ def needs_gradients(xc):
     """
     Whether the functional requires density gradients on the numerical grid.
     """
-    return xc_type(xc) == 'GGA'
+    return xc_type(xc) in ('GGA', 'MGGA')
 
 
 def hybrid_coeff(xc):
@@ -199,12 +200,15 @@ def eval_fxc(rho, xc='lda_x'):
     if name in _LDA_XC:
         return lda_x_fxc(rho) + lda_c_vwn_fxc(rho)
 
+    if name == 'pz':
+        return get_restricted_functional(name).eval_second(rho)[2]
+
     raise NotImplementedError(
         f"Second-order XC kernel for '{xc}' is not implemented."
     )
 
 
-def eval_xc(rho, xc='lda_x', grad_rho=None):
+def eval_xc(rho, xc='lda_x', grad_rho=None, *, tau=None):
     """
     Evaluate exchange-correlation quantities on a numerical grid.
     """
@@ -225,8 +229,10 @@ def eval_xc(rho, xc='lda_x', grad_rho=None):
         return eps_x + eps_c, v_x + v_c
 
     if name in LIBXC_NAMES:
-        exc, vrho, vsigma = get_restricted_functional(name).eval(rho, grad_rho=grad_rho)
-        return exc, (vrho, vsigma)
+        if name == 'pz':
+            return get_restricted_functional(name).eval(rho)
+        exc, *derivs = get_restricted_functional(name).eval(rho, grad_rho=grad_rho, tau=tau)
+        return exc, tuple(derivs)
 
     raise NotImplementedError(f"XC functional '{xc}' is not implemented.")
 

@@ -30,11 +30,19 @@ class RKS:
       factorization threshold. CD derivatives and TDDFT response use the
       factorized integral engine; see the gradient/response documentation
       for functional restrictions;
-    - it currently supports ``xc='lda'``/``'lda_x'``,
-      ``xc='vwn'``/``'lda_c_vwn'``, ``xc='svwn'``/``'lda,vwn'``, ``xc='pbe'``, ``xc='blyp'``, and
-      ``xc='b3lyp'`` and ``xc='pbe0'``, including analytic ground-state gradients and geometry
-      optimization;
+    - RKS and real-time TDDFT share local (lda, vwn, svwn/alda, pz),
+      GGA (pbe, blyp, bp86, pw91), global hybrid (b3lyp, b3pw91, pbe0),
+      range-separated (cam-b3lyp, wb97x, lc-wpbe) and meta-GGA (tpss,
+      scan, r2scan, m06, m06-2x) choices. See
+      :class:`pyqed.qchem.rttddft.RTTDDFT` for functional references.
+      Nuclear gradients for meta-GGAs and range-separated hybrids are unsupported.
     - if ``grid`` is omitted, a default atom-centered grid is generated.
+
+    M06 (xc='m06') implements restricted energies using Libxc
+    M06 exchange and correlation with 27% PyQED exact exchange. See Zhao
+    and Truhlar, Theor. Chem. Acc. 120, 215 (2008), doi:10.1007/s00214-007-0310-x.
+    Check grid convergence for energies and forces. Analytic second
+    derivatives, response kernels and open shells are unsupported for M06.
 
     PBE0 implements the standard global hybrid, 25% HF exchange + 75% PBE
     exchange + PBE correlation, using standalone Libxc and PyQED exchange.
@@ -42,7 +50,7 @@ class RKS:
     doi:10.1063/1.478522. This implements the functional, not a reproduction
     of their numerical code; finite Gaussian bases, quadrature and optional
     integral factorization introduce numerical approximations. Restricted
-    closed-shell calculations only.
+    closed-shell calculations only. CAM-B3LYP uses its published fixed range parameter.
     """
 
     def __init__(self, mol, grid=None, xc='lda_x', init_guess='hcore'):
@@ -171,8 +179,9 @@ class RKS:
     def get_fock_energy(self, dm=None, *, jk=None, occupied=None):
         """Return field-free Fock and electronic energy from one KS build.
 
-        ``jk`` may supply J/K evaluated for this density, e.g. from occupied
-        orbitals. ``occupied`` supplies doubly occupied coefficients satisfying
+        ``jk`` may supply full-range J/K evaluated for this density, e.g. from
+        occupied orbitals. The range correction is applied here when needed.
+        ``occupied`` supplies doubly occupied coefficients satisfying
         D = 2 C C† for the same density, enabling direct orbital XC evaluation.
         Intermediates are shared within this call, without a persistent cache
         that could go stale when the density, functional, or grid changes.
@@ -225,12 +234,13 @@ class RKS:
             raise RuntimeError('RKS SCF did not converge.')
         return self
 
-    def RTTDDFT(self, interaction_ao=None, field=None, **kwargs):
+    def RTTDDFT(self, interaction_ao=None, field=None, *, xc=None, **kwargs):
         """
-        Convenience constructor for real-time TDDFT propagation.
+        Propagate with this reference's functional or select ``xc`` for dynamics
+        alone. An override keeps the initial density and does not repeat SCF.
         """
         from pyqed.qchem.rttddft import RTTDDFT
-        return RTTDDFT(self, interaction_ao=interaction_ao, field=field, **kwargs)
+        return RTTDDFT(self, interaction_ao=interaction_ao, field=field, xc=xc, **kwargs)
 
     def TDA(self):
         """
