@@ -171,7 +171,7 @@ Inspect ``rt.xc`` for the selected functional. Names are case-insensitive.
   fractions. In inverse bohr, ``cam-b3lyp`` uses ω = 0.33 (19% to 65%),
   ``wb97x`` uses ω = 0.30 (15.7706% to 100%) and ``lc-wpbe`` uses
   ω = 0.40 (0% to 100%). PyQED combines full-range exchange with the
-  packed short-range integral contraction. There is no tuning or added
+  exact or fitted short-range contraction. There is no tuning or added
   dispersion correction. Nuclear gradients for range-separated hybrids
   are unsupported. CAM-B3LYP follows Yanai, Tew and Handy
   (https://doi.org/10.1016/j.cplett.2004.06.011). The short-range
@@ -203,6 +203,42 @@ B3PW91 (https://doi.org/10.1063/1.464913), Chai and Head-Gordon for ωB97X
 (https://doi.org/10.1021/acs.jpclett.0c02405) and Zhao and Truhlar for
 M06-2X (https://doi.org/10.1007/s00214-007-0310-x).
 
+Short-range exchange in real time
+---------------------------------
+
+By default, range-separated hybrids use exact packed short-range integrals,
+including when full-range integrals use RI. For a Hermitian complex density,
+the exchange kernel reads each unique quartet once and uses the adjoint for
+the reverse pair order. It skips Coulomb for the short-range correction.
+General transition densities retain the nonsymmetric contraction.
+
+To fit both ranges, select short-range RI before the ground-state calculation::
+
+    from pyqed.qchem import Molecule, RKS
+
+    mol = Molecule(atom="Li 0 0 0; H .2 .1 3", unit="bohr", basis="sto-3g")
+    mol.build(eri="ri", auxbasis="def2-universal-jkfit",
+              options={"short_range_exchange": "ri"})
+    mf = RKS(mol, xc="cam-b3lyp").run()
+    rt = mf.RTTDDFT().run(dt=0.05, nsteps=10, kick=dict(axis="z", strength=0.01))
+
+This adapts Weigend's RI-K (https://doi.org/10.1039/B204199P) to the screened
+operator. Both the auxiliary metric and three-center integrals use
+:math:`\mathrm{erfc}(\omega r)/r`, with incomplete Boys moments in the
+Obara–Saika recurrence (https://doi.org/10.1063/1.450106). The compiled
+molecular builder whitens streamed blocks and stores packed AO-pair factors
+separately for each range parameter. No short-range quartet array is built.
+For CAM-B3LYP (Yanai, Tew and Handy, https://doi.org/10.1016/j.cplett.2004.06.011),
+the exchange combination is :math:`0.65 K - 0.46 K_{\mathrm{SR}}`.
+
+RKS and both real-time representations share the same fit. Orbital propagation
+contracts occupied columns directly and divides the single ``ri_cache_bytes``
+budget between both ranges. Density propagation accepts general densities.
+The fit requires complete supported Gaussian shells and the compiled RI
+builder. Check the auxiliary basis and metric cutoff against the observable
+of interest. Nuclear derivatives for range-separated hybrids
+are unavailable.
+
 RT-TDDFT KS-build reuse
 -----------------------
 
@@ -216,10 +252,10 @@ instead of ``3*n+1``. There is no persistent density cache; changing the field,
 density, grid, or functional cannot reuse a stale build. Subclasses supplying
 an alternative potential should also override ``energy_and_fock``.
 
-Complex densities with real packed s8 or direct integrals use the existing
-real-density contractions separately for their real and imaginary parts.
-This is an exact linear decomposition, including nonsymmetric imaginary
-exchange; it does not discard RT coherences or unpack a four-index tensor.
+For Hermitian densities, the packed s8 kernel contracts complex exchange
+directly. Only the real symmetric density contributes to Coulomb. General
+transition densities and direct integrals use separate real and imaginary
+contractions. Both paths retain imaginary exchange coherences.
 The midpoint integration formula and functional approximations are unchanged.
 
 Occupied-orbital real-time propagation
@@ -245,7 +281,9 @@ accuracy must be checked for the pulse, basis, functional and duration used.
 No orthonormalizing projection is applied between steps.
 
 Occupied RI exchange uses ``K = 2 sum_P (L_P C)(L_P C)†`` with the supplied
-real RI/CD factors. See F. Weigend, *A fully direct RI-HF algorithm:
+real RI/CD factors. A single real matrix product transforms the real and
+imaginary occupied columns together. Only the smaller occupied products
+need reordering for the final contraction. See F. Weigend, *A fully direct RI-HF algorithm:
 Implementation, optimised auxiliary basis sets, demonstration of accuracy and
 efficiency*, PCCP **4**, 4285–4291 (2002), https://doi.org/10.1039/B204199P.
 The blocked implementation uses that identity; it does not reproduce that

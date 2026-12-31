@@ -146,7 +146,8 @@ def _jk_response(mol, density, hyb, sr, beta):
 def _orbital_response_matrix(mol, co, cv, gap, hyb, grid, kernel, block_size, sr=None, beta=0.0):
     """Exact small-space CPKS matrix; grid transition products stay blocked."""
     size = gap.size
-    matrix = _coulomb_exchange_matrix(mol, co, cv, hyb)
+    matrix = (None if sr is not None and sr.factors is not None
+              else _coulomb_exchange_matrix(mol, co, cv, hyb))
     if sr is not None and matrix is not None:
         t = sr.transform
         exchange = _packed_orbital_matrix(

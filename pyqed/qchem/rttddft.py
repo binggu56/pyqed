@@ -10,6 +10,7 @@ import numpy as np
 from scipy.linalg import eigh, expm
 
 from .ri_exchange import OccupiedRI
+from .dft.range_separation import parameters, short_range_exchange
 from .dft.xc import hybrid_coeff, needs_gradients
 
 from .rttdhf import RTTDHF, gaussian_pulse
@@ -28,7 +29,12 @@ class RTTDDFT(RTTDHF):
 
     Restricted, length-gauge propagation with no XC memory. ``alda`` denotes
     Slater exchange plus VWN5 correlation. ``lda`` is exchange only. Hybrids
-    use instantaneous exact exchange with the functional's fixed fractions.
+    use instantaneous exchange with the functional's fixed fractions.
+    With ``eri='ri', options={'short_range_exchange': 'ri'}`` on the molecule,
+    SCF and propagation share a separate erfc-metric fit adapted from Weigend
+    RI-K (doi:10.1039/B204199P). This adds auxiliary-basis error and supports
+    fixed geometry only. CAM-B3LYP uses Yanai, Tew and Handy's parameters
+    (doi:10.1016/j.cplett.2004.06.011).
     Meta-GGAs use ordinary kinetic energy density without a current correction
     (see Bates and Furche, doi:10.1063/1.4759080 for the gauge limitation).
 
@@ -64,8 +70,9 @@ class RTTDDFT(RTTDHF):
 
     def _orbital_fock_energy(self, coefficients, time, field):
         dm = 2 * coefficients @ coefficients.conj().T
-        jk = None if self.ri_exchange is None else self.ri_exchange.get_jk(coefficients)
-        fock, energy = self._ks.get_fock_energy(dm, jk=jk, occupied=coefficients)
+        jk = None if self.ri_exchange is None else self.ri_exchange.get_jk(coefficients, dm)
+        short_k = None if self.short_ri is None else self.short_ri.get_k(coefficients)
+        fock, energy = self._ks.get_fock_energy(dm, jk=jk, occupied=coefficients, short_k=short_k)
         fock = fock - np.einsum('x,xij->ij', self.field_vector(time, field),
                                  self.get_interaction_ao())
         return energy + self.e_nuc, .5 * (fock + fock.conj().T)
@@ -98,6 +105,7 @@ class RTTDDFT(RTTDHF):
         self.local_errors = None
         self.rejected_steps = 0
         self.ri_exchange = None
+        self.short_ri = None
         self.orbitals = None
         self.electron_counts = None
         self.orthogonality_errors = None
@@ -121,6 +129,13 @@ class RTTDDFT(RTTDHF):
         q = vectors[:, occupied]
         factors = getattr(self.mol, 'eri_factors', None)
         if factors is not None and hybrid_coeff(self.xc) != 0:
+            omega, _, _ = parameters(self.xc)
+            if omega:
+                short = short_range_exchange(self.mol, omega)
+                if short.factors is not None:
+                    budget = ri_cache_bytes // 2
+                    self.short_ri = OccupiedRI(short.factors, self.mol.nao, cache_bytes=budget)
+                    ri_cache_bytes -= budget
             self.ri_exchange = OccupiedRI(factors, self.mol.nao, cache_bytes=ri_cache_bytes)
         self.times = t0 + dt*np.arange(nsteps+1)
         self.dms = np.empty((nsteps+1,)+dm.shape, complex) if store_dm else None

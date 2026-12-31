@@ -176,11 +176,12 @@ class RKS:
             dm = self.dm
         return get_j(self.mol, dm)
 
-    def get_fock_energy(self, dm=None, *, jk=None, occupied=None):
+    def get_fock_energy(self, dm=None, *, jk=None, occupied=None, short_k=None):
         """Return field-free Fock and electronic energy from one KS build.
 
         ``jk`` may supply full-range J/K evaluated for this density, e.g. from
-        occupied orbitals. The range correction is applied here when needed.
+        occupied orbitals. ``short_k`` supplies unscaled erfc exchange for
+        the same density. The range correction is applied here when needed.
         ``occupied`` supplies doubly occupied coefficients satisfying
         D = 2 C C† for the same density, enabling direct orbital XC evaluation.
         Intermediates are shared within this call, without a persistent cache
@@ -195,7 +196,7 @@ class RKS:
         if hyb == 0.0 and jk is None:
             j, k = self.get_j(dm), None
         else:
-            j, k = get_dft_jk(self.mol, dm, self.xc, jk=jk)
+            j, k = get_dft_jk(self.mol, dm, self.xc, jk=jk, short_k=short_k)
         _, exc, vxc = build_xc(dm, self.grid, xc=self.xc, occupied=occupied, workers=self.mol.workers)
         hcore = self.get_hcore()
         fock = assemble_fock(hcore, j, k, vxc, hyb)

@@ -78,7 +78,7 @@ def get_k(mol, dm):
     return get_jk(mol, dm, eri_factors=getattr(mol, 'eri_factors', None))[1]
 
 
-def get_dft_jk(mol, dm, xc, *, coulomb_only=False, orbitals=None, jk=None):
+def get_dft_jk(mol, dm, xc, *, coulomb_only=False, orbitals=None, jk=None, short_k=None):
     """Build J and the exchange matrix normalized to the functional's HF fraction.
 
     Supplied J/K are full-range. Range-separated hybrids also require the
@@ -99,7 +99,16 @@ def get_dft_jk(mol, dm, xc, *, coulomb_only=False, orbitals=None, jk=None):
         jk = get_jk(mol, dm)
     j, k = jk
     if omega:
-        k = k - beta / (alpha + beta) * short_range_exchange(mol, omega).contract(dm)
+        if short_k is None:
+            sr = short_range_exchange(mol, omega)
+            if sr.factors is not None and orbitals is not None:
+                from ..ri_exchange import OccupiedRI
+                coeff, occ = orbitals
+                occupied = coeff[:, occ > 0] * np.sqrt(occ[occ > 0] / 2.)
+                short_k = OccupiedRI(sr.factors, mol.nao, cache_bytes=0).get_k(occupied)
+            else:
+                short_k = sr.contract(dm)
+        k = k - beta / (alpha + beta) * short_k
     return j, k
 
 

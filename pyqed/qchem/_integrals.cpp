@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <new>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -5357,9 +5359,9 @@ public:
 
     void evaluate(double* table, int max_m, double p, double q, double z,
                   double T, double prefactor, const double* PA,
-                  const double* QC, const double* PQ) const {
+                  const double* QC, const double* PQ, double omega = 0.) const {
         double boys[2*OS_VRR_PAIR_MAX_L+3];
-        fill_boys_values(max_m, T, boys);
+        range_boys_values(max_m, T, p*q/z, omega, boys);
         for (int m = 0; m <= max_m; ++m) table[m] = prefactor*boys[m];
         const double ratio[2] = {q/z, p/z};
         const double inverse[2] = {.5/p, .5/q};
@@ -5380,7 +5382,7 @@ public:
 
 bool auxiliary_metric_shells(const std::int64_t* shells, const double* origins,
     const double* exps, const double* weights, const std::int64_t* nprim,
-    npy_intp nao, npy_intp stride, double* metric, int workers = 1) {
+    npy_intp nao, npy_intp stride, double* metric, int workers, double omega) {
     std::vector<ShellBlock> blocks;
     if (!try_build_shell_blocks(shells, origins, exps, nprim, nao, stride, blocks)) return false;
     for (const auto& block : blocks)
@@ -5426,7 +5428,7 @@ bool auxiliary_metric_shells(const std::int64_t* shells, const double* origins,
                 for (int jp = 0; jp < nprim[b.start]; ++jp) {
                     const double q = exps[b.start*stride+jp], z = p+q;
                     plan.recurrence.evaluate(table.data(), max_m, p, q, z,
-                        p*q/z*distance2, ERI_PREFAC/(p*q*std::sqrt(z)), zero, zero, delta);
+                        p*q/z*distance2, ERI_PREFAC/(p*q*std::sqrt(z)), zero, zero, delta, omega);
                     std::size_t output = 0;
                     for (auto i = a.start; i < a.stop; ++i)
                         for (auto j = b.start; j < b.stop; ++j, ++output) {
@@ -5543,7 +5545,8 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
     const double* component_scales = nullptr,
     const double* aux_component_scales = nullptr,
     std::vector<double>* contracted_values = nullptr,
-    std::vector<double>* batch_table = nullptr
+    std::vector<double>* batch_table = nullptr,
+    double omega = 0.
 ) {
     const int np = static_cast<int>(p1 - p0);
     const int nq = static_cast<int>(q1 - q0);
@@ -5596,7 +5599,8 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                 const double z = pq_p[k]+exponent;
                 const double pref = ERI_PREFAC*pq_k[k]/(pq_p[k]*exponent*std::sqrt(z));
                 double boys[2];
-                fill_boys_values(max_m_l, pq_p[k]*exponent/z*pc2, boys);
+                const double alpha = pq_p[k]*exponent/z;
+                range_boys_values(max_m_l, alpha*pc2, alpha, omega, boys);
                 int t = 0;
                 for (int ia = 0; ia < np; ++ia)
                     for (int ib = 0; ib < nq; ++ib)
@@ -5859,7 +5863,7 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                 // Contiguous primitive lanes reuse each recurrence instruction.
                 const int i = batch.size++;
                 double boys[2*OS_VRR_PAIR_MAX_L+1];
-                fill_boys_values(max_m_l, T, boys);
+                range_boys_values(max_m_l, T, alpha, omega, boys);
                 for (int m = 0; m <= max_m_l; ++m)
                     (*batch_table)[m*batch_width+i] = base_pref*boys[m];
                 batch.ratio[0][i] = cexp/zeta;
@@ -5882,7 +5886,7 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                     vrr_table[value_recurrence->targets[t]] = (*contracted_values)[t];
             } else if (response || value_recipes) {
                 value_recurrence->evaluate(batch_table->data(), max_m_l, pq_p[idx_pq], cexp,
-                    zeta, T, base_pref, PA, QC, PQ);
+                    zeta, T, base_pref, PA, QC, PQ, omega);
                 if (!early_contraction && !derivative_contraction)
                     for (std::size_t t = 0; t < value_recurrence->targets.size(); ++t)
                         vrr_table[value_recurrence->targets[t]] = (*batch_table)[value_recurrence->target_slots[t]];
@@ -5900,7 +5904,7 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                 base_pref,
                 PA,
                 QC,
-                PQ
+                PQ, omega
                 );
             }
 
@@ -6151,7 +6155,8 @@ bool compute_ri_j3_shell_blocked(
     PyObject* sink = nullptr,
     npy_intp block_size = 0,
     const npy_bool* pair_support = nullptr,
-    int workers = 1
+    int workers = 1,
+    double omega = 0.
 ) {
     std::vector<ShellBlock> shell_blocks;
     std::vector<ShellBlock> aux_shell_blocks;
@@ -6407,7 +6412,7 @@ bool compute_ri_j3_shell_blocked(
                         component_scales.data(),
                         aux_component_scales.data(),
                         &contracted_values,
-                        &batch_table
+                        &batch_table, omega
                     );
                     if (!ok) {
                         success.store(false);
@@ -15718,6 +15723,123 @@ void contract_jk_s8_from_density(
     }
 }
 
+// Stream (ij|kl), i>=j, k>=l, ij>=kl. Only rows i and j are updated:
+// reversing the pair order adds the adjoint, so equal pairs get half weight.
+template<class T>
+void hermitian_exchange_s8(const double* eri, const T* dm, T* out, int n, int workers) {
+    const npy_intp pairs = pair_index(n-1, n-1) + 1;
+    const npy_intp size = static_cast<npy_intp>(n)*n;
+    const int count = n < 16 ? 1 : std::min(workers, n);
+    std::vector<T> partial(count*size);
+    auto boundary = [=](int t) -> npy_intp {
+        if (t == count) return pairs;
+        const double work = .5*pairs*(pairs+1)*t/count;
+        return static_cast<npy_intp>((std::sqrt(1.+8.*work)-1.)*.5);
+    };
+    native_integral_worker_pool().run(count, [&](int tid) {
+        T* v = partial.data() + tid*size;
+        const npy_intp first = boundary(tid), stop = boundary(tid+1);
+        const double* row = eri + pair_pair_index(first, 0);
+        int i = 0;
+        while (pair_index(i,i) < first) ++i;
+        for (npy_intp ij = first; ij < stop; ++ij) {
+            if (pair_index(i,i) < ij) ++i;
+            const int j = static_cast<int>(ij) - pair_index(i,0);
+            const T* di = dm + i*n;
+            const T* dj = dm + j*n;
+            T* vi = v + i*n;
+            T* vj = v + j*n;
+            for (int k = 0; k <= i; ++k) {
+                const int last = k == i ? j : k;
+                T aik{}, ajk{};
+                for (int l = 0; l < last; ++l) {
+                    const double x = *row++;
+                    aik += x*dj[l];
+                    vi[l] += x*dj[k];
+                    if (i != j) {
+                        ajk += x*di[l];
+                        vj[l] += x*di[k];
+                    }
+                }
+                // The final element is either k=l or the pair diagonal.
+                const double x = *row++ * (k == i ? .5 : 1.);
+                vi[k] += aik + x*dj[last];
+                if (last != k) vi[last] += x*dj[k];
+                if (i != j) {
+                    vj[k] += ajk + x*di[last];
+                    if (last != k) vj[last] += x*di[k];
+                }
+            }
+        }
+    });
+    for (int t = 1; t < count; ++t)
+        for (npy_intp p = 0; p < size; ++p) partial[p] += partial[t*size+p];
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j) {
+            T reverse = partial[j*n+i];
+            if constexpr (!std::is_same_v<T, double>) reverse = std::conj(reverse);
+            out[i*n+j] = partial[i*n+j] + reverse;
+        }
+}
+
+PyObject* contract_hermitian_s8(PyObject*, PyObject* args) {
+    PyObject *src, *density;
+    int n, workers = 1, with_j = 0;
+    if (!PyArg_ParseTuple(args, "OOi|ip", &src, &density, &n, &workers, &with_j)) return nullptr;
+    const bool complex_dm = PyArray_Check(density) &&
+        PyArray_ISCOMPLEX(reinterpret_cast<PyArrayObject*>(density));
+    const int type = complex_dm ? NPY_CDOUBLE : NPY_DOUBLE;
+    ArrayRef packed(src, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
+    ArrayRef dm(density, type, NPY_ARRAY_IN_ARRAY);
+    if (!packed || !dm) return nullptr;
+    if (n < 1 || n > 32767 || workers < 1 || PyArray_NDIM(packed.obj) != 1 ||
+        PyArray_NDIM(dm.obj) != 2 || PyArray_DIM(dm.obj,0) != n || PyArray_DIM(dm.obj,1) != n ||
+        PyArray_SIZE(packed.obj) != pair_pair_index(pair_index(n-1,n-1), pair_index(n-1,n-1))+1) {
+        PyErr_SetString(PyExc_ValueError, "Invalid s8 exchange dimensions or worker count.");
+        return nullptr;
+    }
+    npy_intp dims[] = {n,n};
+    auto* result = reinterpret_cast<PyArrayObject*>(PyArray_SimpleNew(2, dims, type));
+    if (!result) return nullptr;
+    PyObject* coulomb = with_j ? PyArray_SimpleNew(2, dims, NPY_DOUBLE) : nullptr;
+    if (with_j && !coulomb) {
+        Py_DECREF(result);
+        return nullptr;
+    }
+    const auto* eri = static_cast<const double*>(PyArray_DATA(packed.obj));
+    PyThreadState* state = PyEval_SaveThread();
+    try {
+        auto contract = [&](auto* out) {
+            using T = std::remove_pointer_t<decltype(out)>;
+            const auto* d = static_cast<const T*>(PyArray_DATA(dm.obj));
+            hermitian_exchange_s8(eri, d, out, n, workers);
+            if (with_j) {
+                // The imaginary antisymmetric density cancels from Coulomb.
+                const npy_intp npair = pair_index(n-1, n-1) + 1;
+                std::vector<double> real_dm(n*n), pair_dm(npair), j_pairs;
+                for (int i = 0; i < n*n; ++i) real_dm[i] = std::real(d[i]);
+                build_pair_density(real_dm.data(), n, pair_dm.data());
+                contract_j_s8_pairs(eri, pair_dm, npair, workers, j_pairs);
+                auto* jmat = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(coulomb)));
+                for (int i = 0; i < n; ++i)
+                    for (int j = 0; j <= i; ++j)
+                        jmat[i*n+j] = jmat[j*n+i] = j_pairs[pair_index(i,j)];
+            }
+        };
+        if (complex_dm) contract(static_cast<std::complex<double>*>(PyArray_DATA(result)));
+        else contract(static_cast<double*>(PyArray_DATA(result)));
+    } catch (const std::exception& error) {
+        PyEval_RestoreThread(state);
+        Py_DECREF(result);
+        Py_XDECREF(coulomb);
+        PyErr_SetString(PyExc_RuntimeError, error.what());
+        return nullptr;
+    }
+    PyEval_RestoreThread(state);
+    if (with_j) return Py_BuildValue("NN", coulomb, result);
+    return reinterpret_cast<PyObject*>(result);
+}
+
 PyObject* contract_jk_s8(PyObject*, PyObject* args) {
     PyObject* eri_obj = nullptr;
     PyObject* dm_obj = nullptr;
@@ -16545,11 +16667,11 @@ PyObject* compute_ri_tensors_packed(PyObject*, PyObject* args) {
     PyObject* aux_weights_obj = nullptr;
     PyObject* aux_nprim_obj = nullptr;
     PyObject* pair_bounds_obj = nullptr;
-    double screen_tol = 0.0;
+    double screen_tol = 0.0, omega = 0.;
 
     if (!PyArg_ParseTuple(
             args,
-            "OOOOOOOOOOOd|OOOnOi",
+            "OOOOOOOOOOOd|OOOnOid",
             &shells_obj,
             &origins_obj,
             &exps_obj,
@@ -16567,8 +16689,12 @@ PyObject* compute_ri_tensors_packed(PyObject*, PyObject* args) {
             &sink,
             &block_size,
             &pair_support_obj,
-            &workers
+            &workers, &omega
         )) {
+        return nullptr;
+    }
+    if (!std::isfinite(omega) || omega < 0.) {
+        PyErr_SetString(PyExc_ValueError, "RI omega must be finite and nonnegative.");
         return nullptr;
     }
     workers = std::max(1, workers);
@@ -16685,7 +16811,14 @@ PyObject* compute_ri_tensors_packed(PyObject*, PyObject* args) {
     const auto metric_start = std::chrono::steady_clock::now();
     PyThreadState* metric_thread_state = PyEval_SaveThread();
     if (!auxiliary_metric_shells(aux_shells_data, aux_origins_data, aux_exps_data,
-                                aux_weights_data, aux_nprim_data, naux, aux_max_prim, metric, workers)) {
+                                aux_weights_data, aux_nprim_data, naux, aux_max_prim, metric, workers, omega)) {
+    if (omega) {
+        PyEval_RestoreThread(metric_thread_state);
+        Py_DECREF(metric_obj);
+        Py_DECREF(j3_obj);
+        PyErr_SetString(PyExc_ValueError, "Short-range RI requires supported complete auxiliary shells.");
+        return nullptr;
+    }
     auto evaluate_metric = [&](int worker) {
     for (npy_intp p = worker; p < naux; p += workers) {
         for (npy_intp q = 0; q <= p; ++q) {
@@ -16754,7 +16887,7 @@ PyObject* compute_ri_tensors_packed(PyObject*, PyObject* args) {
             sink,
             block_size,
             pair_support ? static_cast<const npy_bool*>(PyArray_DATA(pair_support.obj)) : nullptr,
-            workers
+            workers, omega
         )) {
         if (pair_support) {
             const auto* support = static_cast<const npy_bool*>(PyArray_DATA(pair_support.obj));
@@ -16781,11 +16914,11 @@ PyObject* compute_ri_tensors_packed(PyObject*, PyObject* args) {
                             metric_seconds, triplet_seconds);
     }
 
-    if (primary_transform || sink) {
+    if (primary_transform || sink || omega) {
         Py_DECREF(metric_obj);
         Py_DECREF(j3_obj);
         if (!PyErr_Occurred())
-            PyErr_SetString(PyExc_ValueError, "Projected RI output requires supported complete Cartesian shells.");
+            PyErr_SetString(PyExc_ValueError, "Projected or short-range RI output requires supported complete Cartesian shells.");
         return nullptr;
     }
     std::fill(j3, j3 + naux * npair, 0.0);
@@ -16938,6 +17071,7 @@ PyMethodDef methods[] = {
     {"compute_ri_tensors_packed", compute_ri_tensors_packed, METH_VARARGS, "Compute packed RI three-center tensors and the auxiliary Coulomb metric."},
     {"contract_ri_derivatives", contract_ri_derivatives, METH_VARARGS, "Contract RI three-center and metric derivatives into atomic gradients."},
     {"ri_derivative_columns", ri_derivative_columns, METH_VARARGS, "Evaluate one Cartesian RI derivative in packed AO pairs."},
+    {"contract_hermitian_s8", contract_hermitian_s8, METH_VARARGS, "K and optional J from real s8 ERIs and a Hermitian AO density."},
     {"contract_jk_s8", contract_jk_s8, METH_VARARGS, "Contract eight-fold packed ERIs with a density matrix."},
     {"contract_veff_s8", contract_veff_s8, METH_VARARGS, "Contract eight-fold packed ERIs with a density matrix and return J - 0.5 K."},
     {"contract_veff_s8_occ", contract_veff_s8_occ, METH_VARARGS, "Contract eight-fold packed ERIs for an occupied RHF MO density and return J - 0.5 K."},

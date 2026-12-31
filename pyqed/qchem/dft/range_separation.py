@@ -6,7 +6,7 @@ import numpy as np
 from pyqed.parallel import resolve_workers
 from .._libxc import RANGE_PARAMETERS
 from ..basis import (_ao_unique_pairs, _basis_signature, _integrals_cpp,
-                     _pack_signatures_for_numba, _signatures_max_l, contract_jk_s8)
+                     _pack_signatures_for_numba, _signatures_max_l, contract_k_s8)
 
 
 def parameters(xc):
@@ -29,6 +29,8 @@ class ShortRangeExchange:
     Only the isolated quartet integral is used. Spherical transforms act
     on densities and exchange matrices. No nuclear derivatives are provided.
     """
+
+    factors = None
 
     def __init__(self, mol, omega):
         if not np.isfinite(omega) or omega <= 0:
@@ -63,23 +65,56 @@ class ShortRangeExchange:
         """Contract unscaled short-range K with a real or complex AO density."""
         if self.transform is not None:
             dm = self.transform @ dm @ self.transform.T
-        _, k = contract_jk_s8(self.integrals, dm, self.n, workers=getattr(self.mol, 'workers', None))
+        k = contract_k_s8(self.integrals, dm, self.n, workers=getattr(self.mol, 'workers', None))
         if self.transform is not None:
             k = self.transform.T @ k @ self.transform
         return k
 
 
+class ShortRangeRI:
+    """Fit erfc(omega*r)/r in its own metric for fixed-geometry exchange.
+
+    Adaptation of Weigend RI-K (doi:10.1039/B204199P) using incomplete
+    Boys moments in the OS recurrence (doi:10.1063/1.450106). The auxiliary
+    basis, screening and metric cutoff control the fitting approximation.
+    """
+
+    def __init__(self, mol, omega):
+        from ..basis import _build_native_ri_factors
+        if not np.isfinite(omega) or omega <= 0:
+            raise ValueError('omega must be finite and positive.')
+        if not (mol._builtin_build_info or {}).get('ri'):
+            raise ValueError("short_range_exchange='ri' requires a molecule built with eri='ri'.")
+        self.mol, self.omega = mol, float(omega)
+        self.factors, self.info = _build_native_ri_factors(
+            mol, mol.atom_symbols(), mol.atom_coords(), mol._cart_basis()[0], omega=self.omega)
+
+    def contract(self, dm):
+        from ..basis import _pair_factor_blocks_to_vk
+        return _pair_factor_blocks_to_vk(self.factors.pair_factors, dm, self.mol.nao)
+
+    def derivative_integrals(self, *args, **kwargs):
+        raise NotImplementedError("Short-range RI nuclear derivatives require short_range_exchange='exact'.")
+
+    exchange_gradient = exchange_curvature = derivative_integrals
+
+
 def short_range_exchange(mol, omega):
     """Cache only at the identical basis, geometry and range parameter."""
     basis, transform = mol._cart_basis()
-    key = (float(omega), tuple(_basis_signature(fn) for fn in basis),
+    fitted = mol.builtin_options['short_range_exchange'] == 'ri'
+    builder = ShortRangeRI if fitted else ShortRangeExchange
+    key = (builder, float(omega), tuple(_basis_signature(fn) for fn in basis),
            None if transform is None else (transform.shape, transform.tobytes()))
+    if fitted:
+        key += (repr(mol.builtin_auxbasis), mol.builtin_ri_metric_solver,
+                mol.builtin_ri_metric_tol, mol.builtin_ri_screen_tol, mol.builtin_eri_screen_tol)
     cached = getattr(mol, '_short_range_exchange', None)
     if cached is None or cached[0] != key:
-        cached = (key, ShortRangeExchange(mol, omega))
+        cached = (key, builder(mol, omega))
         mol._short_range_exchange = cached
     elif cached[1].mol is not mol:
-        # A molecule copy may share fixed integrals while selecting its own worker count.
+        # A calculation-local molecule can share integrals while selecting its own worker count.
         exchange = copy(cached[1])
         exchange.mol = mol
         mol._short_range_exchange = cached = (key, exchange)

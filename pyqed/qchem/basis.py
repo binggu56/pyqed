@@ -3154,9 +3154,11 @@ def _compute_native_ri_tensors_cython(signatures, aux_signatures):
 def _compute_native_ri_pair_tensors_cpp(
     signatures, aux_signatures, pair_bounds, ri_screen_tol,
     primary_transform=None, aux_transform=None, factor_options=None, pair_support=None, workers=None,
+    *, omega=0.,
 ):
     """Build packed integrals, or stream them into metric-whitened factors.
 
+    Positive ``omega`` selects erfc(omega*r)/r in both the metric and triplets.
     ``workers`` uses the shared integral thread pool for metric and shell-pair
     work; streamed whitening callbacks run on the calling thread. Parallel
     shell pairs are scheduled by estimated contraction cost within each
@@ -3229,10 +3231,11 @@ def _compute_native_ri_pair_tensors_cpp(
             float(ri_screen_tol),
             *(tuple(transforms) + (None, None, None, 0, None)[len(transforms):]),
             int(workers),
+            float(omega),
         )
         metric, j3_pair, computed, skipped, shell_blocked, metric_seconds, triplet_seconds = result
     except Exception:
-        if factor_options is not None or pair_support is not None:
+        if omega or factor_options is not None or pair_support is not None:
             raise
         return None
     if primary_transform is not None:
@@ -4407,7 +4410,7 @@ def _resolve_native_ri_storage(mol, purpose):
     return storage
 
 
-def _build_native_ri_factors(mol, atoms, atcoords, basis_cart):
+def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
     auxbasis = getattr(mol, "builtin_auxbasis", getattr(mol, "native_auxbasis", None))
     purpose = getattr(mol, "builtin_ri_purpose", getattr(mol, "native_ri_purpose", "jk"))
     if auxbasis is None:
@@ -4433,6 +4436,11 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart):
     requested_tensor_backend = tensor_backend
     effective_tensor_backend = None
     storage = _resolve_native_ri_storage(mol, purpose)
+    if omega:
+        # The scalar and Cython fallbacks only implement the Coulomb kernel.
+        if tensor_backend not in {"auto", "cpp"}:
+            raise ValueError("Short-range RI requires ri_tensor_backend='auto' or 'cpp'.")
+        tensor_backend, storage = "cpp", "packed"
     cache_key = _native_ri_fast_cache_key(
         mol,
         signatures,
@@ -4443,6 +4451,8 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart):
         metric_solver,
         tensor_backend,
     )
+    if omega:
+        cache_key = hashlib.sha256(f"erfc:{float(omega).hex()}:{cache_key}".encode()).hexdigest()
     ri_timings = {}
     t0 = time.perf_counter()
     cached = _load_native_ri_factor_cache(mol, cache_key)
@@ -4484,7 +4494,7 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart):
         metric_solver,
         tensor_backend,
     )
-    if legacy_cache_key != cache_key:
+    if not omega and legacy_cache_key != cache_key:
         t0 = time.perf_counter()
         cached = _load_native_ri_factor_cache(mol, legacy_cache_key)
         ri_timings["legacy_cache_lookup"] = time.perf_counter() - t0
@@ -4513,12 +4523,12 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart):
                 aux_transform if spherical else None,
                 factor_options={"tol": tol, "solver": metric_solver,
                                 "block_size": getattr(mol, "builtin_ri_block_size", None)},
-                workers=workers,
+                workers=workers, omega=omega,
             )
         except ValueError as exc:
             # Unsupported projected shells can still use the packed AO kernel.
             if (tensor_backend != "auto" or str(exc) !=
-                    "Projected RI output requires supported complete Cartesian shells."):
+                    "Projected or short-range RI output requires supported complete Cartesian shells."):
                 raise
         if tensors is not None:
             tensor_builder = "cpp-kernel-packed"
@@ -4603,6 +4613,7 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart):
     factors = PackedRIFactors(factors_pair, primary_nao) if storage == "packed" else _pair_factors_to_full(factors_pair, primary_nao)
     info = {
         "auxbasis": auxbasis,
+        "omega": float(omega),
         "purpose": purpose,
         "naux": len(aux_signatures),
         "metric_rank": int(factor_info["metric_rank"]),
@@ -5156,6 +5167,13 @@ def contract_jk_s4(eri_s4, dm, nao):
     return vj, vk
 
 
+def _hermitian_to_roundoff(dm, nao):
+    if nao <= 0 or dm.shape != (nao, nao):
+        return False
+    scale = np.max(np.abs(dm))
+    return np.max(np.abs(dm - dm.conj().T)) <= 64*np.finfo(float).eps*scale
+
+
 def contract_jk_s8(eri_s8, dm, nao, workers=None):
     """
     Contract real eight-fold packed AO ERIs with a real or complex density.
@@ -5216,6 +5234,8 @@ def contract_jk_s8(eri_s8, dm, nao, workers=None):
         and not np.iscomplexobj(eri_s8)
         and np.iscomplexobj(dm)
     ):
+        if hasattr(_integrals_cpp, "contract_hermitian_s8") and _hermitian_to_roundoff(dm, nao):
+            return _integrals_cpp.contract_hermitian_s8(eri_s8, dm, nao, workers, True)
         # Linearity preserves imaginary antisymmetric coherences. The existing
         # full-density compiled exchange kernel also handles nonsymmetric D.
         eri = np.ascontiguousarray(eri_s8, dtype=np.float64)
@@ -5243,6 +5263,23 @@ def contract_jk_s8(eri_s8, dm, nao, workers=None):
             indices = _packed_pair_pair_indices(row_pairs[:, None], pair_index[None, :, j])
             vk[i, j] = np.einsum("lk,lk->", dm, eri_s8[indices], optimize=True)
     return vj, vk
+
+
+def contract_k_s8(eri_s8, dm, nao, workers=None):
+    """Exchange only, K[i,k] = sum(j,l) (ij|kl) D[j,l].
+
+    For real s8 integrals and a Hermitian density to roundoff, stream each
+    unique quartet once and recover the pair-reversed term by adjunction.
+    General transition densities use the full nonsymmetric contraction.
+    """
+    dm = np.asarray(dm)
+    eri_s8 = np.asarray(eri_s8)
+    nao = int(nao)
+    if (np.isrealobj(eri_s8) and hasattr(_integrals_cpp, "contract_hermitian_s8")
+            and _env_flag("PYQED_QCHEM_CPP_JK", default=True)
+            and _hermitian_to_roundoff(dm, nao)):
+        return _integrals_cpp.contract_hermitian_s8(eri_s8, dm, nao, resolve_workers(workers))
+    return contract_jk_s8(eri_s8, dm, nao, workers=workers)[1]
 
 
 def contract_veff_s8_mo(eri_s8, mo_coeff, mo_occ, nao, workers=None):

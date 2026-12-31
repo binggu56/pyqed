@@ -42,28 +42,39 @@ class OccupiedRI:
             return self._layouts[start]
         block = (_pair_factors_to_full(self.pairs[start:stop], self.nao)
                  if self.pairs is not None else self.factors[start:stop])
-        layout = np.ascontiguousarray(block.transpose(1,0,2)).reshape(-1,self.nao)
+        layout = np.ascontiguousarray(block).reshape(-1,self.nao)
         self.layout_builds += 1
         if self.cache_bytes + layout.nbytes <= self.cache_limit:
             self._layouts[start] = layout
             self.cache_bytes += layout.nbytes
         return layout
 
-    def get_jk(self, coefficients):
+    def get_jk(self, coefficients, dm=None):
+        """Reuse the AO density if available. Its antisymmetric part drops out of J."""
         c = np.asarray(coefficients)
-        dm = 2*c@c.conj().T
-        j = contract_j_ri(self.factors, dm, self.nao)
+        if dm is None:
+            dm = 2*c@c.conj().T
+        return contract_j_ri(self.factors, dm.real, self.nao), self.get_k(c)
+
+    def get_k(self, coefficients):
+        """Contract exchange alone with one real factor read per block."""
+        c = np.asarray(coefficients)
         k = np.zeros((self.nao,self.nao), dtype=np.result_type(c, float))
-        cr, ci = np.ascontiguousarray(c.real), np.ascontiguousarray(c.imag)
+        complex_dm = np.iscomplexobj(c)
+        rhs = np.concatenate((c.real, c.imag), axis=1) if complex_dm else np.ascontiguousarray(c)
         for start in range(0,len(self.factors),self.block_size):
             stop = min(start+self.block_size,len(self.factors))
             layout = self._layout(start,stop)
-            real = (layout@cr).reshape(self.nao,-1)
-            if np.iscomplexobj(c):
-                imag = (layout@ci).reshape(self.nao,-1)
+            # Reorder the smaller occupied products instead of the AO factors.
+            products = (layout @ rhs).reshape(stop-start, self.nao, 2 if complex_dm else 1, c.shape[1])
+            panels = np.ascontiguousarray(products.transpose(2,1,0,3)).reshape(
+                products.shape[2], self.nao, (stop-start)*c.shape[1])
+            real = panels[0]
+            if complex_dm:
+                imag = panels[1]
                 k += 2*(real@real.T + imag@imag.T)
                 cross = imag@real.T
                 k += 2j*(cross-cross.T)
             else:
                 k += 2*(real@real.T)
-        return j,k
+        return k

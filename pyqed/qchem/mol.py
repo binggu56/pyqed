@@ -97,6 +97,7 @@ _BUILTIN_OPTION_SPECS = (
     ("eri_representation", "builtin_eri_representation", "native_eri_representation", str, "auto"),
     ("aosym", "builtin_aosym", "native_aosym", lambda v: None if v is None else str(v), "s8"),
     ("auxbasis", "builtin_auxbasis", "native_auxbasis", lambda v: dict(v) if hasattr(v, 'items') else None if v is None else str(v), None),
+    ("short_range_exchange", "short_range_exchange", "short_range_exchange", str.lower, "exact"),
     ("ri_metric_tol", "builtin_ri_metric_tol", "native_ri_metric_tol", float, 1e-10),
     ("ri_metric_solver", "builtin_ri_metric_solver", "native_ri_metric_solver", str, "auto"),
     ("ri_purpose", "builtin_ri_purpose", "native_ri_purpose", str, "jk"),
@@ -1324,6 +1325,8 @@ class Molecule:
         Apply builtin backend options and keep legacy aliases in sync.
         """
         self.builtin_options = dict(options)
+        if self.builtin_options["short_range_exchange"] not in {"exact", "ri"}:
+            raise ValueError("short_range_exchange must be 'exact' or 'ri'.")
         self.builtin_options["eri_representation"], self.builtin_options["aosym"] = _split_eri_representation_and_aosym(
             self.builtin_options["eri_representation"],
             self.builtin_options.get("aosym", "s1"),
@@ -1419,6 +1422,11 @@ class Molecule:
         Parameters
         ----------
         options : dict, optional
+            With ``eri='ri'``, ``options={'short_range_exchange': 'ri'}`` fits
+            range-separated RKS and RT-TDDFT exchange in the erfc metric.
+            This adapts Weigend's RI-K (doi:10.1039/B204199P) to a screened
+            operator. Accuracy depends on the auxiliary basis. The default
+            ``'exact'`` uses packed short-range integrals.
             Native integral-build options. Use short keys such as
             ``eri_representation``, ``aosym``, ``low_rank_tol``,
             ``eri_screen_tol``, ``direct_scf_tol``, ``workers``,
@@ -1479,6 +1487,7 @@ class Molecule:
         self.native_resolved_aosym = None
         self._builtin_build_info = None
         self._native_build_info = None
+        self._short_range_exchange = None
         self.symmetry_info = None
         self.groupname = None
         self.irrep_names = None
