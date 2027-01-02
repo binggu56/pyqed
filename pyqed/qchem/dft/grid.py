@@ -953,7 +953,7 @@ def becke_weight_response(coords, atom_coords, owners, local_weights, *, values=
     doi:10.1063/1.454033, without atom-size corrections. Includes owned-point
     motion and retains clipping/coincident-center conventions. Returns
     (natom,npts,3), or (natom,3) when values of shape (npts,) are supplied.
-    The latter avoids materializing the full response tensor.
+    With values supplied, the compiled kernel accumulates the sum directly.
     """
     coords = np.asarray(coords, dtype=float)
     atom_coords = np.asarray(atom_coords, dtype=float)
@@ -967,15 +967,15 @@ def becke_weight_response(coords, atom_coords, owners, local_weights, *, values=
     if np.any(owners < 0) or np.any(owners >= len(atom_coords)):
         raise ValueError('Grid owner is outside the atom list.')
     contracted = values is not None
-    values = np.asarray(values, dtype=float) if contracted else np.empty(0)
-    if contracted and values.shape != (npts,):
-        raise ValueError('values must have shape (npts,).')
-    try:
-        from .becke import weight_response
-    except ImportError:
+    if contracted:
+        values = np.asarray(values, dtype=float)
+        if values.shape != (npts,):
+            raise ValueError('values must have shape (npts,).')
+    if _gaussian_grid is None or not len(atom_coords):
         response = _numpy_becke_weight_response(coords, atom_coords, owners, local_weights)
         return np.einsum('agx,g->ax', response, values) if contracted else response
-    response = weight_response(coords, atom_coords, owners, local_weights, values, contracted)
+    weights = local_weights * values if contracted else local_weights
+    response = _gaussian_grid.becke_weight_response(coords, atom_coords, owners, weights, contracted)
     return response[:, 0] if contracted else response
 
 

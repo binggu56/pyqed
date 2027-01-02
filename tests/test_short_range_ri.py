@@ -657,6 +657,44 @@ def molecule(z=3., **options):
         options={'short_range_exchange':'ri', 'ri_cache':False, **options})
 
 
+def test_grid_motion_hessian_matches_general_derivatives():
+    from pyqed.qchem.dft.grid import _HESS_ORDERS
+
+    grid = pytest.importorskip('pyqed.qchem._gaussian_grid')
+    rng = np.random.default_rng(830)
+    coords = np.vstack((np.zeros(3), np.eye(3), rng.normal(size=(251, 3))))
+    powers = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0], [1, 1, 0], [1, 1, 1], [2, 0, 1]])
+    weights = rng.normal(size=(len(powers), 4))
+    args = coords, np.zeros(3), np.array([.08, .4, 1.5, 35.]), weights, powers
+    orders = [v for _, v in _HESS_ORDERS]
+    expected = grid.derivatives(*args, [(0, 0, 0), *orders], 1)[1:]
+    np.testing.assert_allclose(grid.derivatives(*args, orders, 2), expected, atol=2.e-13, rtol=2.e-13)
+
+
+def test_grid_motion_occupied_columns_match_dense_densities():
+    from types import SimpleNamespace
+    from pyqed.qchem.basis_derivatives import _ao_atom_indices
+    from pyqed.qchem.dft.hybrid_response import _transition_motion
+
+    mol = Molecule(atom='H .1 0 .2; H .3 -.1 1.5', unit='bohr', basis='def2-svp').build(eri='none')
+    grid = AOGrid.atom_centered(mol, n_radial=12, n_angular=26, with_grad=True)
+    rng = np.random.default_rng(117)
+    co, saved, a, b = rng.normal(size=(4, mol.nao, 1)) / mol.nao
+    dm = (2*saved) @ saved.T
+    mf = SimpleNamespace(mol=mol, dm=dm, grid=grid)
+    fields = rng.normal(size=(2, 4, grid.ngrids))
+    orb = SimpleNamespace(mf=mf, co=co, owners=_ao_atom_indices(mol), ao_dm=grid.ao @ dm,
+                          _hessians=None, wv=fields[0], coulomb=SimpleNamespace())
+    columns = np.stack((a, b))
+    density = .5*(co @ columns.swapaxes(1, 2) + columns @ co.T)
+    kwargs = dict(adjoints=(fields, rng.normal(size=(2, grid.ngrids))))
+    expected = _transition_motion(orb, density, fields, 6, **kwargs)
+    orb.coulomb._ri_density_orbitals = saved
+    result = _transition_motion(orb, density, fields, 6, columns=columns, **kwargs)
+    for actual, ref in zip(result, expected):
+        np.testing.assert_allclose(actual, ref, atol=1.e-12, rtol=0.)
+
+
 @pytest.mark.skipif(not has_libxc_backend(), reason='Standalone Libxc required')
 @pytest.mark.parametrize('moving', [False, True])
 def test_occupied_grid_motion_matches_directional_grid(moving):
@@ -1087,6 +1125,71 @@ def test_cam_c1_adjoint_matches_forward(cam_c1, monkeypatch, roots, first):
     assert ref.solver_info['derivatives']['cpks'] == 'forward'
 
 
+def test_cam_c1_ground_adjoint_refinement(cam_c1, monkeypatch):
+    from pyqed.qchem import excited_orbital_response as response
+    from pyqed.qchem.dft import hybrid_response as hybrid
+
+    solve = response._GridResponse.solve
+    adjoints = hybrid._pair_adjoints
+    widths = []
+
+    def record(op, rhs, initial):
+        widths.append((len(rhs), initial is not None))
+        return solve(op, rhs, initial)
+
+    def perturb_guess(pairs, differences):
+        energy = pairs.energies
+        pairs.energies = 1.01*energy
+        try:
+            return adjoints(pairs, differences)
+        finally:
+            pairs.energies = energy
+
+    monkeypatch.setattr(response._GridResponse, 'solve', record)
+    ref = cam_c1.TDDFT().run(2, tolerance=1.e-11).nac()
+    cam_c1._gradient_cache = None
+    monkeypatch.setattr(hybrid, '_pair_adjoints', perturb_guess)
+    actual = cam_c1.TDDFT().run(2, tolerance=1.e-11).nac()
+    assert widths == [(3, False), (5, True)]
+    np.testing.assert_allclose(actual, ref, rtol=0., atol=1.e-9)
+
+
+def test_cam_c1_coarse_preconditioner_solves_full_grid(cam_c1, monkeypatch):
+    from copy import copy
+    from pyqed.qchem import excited_orbital_response as response
+
+    pytest.importorskip('pyqed.qchem._gaussian_grid')
+    mf = copy(cam_c1)
+    mf.grid = AOGrid.atom_centered(mf.mol, n_radial=64, n_angular=194, with_grad=True)
+    z = response.density_variables(mf.dm, mf.grid.ao, mf.grid.ao_grad)
+    f = response.xc_kernel(z[0], z[1:], mf.xc)[2]
+    no = np.count_nonzero(mf.mo_occ)
+    co, cv = mf.mo_coeff[:, :no], mf.mo_coeff[:, no:]
+    gap = mf.mo_energy[no:, None] - mf.mo_energy[:no]
+    op = response._GridResponse(mf, co, cv, f, gap, np.diag(gap.ravel()+1.))
+    coarse = op._coarse_xc()
+    assert coarse is not None
+    with monkeypatch.context() as guard:
+        guard.setattr(response, '_PROJECTED_GRID_BYTES', mf.grid.ao.nbytes*4)
+        assert op._coarse_xc() is None
+        guard.setattr(op, 'projections', None)
+        assert op._coarse_xc() is not None
+    calls = []
+
+    def apply(v):
+        calls.append(v.shape[1])
+        return coarse(v)
+
+    monkeypatch.setattr(op, '_coarse_xc', lambda: apply)
+    rhs = np.random.default_rng(492).normal(size=(3, *gap.shape))
+    rhs[2] = rhs[1] - rhs[0]
+    solution = op.solve(rhs, None)
+    assert calls and max(calls) == 3
+    applied = (op @ solution.reshape(3, -1).T).T.reshape(rhs.shape)
+    np.testing.assert_allclose(applied, rhs, rtol=0., atol=1.e-10)
+    np.testing.assert_allclose(op @ solution[0].ravel(), rhs[0].ravel(), rtol=0., atol=1.e-10)
+
+
 def test_cam_c1_larger_request_reuses_lr_operators(cam_c1, monkeypatch):
     from pyqed.qchem import excited_orbital_response as response
 
@@ -1187,7 +1290,7 @@ def test_cam_c1_fallback_and_residual_guard(cam_c1, monkeypatch):
     mf._gradient_cache = None
     td.run(2, tolerance=1.e-11)
     with monkeypatch.context() as guard:
-        guard.setattr(response._GridResponse, 'solve', lambda self, rhs, initial: initial)
+        guard.setattr(response._GridResponse, 'solve', lambda self, rhs, initial: np.zeros_like(rhs))
         with pytest.raises(RuntimeError, match='CPKS response failed'):
             td.nac()
         assert td._derivative_cache is mf._gradient_cache is None

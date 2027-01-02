@@ -20,7 +20,7 @@ from .dft.curvature import _orbital_response_matrix
 from .dft.xc import hybrid_coeff, xc_kernel
 from .orbital_response import OrbitalResponse
 from .dft.grid import (
-    _density_variables, _weighted_gradient, becke_weight_response, density_variables, potential,
+    AOGrid, _density_variables, _weighted_gradient, becke_weight_response, density_variables, potential,
 )
 from .dft.range_separation import parameters, short_range_exchange
 from .eri_response import CoulombIntegrals
@@ -239,17 +239,21 @@ class _GridResponse:
         self.co, self.cv = co, cv
         self.gap, self.jk = gap, jk
         self.factor = factor
-        size = 4 * self.mf.grid.weights.nbytes * len(self.co)
+        self._projection_bytes = 4 * mf.grid.weights.nbytes * len(co)
         self.projections = ((self.cv, {}) if _gaussian_grid is not None and
-                            size <= _PROJECTED_GRID_BYTES else None)
+                            self._projection_bytes <= _PROJECTED_GRID_BYTES else None)
+
+    def _projected_xc(self, vectors, grid, kernel, projections):
+        rotations = vectors.T.reshape(-1, *self.gap.shape)
+        out = np.zeros_like(rotations, order='C')
+        curvature._add_occupied_xc(out, self.mf.mol, self.co, grid, kernel, 512,
+                                    rotations, projections=projections)
+        return out.reshape(vectors.T.shape).T
 
     def _xc(self, vectors):
+        if self.projections is not None and vectors.size <= 8*self.gap.size:
+            return self._projected_xc(vectors, self.mf.grid, self.f, self.projections)
         rotations = vectors.T.reshape(-1, *self.gap.shape)
-        if self.projections is not None and len(rotations) <= 8:
-            out = np.zeros_like(rotations, order='C')
-            curvature._add_occupied_xc(out, self.mf.mol, self.co, self.mf.grid,
-                                        self.f, 512, rotations, projections=self.projections)
-            return out.reshape(vectors.T.shape).T
         changes = self.cv @ rotations
         out = np.zeros_like(changes)
         curvature._add_occupied_xc(out, self.mf.mol, self.co, self.mf.grid,
@@ -316,6 +320,28 @@ class _GridResponse:
         info.update(matvecs=matvecs, casida=True)
         return e, x, y, info
 
+    def _coarse_xc(self):
+        """Small quadrature for the preconditioner only, within the panel budget."""
+        from .dft.grid import _gaussian_grid
+
+        mf = self.mf
+        if _gaussian_grid is None or getattr(mf.grid, 'kind', None) != 'atom_centered':
+            return None
+        nr, na = 24, 50
+        points = nr * na * mf.mol.natom
+        # Reserve both the AO and MO panels, 16 kernel planes, coordinates,
+        # weights, owners and local weights. Keep full-grid projection optional.
+        full = self._projection_bytes if self.projections is not None else 0
+        extra = 8 * points * (8 * len(self.co) + 16 + 6)
+        if full + extra > _PROJECTED_GRID_BYTES or len(mf.grid.weights) < 10 * points:
+            return None
+        grid = AOGrid.atom_centered(mf.mol, n_radial=nr, n_angular=na, with_grad=True)
+        z = density_variables(mf.dm, grid.ao, grid.ao_grad)
+        kernel = xc_kernel(z[0], z[1:], mf.xc)[2]
+        if not np.isfinite(kernel).all():
+            return None
+        return partial(self._projected_xc, grid=grid, kernel=kernel, projections=(self.cv, {}))
+
     def solve(self, rhs, initial):
         # Precondition the block solve with the cached gap plus J/K. The
         # final residual is tested with the full AO response in the caller.
@@ -325,10 +351,21 @@ class _GridResponse:
             return curvature._solve_batched_response(
                 lambda v: (self @ v.T).T, rhs, self.gap, initial=initial, cycles=2)
 
-        def apply(rows):
-            return rows + cho_solve(factor, self._xc(rows.T), check_finite=False).T
+        coarse = self._coarse_xc()
+        solve_jk = partial(cho_solve, factor, check_finite=False)
 
-        b = cho_solve(factor, rhs.reshape(len(rhs), -1).T).T.reshape(rhs.shape)
+        def correct(v):
+            # Apply I - T + T^2 to both the operator and RHS, where
+            # T = (gap + J/K)^-1 F_coarse. Only the preconditioner uses T.
+            if coarse is None:
+                return v
+            u = v - solve_jk(coarse(v))
+            return v - solve_jk(coarse(u))
+
+        def apply(rows):
+            return correct(rows.T + solve_jk(self._xc(rows.T))).T
+
+        b = correct(solve_jk(rhs.reshape(len(rhs), -1).T)).T.reshape(rhs.shape)
         return curvature._solve_batched_response(apply, b, np.ones_like(self.gap),
                                                  initial=initial, cycles=2)
 

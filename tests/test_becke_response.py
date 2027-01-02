@@ -33,6 +33,14 @@ def test_coincident_centers_and_empty_grid():
         becke_weight_response(np.empty((0, 3)), atoms, [], [], values=[]), np.zeros((2, 3)))
 
 
+def test_becke_separation_threshold():
+    atoms = np.array([[0., 0., 0.], [1.e-14, 0., 0.]])
+    coords = np.array([[.2e-14, .5e-14, 0.], [1.e-14, 1.4e-14, .4e-14]])
+    args = coords, atoms, [0, 1], [1.e-14, 1.e-14]
+    np.testing.assert_allclose(becke_weight_response(*args), _numpy_becke_weight_response(*args),
+                               rtol=0., atol=1.e-14)
+
+
 def test_response_input_shapes():
     atoms, coords = np.zeros((1, 3)), np.ones((2, 3))
     with pytest.raises(ValueError, match='values'):
@@ -44,11 +52,11 @@ def test_response_input_shapes():
 
 
 def test_response_without_optional_accelerator(monkeypatch):
-    import sys
+    from pyqed.qchem.dft import grid
     atoms = np.array([[0., 0., 0.], [0., 0., 1.]])
     coords = np.array([[.1, .2, .3], [.4, .1, .5]])
     expected = _forward_becke_weight_response(coords, atoms, [0, 1], [1., 2.])
-    monkeypatch.setitem(sys.modules, 'pyqed.qchem.dft.becke', None)
+    monkeypatch.setattr(grid, '_gaussian_grid', None)
     np.testing.assert_allclose(becke_weight_response(coords, atoms, [0, 1], [1., 2.]), expected)
     np.testing.assert_allclose(
         becke_weight_response(coords, atoms, [0, 1], [1., 2.], values=[2., 3.]),

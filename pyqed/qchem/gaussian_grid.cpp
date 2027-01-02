@@ -86,6 +86,10 @@ PyObject* derivatives(PyObject*, PyObject* args) {
                                   periodic ? NPY_CDOUBLE : NPY_DOUBLE,0);
     if (!result) return nullptr;
     auto* out=static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(result)));
+    // The moving grid requests the six distinct molecular Hessian planes
+    // together. Contract radial derivatives once for all Cartesian pairs.
+    constexpr std::int64_t second[] = {2,0,0, 1,1,0, 1,0,1, 0,2,0, 0,1,1, 0,0,2};
+    const bool hessian = !periodic && nd == 6 && std::equal(second, second+18, deriv);
     try {
         const int stride=max_l+4, poly_stride=4*(max_l+1);
         int team=1;
@@ -105,7 +109,8 @@ PyObject* derivatives(PyObject*, PyObject* args) {
                 axis_shifts[a].begin(),axis_shifts[a].end(),periodic ? images[3*i+a] : 0.)-axis_shifts[a].begin());
             offset[a+1]=offset[a]+axis_shifts[a].size()*np*poly_stride;
         }
-        std::vector<std::vector<double>> scratch(team,std::vector<double>(stride+offset[3]+nd*nf+2*nk*nd*nf));
+        const npy_intp workspace = std::max<npy_intp>(stride+offset[3]+nd*nf+2*nk*nd*nf, 3*stride+np);
+        std::vector<std::vector<double>> scratch(team,std::vector<double>(workspace));
         Py_BEGIN_ALLOW_THREADS
 #ifdef _OPENMP
 #pragma omp parallel num_threads(team) if(team>1)
@@ -123,6 +128,45 @@ PyObject* derivatives(PyObject*, PyObject* args) {
 #pragma omp for schedule(static)
 #endif
         for (npy_intp g=0;g<ng;++g) {
+          if (hessian) {
+            double x[3], rr = 0.;
+            for (int a=0; a<3; ++a) {
+                x[a] = xyz[3*g+a] - center[a];
+                rr += x[a]*x[a];
+                double* axis = powers + a*stride;
+                axis[0] = 1.;
+                for (int l=1; l<=max_l; ++l) axis[l] = x[a]*axis[l-1];
+            }
+            double* radial = powers + 3*stride;
+            for (npy_intp p=0; p<np; ++p) radial[p] = std::exp(-alpha[p]*rr);
+            for (npy_intp f=0; f<nf; ++f) {
+                double r0=0., r1=0., r2=0.;
+                for (npy_intp p=0; p<np; ++p) {
+                    const double w = coeff[f*np+p]*radial[p], b = -2*alpha[p];
+                    r0 += w;
+                    r1 += b*w;
+                    r2 += b*b*w;
+                }
+                double v[3], dv[3], ddv[3];
+                for (int a=0; a<3; ++a) {
+                    const int l = angular[3*f+a];
+                    const double* axis = powers + a*stride;
+                    v[a] = axis[l];
+                    dv[a] = l ? l*axis[l-1] : 0.;
+                    ddv[a] = l>1 ? l*(l-1)*axis[l-2] : 0.;
+                }
+                const double value = v[0]*v[1]*v[2];
+                const double grad[3] = {dv[0]*v[1]*v[2], v[0]*dv[1]*v[2], v[0]*v[1]*dv[2]};
+                int d=0;
+                for (int a=0; a<3; ++a) for (int b=a; b<3; ++b, ++d) {
+                    const double dd = a==b ? ddv[a]*v[(a+1)%3]*v[(a+2)%3]
+                                           : dv[a]*dv[b]*v[3-a-b];
+                    out[(d*nf+f)*ng+g] = r0*dd + r1*(x[a]*grad[b]+x[b]*grad[a]+(a==b ? value : 0.))
+                                             + r2*value*x[a]*x[b];
+                }
+            }
+            continue;
+          }
           std::fill(accumulated,accumulated+2*nk*nd*nf,0.);
           for (int a=0;a<3;++a) for (size_t i=0;i<axis_shifts[a].size();++i) {
             const double x=xyz[3*g+a]-axis_shifts[a][i]-center[a];
@@ -255,9 +299,100 @@ void apply_switch(Jet& partition, const Jet& factor, const int* axes) {
     partition.data[0] *= w;
 }
 
+// Reverse the products used for the first derivative. Retain the inputs of
+// each multiplication so clipping a switch to zero never requires division.
+PyObject* becke_gradient(const double* xyz, const double* atoms, const std::int64_t* owner,
+                         const double* weights, npy_intp ng, int na, bool sum) {
+    struct Pair {
+        int a, b;
+        double distance, direction[3];
+        double mu, weight, slope, left, right;
+    };
+    struct Site {
+        double distance, direction[3], product, bar;
+    };
+    std::vector<Site> sites(na);
+    std::vector<Pair> pairs;
+    pairs.reserve(na*(na-1)/2);
+    auto distance = [](const double* x, const double* y, double* unit, bool pair) {
+        double rr=0.;
+        for (int k=0; k<3; ++k) {
+            unit[k]=x[k]-y[k];
+            rr+=unit[k]*unit[k];
+        }
+        const double r=std::sqrt(rr);
+        // Match the distinct pair and point cutoffs in the NumPy quadrature.
+        const bool normalize = pair ? r>=1.e-14 : r>1.e-14;
+        for (int k=0; k<3; ++k) unit[k]=normalize ? unit[k]/r : 0.;
+        return r;
+    };
+    for (int a=0; a<na; ++a) for (int b=a+1; b<na; ++b) {
+        Pair p{};
+        p.a=a;
+        p.b=b;
+        p.distance=distance(atoms+3*a, atoms+3*b, p.direction, true);
+        if (p.distance >= 1.e-14) pairs.push_back(p);
+    }
+    const npy_intp width=sum ? 1 : ng;
+    npy_intp dims[3]={na,width,3};
+    PyObject* result=PyArray_ZEROS(3,dims,NPY_DOUBLE,0);
+    if (!result) return nullptr;
+    auto* out=static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(result)));
+    Py_BEGIN_ALLOW_THREADS
+    for (npy_intp g=0; g<ng; ++g) {
+        const auto c=owner[g];
+        for (int a=0; a<na; ++a) {
+            sites[a].distance=distance(xyz+3*g, atoms+3*a, sites[a].direction, false);
+            sites[a].product=1.;
+        }
+        for (auto& p: pairs) {
+            Site& a=sites[p.a];
+            Site& b=sites[p.b];
+            p.mu=(a.distance-b.distance)/p.distance;
+            double x=std::clamp(p.mu,-1.,1.);
+            p.slope=1.;
+            for (int stage=0; stage<3; ++stage) {
+                p.slope*=1.5*(1.-x*x);
+                x=.5*x*(3.-x*x);
+            }
+            p.weight=.5*(1.-x);
+            p.left=a.product;
+            p.right=b.product;
+            a.product*=p.weight;
+            b.product*=1.-p.weight;
+        }
+        double denom=0.;
+        for (const auto& a: sites) denom+=a.product;
+        if (!denom) denom=1.;
+        const double bar=-weights[g]*sites[c].product/(denom*denom);
+        for (auto& a: sites) a.bar=bar;
+        sites[c].bar+=weights[g]/denom;
+        double* row=out+(sum ? 0 : 3*g);
+        for (auto it=pairs.rbegin(); it!=pairs.rend(); ++it) {
+            const auto& p=*it;
+            Site& a=sites[p.a];
+            Site& b=sites[p.b];
+            const double w=-.5*p.slope*(a.bar*p.left-b.bar*p.right)/p.distance;
+            for (int k=0; k<3; ++k) {
+                const double d=p.mu*p.direction[k];
+                row[3*width*p.a+k]-=w*(a.direction[k]+d);
+                row[3*width*p.b+k]+=w*(b.direction[k]+d);
+                row[3*width*c+k]+=w*(a.direction[k]-b.direction[k]);
+            }
+            a.bar*=p.weight;
+            b.bar*=1.-p.weight;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return result;
+}
+
+template<bool first_only>
 PyObject* becke_derivatives(PyObject*,PyObject* args) {
     PyObject *coords_obj,*centers_obj,*owners_obj,*local_obj;
-    if (!PyArg_ParseTuple(args,"OOOO",&coords_obj,&centers_obj,&owners_obj,&local_obj)) return nullptr;
+    int sum=0;
+    if (!PyArg_ParseTuple(args, first_only ? "OOOOp" : "OOOO",
+                          &coords_obj,&centers_obj,&owners_obj,&local_obj,&sum)) return nullptr;
     Array coords(coords_obj,NPY_DOUBLE),centers(centers_obj,NPY_DOUBLE),
         owners(owners_obj,NPY_INT64),local(local_obj,NPY_DOUBLE);
     if (!coords.p || !centers.p || !owners.p || !local.p) return nullptr;
@@ -278,6 +413,13 @@ PyObject* becke_derivatives(PyObject*,PyObject* args) {
     auto* weights=static_cast<const double*>(PyArray_DATA(local.p));
     for (npy_intp g=0;g<ng;++g) if (owner[g]<0 || owner[g]>=na) {
         PyErr_SetString(PyExc_ValueError,"Becke owner outside center range.");return nullptr;
+    }
+    if (first_only) {
+        try {
+            return becke_gradient(xyz,atoms,owner,weights,ng,na,sum);
+        } catch (const std::bad_alloc&) {
+            return PyErr_NoMemory();
+        }
     }
     npy_intp dims[2]={1+n+static_cast<npy_intp>(n)*n,ng};
     PyObject* result=PyArray_SimpleNew(2,dims,NPY_DOUBLE);
@@ -595,8 +737,12 @@ PyObject* weighted_gradient(PyObject*, PyObject* args) {
 PyMethodDef methods[]={
     {"occupied_xc_response", occupied_xc_response, METH_VARARGS, "Batched occupied LDA/GGA kernel action."},
     {"orbital_xc_pairs", orbital_xc_pairs, METH_VARARGS, "VO transition variables and their weighted XC action."},
-    {"geometry_density_response",geometry_density_response,METH_VARARGS,"First density-variable geometry response."},{"center_pair_contraction",center_pair_contraction,METH_VARARGS,"Sparse AO/grid-center pair contraction."},{"weighted_gradient",weighted_gradient,METH_VARARGS,"Blocked Cartesian weighted AO contraction."},{"derivatives",derivatives,METH_VARARGS,
-    "Evaluate contracted Cartesian Gaussian derivatives through third order."},{"becke_derivatives",becke_derivatives,METH_VARARGS,"Value, first and second moving Becke weight derivatives."},
+    {"geometry_density_response", geometry_density_response, METH_VARARGS, "First density-variable geometry response."},
+    {"center_pair_contraction", center_pair_contraction, METH_VARARGS, "Sparse AO/grid-center pair contraction."},
+    {"weighted_gradient", weighted_gradient, METH_VARARGS, "Blocked Cartesian weighted AO contraction."},
+    {"derivatives", derivatives, METH_VARARGS, "Contracted Cartesian Gaussian derivatives through third order."},
+    {"becke_weight_response", becke_derivatives<true>, METH_VARARGS, "Reverse moving Becke weight derivatives."},
+    {"becke_derivatives", becke_derivatives<false>, METH_VARARGS, "Value, first and second moving Becke weight derivatives."},
     {nullptr,nullptr,0,nullptr}};
 PyModuleDef module={PyModuleDef_HEAD_INIT,"_gaussian_grid",nullptr,-1,methods};
 }

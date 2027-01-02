@@ -212,28 +212,43 @@ def _pair_adjoints(pairs, differences):
         dwbar[k] += 2 * np.einsum('xg,xg->g', pairs.transition[i], pairs.ft[j])
     rhs = np.empty((count, nv, no))
     rhs[:m] = ubar[:, no:, :no] - ubar[:, :no, no:].swapaxes(1, 2)
-    initial = None
-    if pairs.energies is not None:
-        # (A+B)(X+Y) = omega (X-Y). Refine the ground-state connections
-        # whenever the original TD convergence is insufficient for CPKS.
-        rhs[m:] = -np.sqrt(2.) * (x-y).swapaxes(1, 2)
-        initial = np.zeros_like(rhs)
-        initial[m:] = -np.sqrt(2.) * (x+y).swapaxes(1, 2) / pairs.energies[:, None, None]
     gap = orb.grid_response.gap
-    z = orb.solve_adjoints(rhs, initial)
-
+    applied = np.empty_like(rhs)
     sbar = np.zeros_like(relaxed)
     sbar[:m] = -.5 * ubar
     sbar[:m, :no, no:] *= 2
-    sbar[:, no:, :no] = z * eps[:no]
+    nsolve = count
+    initial = None
+    if pairs.energies is not None:
+        # The two orientations of the transition field give the full AO
+        # action on X+Y. Check (A+B)(X+Y) = omega (X-Y) before reusing it.
+        rhs[m:] = -np.sqrt(2.) * (x-y).swapaxes(1, 2)
+        scale = -np.sqrt(2.) / pairs.energies[:, None, None]
+        seed = scale * (x+y).swapaxes(1, 2)
+        field = h[:, :, :no] + h[:, :no, :].swapaxes(1, 2)
+        applied[m:] = gap * seed + scale * field[:, no:]
+        error = np.linalg.norm(applied[m:] - rhs[m:], axis=(1, 2))
+        if np.all(error <= 1.e-11 * np.linalg.norm(rhs[m:], axis=(1, 2))):
+            nsolve = m
+            sbar[m:, no:, :no] = seed * eps[:no]
+            sbar[m:, :no, :no] = .5 * scale * field[:, :no]
+            relaxed[m:] = -scale * pairs.symmetric
+            dzbar[m:-1] = -scale * pairs.ft * grid.weights
+            dwbar[m:-1] = -scale[:, 0] * np.einsum('ixg,xg->ig', pairs.transition, orb.v)
+        else:
+            initial = np.zeros_like(rhs)
+            initial[m:] = seed
+
+    z = orb.solve_adjoints(rhs[:nsolve], initial)
+    sbar[:nsolve, no:, :no] = z * eps[:no]
     # The overlap term also differentiates the metric-dependent occupied
     # density -2 O dS_oo O.T. Reuse that potential for the grid weights.
     changes = cv @ z
     p = changes @ co.T
     dm = 2 * (p + p.swapaxes(1, 2))
-    relaxed -= .25 * dm
-    xc = _pair_xc(orb, dm, dzbar[:-1], dwbar[:-1], scale=-.25)
-    applied = gap * z
+    relaxed[:nsolve] -= .25 * dm
+    xc = _pair_xc(orb, dm, dzbar[:nsolve], dwbar[:nsolve], scale=-.25)
+    applied[:nsolve] = gap * z
     for k, change in enumerate(changes):
         j, exchange = orb._occupied_jk(dm[k], change)
         field = (j - .5 * exchange) @ co + xc[k]
@@ -312,7 +327,15 @@ def _transition_projection(orbitals, density, vx, vy, coordinates):
 _GRID_MOTION_BYTES = 64 << 20
 
 
-def _transition_motion(orbitals, densities, fields, directions, *, adjoints=None):
+def _apply_grid_density(panel, left, right):
+    """Apply a dense or exactly factored density to stacked AO planes."""
+    ao = panel.reshape(-1, panel.shape[-1])
+    if left is not None:
+        ao = matmul(ao, left)
+    return matmul(ao, right).reshape(panel.shape)
+
+
+def _transition_motion(orbitals, densities, fields, directions, *, adjoints=None, columns=None):
     """Project AO and grid motion for all directions, one grid block at a time."""
     mol, g = orbitals.mf.mol, orbitals.mf.grid
     n = len(densities)
@@ -341,6 +364,15 @@ def _transition_motion(orbitals, densities, fields, directions, *, adjoints=None
     if adjoints is not None:
         dzbar, dwbar = adjoints
         centers = mol.atom_coords()
+    # Use D = (O B.T + B O.T)/2 for transitions. The SCF factors are
+    # available only when they reproduce the actual density exactly.
+    if columns is not None and 4*orbitals.co.shape[1] < nao:
+        factors = [(np.hstack((orbitals.co, b)), .5*np.hstack((b, orbitals.co)).T)
+                   for b in columns]
+    else:
+        factors = [(None, d) for d in densities]
+    occupied = getattr(orbitals.coulomb, '_ri_density_orbitals', None)
+    ground = orbitals.mf.dm if occupied is None else 2*occupied.T
 
     def contract(slices):
         out = np.zeros(shape)
@@ -351,21 +383,24 @@ def _transition_motion(orbitals, densities, fields, directions, *, adjoints=None
         else:
             cross = np.zeros(cross_shape)
         for sl, owner in panels(slices):
-            grad = np.ascontiguousarray(g.ao_grad[:, sl])
+            panel = np.concatenate((g.ao[None, sl], g.ao_grad[:, sl]))
+            grad = panel[1:]
             hess = (np.ascontiguousarray(stored[:, :, sl]) if evaluate is None else
                     _symmetric_ao_hessian([v.T for v in evaluate(g.coords[sl])]))
             owners = g.owners[sl] if g.moves_with_atoms else np.full(len(g.weights[sl]), -1)
             weighted = fields[:, :, sl] * g.weights[sl]
 
-            def change(d, ao_dm):
-                grad_dm = matmul(grad.reshape(-1, nao), d).reshape(grad.shape)
+            def change(ao_dm, grad_dm):
                 return _geometry_density_response(
                     grad, hess, ao_dm, grad_dm, owners, orbitals.owners, mol.natom)
 
-            for row, d in enumerate(densities):
-                out[row] += _pairs(weighted, change(d, matmul(g.ao[sl], d)))
+            for row, (left, right) in enumerate(factors):
+                q = _apply_grid_density(panel, left, right)
+                out[row] += _pairs(weighted, change(q[0], q[1:]))
+                del q
             if shared:
-                dz = change(orbitals.mf.dm, orbitals.ao_dm[sl])
+                gd = _apply_grid_density(grad, occupied, ground)
+                dz = change(orbitals.ao_dm[sl], gd)
                 if adjoints is None:
                     geometry[:, :, sl] = dz
                 else:
@@ -525,7 +560,8 @@ def _adjoint_directions(pairs, atoms, translation):
     relaxed, sbar, dzbar, dwbar = pairs.adjoints
     pairs.adjoints = None
     motion, values, basis = _transition_motion(
-        orb, pairs.symmetric, pairs.ft, 3*len(atoms), adjoints=(dzbar, dwbar))
+        orb, pairs.symmetric, pairs.ft, 3*len(atoms), adjoints=(dzbar, dwbar),
+        columns=pairs.vx+pairs.vy)
     del dzbar, dwbar
     values[:m] += 2 * (motion[rows, cols] + motion[cols, rows])
     values[:-1] += 2 * _pairs(relaxed, basis)
@@ -598,7 +634,12 @@ def hybrid_response(td, atoms, roots, *, with_nac=False):
     for state-pair adjoints instead of one CPKS response per coordinate.
     The block iteration adapts GMRES (Saad and Schultz, doi:10.1137/0907058)
     and checks the original equations using independently induced fields.
-    Otherwise use forward CPKS. If the initial solve left no upper
+    The two-step polynomial preconditioner can use a smaller quadrature.
+    All physical XC terms and residuals use the requested grid. The full
+    transition fields supply ground-state connections when their
+    residuals pass the tighter iteration test. The block solve refines
+    them otherwise. Cases outside the adjoint path use forward CPKS.
+    If the initial solve left no upper
     neighbor, Davidson can reuse CPKS A+B in a separate root check.
     Moving grids use translation invariance to reconstruct one center
     for full gradients. Real isolated roots only, without quadratic

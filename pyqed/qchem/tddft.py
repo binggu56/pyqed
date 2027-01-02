@@ -392,6 +392,9 @@ class TDA:
         can instead serve state-pair adjoints. A block GMRES adaptation
         (Saad and Schultz, doi:10.1137/0907058) applies XC on the grid
         and checks the original equations with independent induced fields.
+        On large atom-centered grids, a second, smaller quadrature can
+        precondition GMRES. The full XC action, the final residual and
+        all moving-grid derivatives use the requested quadrature.
         A stalled iteration retries with dense LU. Otherwise the driver
         uses forward CPKS for the requested nuclear directions.
         CAM-B3LYP includes the analytic short-range exchange derivative
@@ -495,6 +498,9 @@ class TDA:
         sectors can serve CPKS and the neighboring-root check. For few
         roots, transition fields and state-pair Fock projections reuse
         the same occupied and virtual amplitude products in both fits.
+        Ground-to-excited PWA connections reuse the transition fields
+        when the full-grid CPKS residual passes. Otherwise the block
+        solve refines those connections along with the state pairs.
         Other GGAs/hybrids, solvent and embedding are unsupported. CD/RI factor
         response is local to fixed pivots/rank; see ``eri_response``.
         """

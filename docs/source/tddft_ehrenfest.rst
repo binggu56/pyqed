@@ -452,15 +452,32 @@ at least 1,200 transitions and at most three excited roots, when the grid and
 pair workspaces fit and there are at least twice as many nuclear directions
 as adjoints. Two excited states require three diagonal or off-diagonal
 excitation derivatives and two ground–excited connections for PWA.
-The latter start from the converged :math:`X+Y` amplitudes. Setting
+The driver checks :math:`(A+B)(X+Y)=\omega(X-Y)` with the two orientations
+of the AO transition fields. When each relative residual is at most
+:math:`10^{-11}`, it reuses the associated ground–excited responses and
+solves just the three state-pair equations. Otherwise it refines the
+connections in the same block using :math:`X+Y` as the initial guess. Setting
 ``td.nac_method = None`` before a single excited gradient reduces the
 solve to one right-hand side.
 
 The block iteration adapts
 `Saad and Schultz's GMRES <https://doi.org/10.1137/0907058>`_.
 It applies XC to trial vectors and can cache occupied and virtual values
-and first derivatives up to 2,560 MiB. It releases those panels before
-preparing the three-center derivative planes. A stalled iteration retries
+and first derivatives up to 2,560 MiB. For large atom-centered grids,
+the preconditioner can use a second grid with 24 radial points and 50
+Lebedev directions per atom. The calculation uses it when the requested
+grid has at least ten times as many points and both tables fit the budget.
+With :math:`M` the fitted gap plus J/K matrix and :math:`F_c` the coarse XC
+response, the left preconditioner is
+:math:`(I-T+T^2)M^{-1}`, where :math:`T=M^{-1}F_c`.
+The physical matrix action, residual check, weight derivatives and AO
+motion all use the requested grid. The derivative kernel contracts
+radial moments once for the six distinct Cartesian AO Hessian components.
+Moving Becke weights use the reverse product rule, including point motion,
+without dividing by switches that can vanish.
+
+The driver releases the cached grid panels before preparing the three-center
+derivative planes. A stalled iteration retries
 with dense LU. Both adjoint solves check the original equations using
 independently induced fields. These checks certify the requested residuals
 only. They do not establish global nonsingularity. Ineligible calculations
