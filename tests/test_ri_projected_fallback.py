@@ -6,7 +6,7 @@ from pyqed.qchem import Molecule
 from pyqed.qchem import basis
 
 
-REJECTION = 'Projected RI output requires supported complete Cartesian shells.'
+REJECTION = 'Projected or short-range RI output requires supported complete Cartesian shells.'
 
 
 def molecule():

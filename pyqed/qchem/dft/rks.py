@@ -6,6 +6,7 @@ AO-based restricted Kohn-Sham DFT.
 
 import numpy as np
 
+from .._libxc import CAM_B3LYP_NAMES
 from .grid import AOGrid, _moving_grid_context
 from .scf import (
     assemble_fock, build_xc, ensure_grid_for_xc, get_dft_jk, get_j, get_k,
@@ -31,18 +32,19 @@ class RKS:
       factorized integral engine; see the gradient/response documentation
       for functional restrictions;
     - RKS and real-time TDDFT share local (lda, vwn, svwn/alda, pz),
-      GGA (pbe, blyp, bp86, pw91), global hybrid (b3lyp, b3pw91, pbe0),
+      GGA (pbe, blyp, bp86, pw91), global hybrid (b3lyp, b3lyp5, b3pw91, pbe0),
       range-separated (cam-b3lyp, wb97x, lc-wpbe) and meta-GGA (tpss,
       scan, r2scan, m06, m06-2x) choices. See
       :class:`pyqed.qchem.rttddft.RTTDDFT` for functional references.
-      Nuclear gradients for meta-GGAs and range-separated hybrids are unsupported.
+      Nuclear gradients are unavailable for meta-GGAs.
     - if ``grid`` is omitted, a default atom-centered grid is generated.
 
-    M06 (xc='m06') implements restricted energies using Libxc
-    M06 exchange and correlation with 27% PyQED exact exchange. See Zhao
-    and Truhlar, Theor. Chem. Acc. 120, 215 (2008), doi:10.1007/s00214-007-0310-x.
-    Check grid convergence for energies and forces. Analytic second
-    derivatives, response kernels and open shells are unsupported for M06.
+    B3LYP uses 20% full-range PyQED exact exchange and Libxc's semilocal
+    terms with VWN-RPA correlation (xc='b3lyp') or VWN5 (xc='b3lyp5').
+    This closed-shell implementation adapts the three-parameter hybrid of
+    Becke (doi:10.1063/1.464913) with LYP correlation following Stephens
+    et al. (doi:10.1021/j100096a001). Basis and quadrature errors remain,
+    and no dispersion correction is included.
 
     PBE0 implements the standard global hybrid, 25% HF exchange + 75% PBE
     exchange + PBE correlation, using standalone Libxc and PyQED exchange.
@@ -51,6 +53,9 @@ class RKS:
     of their numerical code; finite Gaussian bases, quadrature and optional
     integral factorization introduce numerical approximations. Restricted
     closed-shell calculations only. CAM-B3LYP uses its published fixed range parameter.
+    With both full- and short-range RI, CAM-B3LYP defaults to ``conv_tol=1e-10``
+    to reduce residual orbital errors in small-gap response. A supplied
+    ``conv_tol_grad`` overrides the commutator tolerance independently.
     """
 
     def __init__(self, mol, grid=None, xc='lda_x', init_guess='hcore'):
@@ -62,7 +67,9 @@ class RKS:
         self.xc = xc
         self.init_guess = init_guess
         self.max_cycle = 50
-        self.conv_tol = 1e-8
+        fitted_cam = (xc.lower() in CAM_B3LYP_NAMES
+                      and mol.builtin_options.get('short_range_exchange') == 'ri')
+        self.conv_tol = 1e-10 if fitted_cam else 1e-8
         self.conv_tol_grad = None
         self.damping = 0.25
         self.diis = True
@@ -83,6 +90,9 @@ class RKS:
         self.rho = None
         self.exc = None
         self.converged = False
+        self._scf_generation = 0
+        self._scf_context = None
+        self._gradient_cache = None
         self.hyb = hybrid_coeff(xc)
 
         self.nocc = self.mol.nelec // 2
@@ -140,10 +150,49 @@ class RKS:
     def energy_nuc(self):
         return self.mol.energy_nuc()
 
-    def nuc_grad_method(self):
-        """Return the analytic nuclear-gradient driver using molecular integral settings."""
-        from .grad import Gradients
-        return Gradients(self)
+    def grad(self, atmlst=None):
+        """Return the analytic ground-state energy gradient in hartree/bohr.
+
+        After SCF, the result has shape ``(natom, 3)``. Supply zero-based
+        atom indices in ``atmlst`` for selected rows in the given order.
+        A full gradient shares the ground-state derivative and up to
+        32 MiB of core and overlap derivatives with TDA/TDDFT on this
+        reference. Running SCF again clears the cache. Rebuild and
+        reconverge after changing geometry, integral settings or grid.
+        Direct and joint TD gradients use the converged energy density.
+
+        Restricted LDA, GGA and hybrid gradients adapt Pople, Gill and
+        Johnson (doi:10.1016/0009-2614(92)85009-Y), including moving-grid
+        response. CD/RI derivatives
+        assume fixed pivots or rank. CAM-B3LYP includes the short-range
+        exchange derivative and, for RI-K, the moving auxiliary basis and
+        metric at fixed screening (Weigend, doi:10.1039/B204199P).
+        """
+        from ..mol import _gradient_atom_indices
+        self._require_current_scf()
+        atoms = _gradient_atom_indices(self.mol, atmlst)
+        driver = self._gradient_driver(shared=True)
+        if driver.cached is not None:
+            return driver.cached[atoms]
+        gradient = driver.run(atmlst=atoms)
+        if atoms == list(range(self.mol.natom)):
+            driver.store(gradient)
+        return gradient
+
+    def _gradient_driver(self, *, shared=False):
+        from .grad import _Gradients
+        return _Gradients(self, shared=shared)
+
+    def _reference_context(self):
+        from ..response import _hamiltonian_key
+        # LDA may attach AO gradients lazily after the SCF calculation.
+        return _hamiltonian_key(self), id(self.grid.ao_grad) if needs_gradients(self.xc) else None
+
+    def _require_current_scf(self):
+        if not self.converged or self.dm is None:
+            raise ValueError("Run the RKS calculation to convergence first.")
+        if self._scf_context is not None and self._scf_context != self._reference_context():
+            raise ValueError("RKS geometry, Hamiltonian or grid changed. Run RKS again.")
 
     def Hessian(self):
         from .hessian import Hessian
@@ -218,6 +267,10 @@ class RKS:
 
     def run(self, dm0=None, **kwargs):
         """Run SCF, retaining the final iterate and raising if it does not converge."""
+        self.converged = False
+        self._scf_context = None
+        self._scf_generation += 1
+        self._gradient_cache = None
         xc = kwargs.get('xc', self.xc)
         self._rebuild_moving_grid(xc)
         out = run_rks(
@@ -233,6 +286,7 @@ class RKS:
             setattr(self, name, value)
         if not self.converged:
             raise RuntimeError('RKS SCF did not converge.')
+        self._scf_context = self._reference_context()
         return self
 
     def RTTDDFT(self, interaction_ao=None, field=None, *, xc=None, **kwargs):

@@ -180,7 +180,7 @@ class FactorCurvature:
             self.aux_owners = np.argmin(np.linalg.norm(
                 np.array([s[1] for s in self.aux])[:, None]-mol.atom_coords()[None],axis=2),axis=1)
             self.root = response._ri[5]
-            self.factors = response._ri[6]
+            self.factors = response.ri_response_factors
             self.cd = False
         else:
             data = mol._cd_factor_data

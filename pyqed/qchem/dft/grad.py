@@ -16,9 +16,10 @@ from pyqed.qchem.basis_derivatives import (
 
 from .grid import becke_weight_response
 from .xc import eval_xc, hybrid_coeff, xc_type
+from ..response import _derivative_key
 
 
-class Gradients:
+class _Gradients:
     """
     Analytic nuclear gradients for native ``pyqed.qchem.dft.RKS`` objects.
 
@@ -28,7 +29,12 @@ class Gradients:
     and atom-centered moving-grid response. The finite-basis KS formulation
     follows Pople, Gill and Johnson, Chem. Phys. Lett. 199, 557-560 (1992),
     https://doi.org/10.1016/0009-2614(92)85009-Y, with the global-hybrid
-    exact-exchange energy differentiated explicitly. This is an adaptation. Range-separated hybrids, meta-GGAs, unrestricted references, and dispersion forces are unsupported.
+    exact-exchange energy differentiated explicitly. This is an adaptation,
+    not a reproduction of their implementation. CAM-B3LYP adds analytic
+    short-range exchange derivatives. For fitted short-range exchange,
+    the RI-K adaptation (Weigend, doi:10.1039/B204199P) includes the
+    moving erfc metric and auxiliary basis at fixed rank and screening.
+    Meta-GGAs, unrestricted references and dispersion forces are unsupported.
     AO integral derivatives use the project-local Gaussian engine explicitly;
     there is no libcint/PySCF derivative fallback. Exact and CD/RI ERIs are
     supported. The latter include factor and auxiliary-metric response;
@@ -37,7 +43,7 @@ class Gradients:
     density/XC intermediates within each call, including moving-grid response.
     The active gradient evaluates XC in ``grid_block_size`` point blocks
     (default 2048), retaining only block-local AO Hessians and density products.
-    SCF AO values and first derivatives may still span the full grid. Public
+    SCF AO values and first derivatives may still span the full grid. Internal
     matrix-response helpers retain their full-grid reference behavior.
     This changes contraction order only, with no additional approximation.
     Hartree and exact-exchange forces use contracted reverse differentiation, adapting the
@@ -46,7 +52,7 @@ class Gradients:
     are not differentiated. This contraction changes no gradient terms.
     """
 
-    def __init__(self, mf):
+    def __init__(self, mf, *, shared=False):
         self.base = mf
         self.mol = mf.mol
         self.grid = mf.grid
@@ -55,21 +61,24 @@ class Gradients:
         self.de_nuc = None
         self.derivative_info = None
         self.grid_block_size = 2048
+        self.cached = self._hcore = self._overlap = None
+        self._shared = shared
+        cache = mf._gradient_cache if shared else None
+        if cache is not None and cache[0] == _derivative_key(mf):
+            self.cached, self._hcore, self._overlap = cache[1:]
 
-    def dump_flags(self):
-        return self
+    def store(self, gradient):
+        """Publish a complete ground gradient and at most 32 MiB of AO derivatives."""
+        hcore, overlap = self._hcore, self._overlap
+        if sum(a.nbytes for a in (hcore, overlap) if a is not None) > 32 << 20:
+            hcore = overlap = None
+        self.base._gradient_cache = (_derivative_key(self.base), gradient.copy(), hcore, overlap)
 
     def _require_scf(self):
-        if getattr(self.base, 'dm', None) is None:
-            raise ValueError(
-                "Run the RKS calculation before requesting nuclear gradients."
-            )
+        self.base._require_current_scf()
 
     def _unsupported_reasons(self):
-        from .range_separation import parameters
         reasons = []
-        if parameters(self.base.xc)[0]:
-            reasons.append("Range-separated hybrids require short-range exchange derivatives.")
         if xc_type(self.base.xc) not in ('LDA', 'GGA'):
             reasons.append(
                 f"XC functional '{self.base.xc}' needs native {xc_type(self.base.xc)} response terms."
@@ -117,12 +126,25 @@ class Gradients:
 
     def get_ovlp(self):
         """Bra-center overlap derivatives, shaped (natom, 3, nao, nao)."""
-        return one_index_one_electron_derivatives(
-            self.mol, kernel='overlap', index='bra', backend='native'
-        )
+        if self._overlap is None:
+            bra = one_index_one_electron_derivatives(
+                self.mol, kernel='overlap', index='bra', backend='native'
+            )
+            if self._shared:
+                self._overlap = bra
+            return bra
+        return self._overlap
+
+    def hcore_derivatives(self):
+        if self._hcore is None:
+            hcore = one_electron_derivatives(self.mol, kernel='hcore', backend='native')
+            if self._shared:
+                self._hcore = hcore
+            return hcore
+        return self._hcore
 
     def hcore_generator(self):
-        derivatives = one_electron_derivatives(self.mol, kernel='hcore', backend='native')
+        derivatives = self.hcore_derivatives()
         return lambda atom: derivatives[atom]
 
     def _xc_data(self, dm):
@@ -199,7 +221,7 @@ class Gradients:
 
         return self._xc_grid_response(self._xc_data(dm), atmlst)
 
-    def _xc_grid_response(self, data, atmlst):
+    def _xc_grid_response(self, data, atmlst, dw=None):
         if not getattr(self.grid, 'moves_with_atoms', False):
             return np.zeros((len(atmlst), 3), dtype=float)
         rho, rho_grad, eps_xc, potential, ao_dm, grad_dm = data
@@ -223,16 +245,21 @@ class Gradients:
             )
 
         exc_density = rho * np.asarray(eps_xc, dtype=float)
-        weight_response = becke_weight_response(
-            self.grid.coords, self.mol.atom_coords(), owners,
-            self.grid.local_weights, values=exc_density)
+        if dw is None:
+            weight_response = becke_weight_response(
+                self.grid.coords, self.mol.atom_coords(), owners,
+                self.grid.local_weights, values=exc_density)
+        else:
+            # The hybrid directional response already has these derivatives
+            # for the same grid. Contract them with the ground-state density.
+            weight_response = np.einsum('agx,g->ax', dw, exc_density)
         point_response = np.stack([
             np.bincount(owners, weights=(weights * row).real, minlength=self.mol.natom)
             for row in point_response
         ], axis=1)
         return (weight_response.real + point_response)[list(atmlst)]
 
-    def _xc_gradient_blocks(self, dm):
+    def _xc_gradient_blocks(self, dm, dw=None):
         """Sum basis and moving-grid forces without retaining full-grid Hessians."""
         if self.grid_block_size < 1:
             raise ValueError('grid_block_size must be positive.')
@@ -250,28 +277,35 @@ class Gradients:
             block.grid.ao_hess = None if grid.ao_hess is None else grid.ao_hess[:, :, start:stop]
             data = block._xc_data(dm)
             basis_force += block._xc_basis_response(data, atom_resolved=True)
-            grid_force += block._xc_grid_response(data, range(self.mol.natom))
+            grid_force += block._xc_grid_response(data, range(self.mol.natom),
+                                                  None if dw is None else dw[:, start:stop])
         return basis_force, grid_force
 
     def grad_elec(self, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None,
-                  *, with_hartree=True):
+                  *, with_hartree=True, dw=None):
         """Electronic gradient; with_hartree=False omits both J and hybrid K response."""
         self._require_scf()
         reasons = self._unsupported_reasons()
         if reasons:
             raise NotImplementedError(" ".join(reasons))
 
-        dm0 = self.base.make_rdm1()
+        # Use the same converged density as the energy and joint TD response.
+        # Re-diagonalizing the physical Fock can change it at the SCF tolerance.
+        dm0 = self.base.dm
         dme0 = self.make_rdm1e(mo_energy=mo_energy, mo_coeff=mo_coeff, mo_occ=mo_occ)
         hcore_deriv = self.hcore_generator()
         s1 = self.get_ovlp()
-        xc_gradient, grid_gradient = self._xc_gradient_blocks(dm0)
+        xc_gradient, grid_gradient = self._xc_gradient_blocks(dm0, dw)
         if with_hartree:
             from ..eri_response import CoulombIntegrals
             coulomb = CoulombIntegrals(self.mol)
             hartree = coulomb.contract_derivatives(
                 [[(.5, dm0, dm0)]], exchange_fraction=.5*hybrid_coeff(self.base.xc)
             )[0]
+            from .range_separation import parameters, short_range_exchange
+            omega, alpha, beta = parameters(self.base.xc)
+            if omega:
+                hartree += .25*beta*short_range_exchange(self.mol, omega).exchange_gradient(dm0)
             self.derivative_info = getattr(coulomb, 'derivative_info', None)
 
         natm = self.mol.natom
@@ -306,29 +340,3 @@ class Gradients:
         self.de_elec = self.electronic(atmlst=atmlst)
         self.de = self.de_nuc + self.de_elec
         return self.de
-
-    def kernel(self, atmlst=None):
-        """
-        Backward-compatible alias for ``run()``.
-        """
-        return self.run(atmlst=atmlst)
-
-    def components(self, atmlst=None):
-        """
-        Return the gradient components that are already available.
-
-        This helper is intentionally separate from ``kernel`` so callers do not
-        accidentally confuse the exact nuclear-repulsion contribution with the
-        full molecular gradient.
-        """
-        self.de_nuc = self.nuclear(atmlst=atmlst)
-        de_elec = None
-        if not self._unsupported_reasons():
-            try:
-                de_elec = self.electronic(atmlst=atmlst)
-            except Exception:
-                de_elec = None
-        return {
-            'nuclear': self.de_nuc,
-            'electronic': de_elec,
-        }

@@ -1283,6 +1283,15 @@ def assign_mo_irreps(mol, mo_coeff, *, overlap=None, purity_tol: float = 0.85):
     return tuple(labels), tuple(ids), weights
 
 
+def _orbital_dual(mol, coeff, overlap, tol):
+    if coeff.ndim != 2 or coeff.shape[0] != mol.nao:
+        raise ValueError("MO coefficients must have shape (nao, norb).")
+    dual = coeff.conj().T @ overlap
+    if not np.allclose(dual @ coeff, np.eye(coeff.shape[1]), atol=tol, rtol=0):
+        raise ValueError("MO coefficients must be metric orthonormal.")
+    return dual
+
+
 def mo_symmetry_representations(mol, mo_coeff, *, tol=1.0e-7, generators=False):
     """Return group matrices in a complete invariant MO space.
 
@@ -1295,11 +1304,7 @@ def mo_symmetry_representations(mol, mo_coeff, *, tol=1.0e-7, generators=False):
         raise ValueError("Build molecular symmetry first.")
     coeff = np.asarray(mo_coeff)
     overlap = np.asarray(mol.overlap)
-    if coeff.ndim != 2 or coeff.shape[0] != mol.nao:
-        raise ValueError("MO coefficients must have shape (nao, norb).")
-    metric_bra = coeff.conj().T @ overlap
-    if not np.allclose(metric_bra @ coeff, np.eye(coeff.shape[1]), atol=tol, rtol=0):
-        raise ValueError("MO coefficients must be metric orthonormal.")
+    metric_bra = _orbital_dual(mol, coeff, overlap, tol)
     representations = {}
     source = info.ao_generators if generators else info.ao_representations
     if source is None:

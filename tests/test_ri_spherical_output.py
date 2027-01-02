@@ -12,7 +12,8 @@ def test_spherical_triplets_match_cartesian_reference(monkeypatch, screen):
     compute = integrals._compute_native_ri_pair_tensors_cpp
     checked = []
 
-    def compare(signatures, aux_signatures, bounds, tol, primary, auxiliary, factor_options=None):
+    def compare(signatures, aux_signatures, bounds, tol, primary, auxiliary, **options):
+        assert options.get('omega', 0.) == 0.
         cart = compute(signatures, aux_signatures, bounds, tol)
         independent = integrals._compute_native_ri_pair_tensors_cython(
             signatures, aux_signatures, bounds, tol)
@@ -27,8 +28,7 @@ def test_spherical_triplets_match_cartesian_reference(monkeypatch, screen):
         np.testing.assert_allclose(actual[1], expected[1], atol=2e-12, rtol=2e-12)
         assert actual[2:] == cart[2:]
         checked.append(True)
-        return compute(signatures, aux_signatures, bounds, tol, primary, auxiliary,
-                       factor_options=factor_options)
+        return compute(signatures, aux_signatures, bounds, tol, primary, auxiliary, **options)
 
     monkeypatch.setattr(integrals, '_compute_native_ri_pair_tensors_cpp', compare)
     mol = Molecule(atom='H 0 0 0; H .3 .5 1.4', unit='bohr', basis=basis)

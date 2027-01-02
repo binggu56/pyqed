@@ -97,38 +97,166 @@ def _eri_veff(eri, dm, *index):
     return _veff_from_eri(block, dm)
 
 
-def _fitted_orbital_matrix(factors, co, cv, hybrid, *, mo_factors=None):
-    """Occupied–virtual response to J - hybrid K/2, in auxiliary blocks."""
+_MO_FACTOR_BYTES = 256 << 20
+_ORBITAL_TILE_BYTES = 32 << 20
+
+
+def _fitted_parity_blocks(factors, short, co, cv, po, pv, sectors, plus, minus,
+                          hybrid, beta, *, metric=None, mo_cache=None):
+    """Accumulate the fitted A±B terms in verified reflection sectors.
+
+    A pair product vanishes unless the two pairs have the same parity.
+    Take J from the full fit, then combine the two fitted products before
+    gathering exchange. The crossed (aj|bi) can reside in a different
+    block from (ai|bj).
+    Optional VO/OO products map occupied overlap motion to the CPKS RHS.
+    """
+    from ..basis import (
+        PackedRIFactors, _ao_pair_index_matrix, _ao_pair_indices, _ri_storage, mo_pair_factors,
+    )
+    from pyqed.linalg import matmul
+
+    no, nv = len(po), len(pv)
+    p, q = _ao_pair_indices(no + nv)
+    parity = np.r_[po, pv]
+    labels = parity[p] ^ parity[q]
+    groups = []
+    for label in np.unique(labels):
+        pairs = np.flatnonzero(labels == label)
+        vo = pairs[(p[pairs] >= no) & (q[pairs] < no)]
+        vv = pairs[q[pairs] >= no]
+        oo = pairs[p[pairs] < no]
+        if len(vo):
+            # OO starts at the same column in VO/OO and VV/OO.
+            groups.append((vo, np.r_[oo, vo] if metric is not None else vo, True))
+        if len(vv) and len(oo):
+            groups.append((vv, oo, False))
+
+    # Each product has its own width. Index by the packed MO pair on
+    # either side to gather direct and permuted entries without padding.
+    row = np.empty(len(p), dtype=np.intp)
+    col = np.empty_like(row)
+    count = sum(len(left)*len(right) for left, right, _ in groups)
+    values = _ri_storage((count,)) if 8 * count > _MO_FACTOR_BYTES else np.empty(count)
+    coeff = np.column_stack((co, cv))
+    ranks = len(factors), len(short)
+    workspace = np.empty((max(ranks) if mo_cache is None else sum(ranks), len(p)))
+    for source, coulomb in ((factors, True), (short, False)):
+        packed = PackedRIFactors(workspace[:len(source)], no+nv)
+        mo = mo_pair_factors(source, coeff, packed=True, out=packed).pair_factors
+        if mo_cache is not None:
+            # Keep every MO pair for the final, unrestricted-sector check.
+            mo_cache[coulomb] = mo
+            workspace = workspace[len(source):]
+        start = sector = 0
+        for left, right, shared_vo in groups:
+            stop = start + len(left)*len(right)
+            block = values[start:stop].reshape(len(left), len(right))
+            y = mo[:, right]
+            x = y[:, -len(left):] if shared_vo else mo[:, left]
+            if coulomb:
+                row[left] = start + np.arange(len(left))*len(right)
+                col[right] = np.arange(len(right))
+                matmul(x.T, y, out=block)
+            width = max(1, _ORBITAL_TILE_BYTES // (16 * len(right)))
+            for first in range(0, len(left), width):
+                sl = slice(first, first+width)
+                if not coulomb:
+                    block[sl] -= beta * matmul(x[:, sl].T, y)
+                elif shared_vo:
+                    # Sorted pair labels and lower triangles give the same
+                    # VO and OO order as sectors and metric, respectively.
+                    plus[sector][sl] += 4 * block[sl, -len(left):]
+                    if metric is not None:
+                        metric[sector][2][sl] += 4 * block[sl, :-len(left)]
+            if coulomb:
+                block *= hybrid
+            if shared_vo:
+                sector += 1
+            start = stop
+    del workspace, mo, packed, x, y
+
+    pair = _ao_pair_index_matrix(no + nv)
+    for k, indices in enumerate(sectors):
+        a, i = divmod(indices, no)
+        a += no
+        longest = len(indices)
+        if metric is not None:
+            j, l, response = metric[k]
+            longest = max(longest, len(j))
+        # Bound both the gathers and their integer indices for uneven sectors.
+        width = max(1, _ORBITAL_TILE_BYTES // (6 * 8 * longest))
+        for start in range(0, len(indices), width):
+            tile = slice(start, start + width)
+            b, h = a[tile, None], i[tile, None]
+            crossed = values[row[pair[b, i]] + col[pair[a, h]]]
+            direct = values[row[pair[b, a]] + col[pair[h, i]]]
+            plus[k][tile] -= direct + crossed
+            if minus is not None:
+                minus[k][tile] -= direct - crossed
+            if metric is not None:
+                for r, s in ((j, l), (l, j)):
+                    response[tile] -= values[row[pair[b, r]] + col[pair[h, s]]]
+
+
+def _fitted_orbital_matrix(factors, co, cv, hybrid, *, mo_factors=None, coulomb=True,
+                           minus=None):
+    """Build the J/K part of A+B, optionally accumulating exchange into A-B."""
     from ..basis import PackedRIFactors, mo_pair_factors
+    from pyqed.linalg import matmul
 
     no, nv = co.shape[1], cv.shape[1]
     size = no * nv
-    if mo_factors is not None:
-        # GW already has the factors in this occupied-first orbital frame.
-        rank = len(mo_factors)
-        vo = mo_factors[:, no:, :no].reshape(rank, size)
-        coulomb = vo.T @ vo
-        response = 4 * coulomb
-        if hybrid:
-            blocks = response.reshape(nv, no, nv, no)
-            blocks -= hybrid * coulomb.reshape(nv, no, nv, no).swapaxes(1, 3)
-            vv = mo_factors[:, no:, no:].reshape(rank, nv*nv)
-            oo = mo_factors[:, :no, :no].reshape(rank, no*no)
-            blocks -= hybrid * (vv.T @ oo).reshape(nv, nv, no, no).swapaxes(1, 2)
-        return response
+
     matrix = np.zeros((size, size))
     blocks = matrix.reshape(nv, no, nv, no)
+    difference = None if minus is None else minus.reshape(blocks.shape)
+
+    def exchange(term, *, crossed=False, rows=slice(None)):
+        blocks[rows] -= term
+        if difference is not None:
+            if crossed:
+                difference[rows] += term
+            else:
+                difference[rows] -= term
+
+    # Transform once per fit, then tile virtual rows instead of revisiting
+    # the entire response matrix for each small batch of auxiliary functions.
+    if mo_factors is None and len(factors)*(no+nv)**2*8 <= _MO_FACTOR_BYTES:
+        mo_factors = mo_pair_factors(factors, np.column_stack((co, cv)))
+    if mo_factors is not None:
+        rank = len(mo_factors)
+        vo = np.ascontiguousarray(mo_factors[:, no:, :no]).reshape(rank, size)
+        oo = np.ascontiguousarray(mo_factors[:, :no, :no]).reshape(rank, no*no)
+        width = max(1, _ORBITAL_TILE_BYTES // max(1, 8 * (no*size + rank*nv)))
+        for start in range(0, nv, width):
+            rows = slice(start, start + width)
+            shape = blocks[rows].shape
+            pairs = matmul(vo[:, start*no:(start+width)*no].T, vo).reshape(shape)
+            if coulomb:
+                np.multiply(pairs, 4., out=blocks[rows])
+            if hybrid:
+                pairs *= hybrid
+                exchange(pairs.swapaxes(1, 3), crossed=True, rows=rows)
+                del pairs
+                vv = np.ascontiguousarray(mo_factors[:, no+start:no+start+width, no:])
+                term = matmul(vv.reshape(rank, -1).T, oo)
+                term *= hybrid
+                exchange(term.reshape(-1, nv, no, no).swapaxes(1, 2), rows=rows)
+                del vv, term
+        return matrix
     rows = factors.pair_factors if isinstance(factors, PackedRIFactors) else factors
     for start in range(0, len(rows), 32):
         block = rows[start:start + 32]
         vo = mo_pair_factors(block, cv, co)
-        pairs = vo.reshape(len(block), size)
-        matrix += 4 * (pairs.T @ pairs)
+        if coulomb:
+            pairs = vo.reshape(len(block), size)
+            matrix += 4 * (pairs.T @ pairs)
         if hybrid:
             vv = mo_pair_factors(block, cv, cv)
             oo = mo_pair_factors(block, co, co)
-            blocks -= hybrid * np.einsum('Pab,Pij->aibj', vv, oo, optimize=True)
-            blocks -= hybrid * np.einsum('Paj,Pbi->aibj', vo, vo, optimize=True)
+            exchange(hybrid * np.einsum('Pab,Pij->aibj', vv, oo, optimize=True))
+            exchange(hybrid * np.einsum('Paj,Pbi->aibj', vo, vo, optimize=True), crossed=True)
     return matrix
 
 

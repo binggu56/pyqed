@@ -14,7 +14,7 @@ template<class Emit>
 void metric_derivative_shells(const std::int64_t* shells,const double* origins,
     const double* exps,const double* weights,const std::int64_t* nprim,
     const std::int64_t* owners,npy_intp naux,npy_intp stride,int order,
-    int target,const double* adjoint,npy_intp nobs,Emit emit) {
+    int target,const double* adjoint,npy_intp nobs,double omega,Emit emit) {
     std::vector<ShellBlock> blocks;
     if (!try_build_shell_blocks(shells,origins,exps,nprim,naux,stride,blocks))
         throw std::invalid_argument("Metric derivatives require complete shells.");
@@ -31,7 +31,7 @@ void metric_derivative_shells(const std::int64_t* shells,const double* origins,
     for (std::size_t ia=0;ia<blocks.size();++ia) for (std::size_t ib=0;ib<ia;++ib) {
         const auto& a=blocks[ia]; const auto& b=blocks[ib];
         if (owners[a.start]==owners[b.start]) continue;
-        bool needed=target>=0 && (owners[a.start]==target || owners[b.start]==target);
+        bool needed=target>=0 ? (owners[a.start]==target || owners[b.start]==target) : !adjoint;
         if (target<0) for (auto i=a.start;i<a.stop && !needed;++i)
             for (auto j=b.start;j<b.stop && !needed;++j) for (npy_intp o=0;o<nobs;++o)
                 needed |= adjoint[(o*naux+i)*naux+j]+adjoint[(o*naux+j)*naux+i]!=0.;
@@ -84,7 +84,7 @@ void metric_derivative_shells(const std::int64_t* shells,const double* origins,
         for (int ip=0;ip<nprim[a.start];++ip) for (int jp=0;jp<nprim[b.start];++jp) {
             const double alpha=exps[a.start*stride+ip],beta=exps[b.start*stride+jp],z=alpha+beta;
             plan.recurrence.evaluate(table.data(),max_m,alpha,beta,z,alpha*beta/z*distance2,
-                ERI_PREFAC/(alpha*beta*std::sqrt(z)),zero,zero,delta);
+                ERI_PREFAC/(alpha*beta*std::sqrt(z)),zero,zero,delta,omega);
             const double powers[3]={1.,alpha,alpha*alpha};
             std::size_t recipe=0;
             for (auto i=a.start;i<a.stop;++i) for (auto j=b.start;j<b.stop;++j)
@@ -111,16 +111,40 @@ PyObject* ri_derivative_evaluate(PyObject* args, bool columns) {
     const bool profiling=derivative_profile_enabled.load();
     const auto total_start=profiling ? DerivativeClock::now() : DerivativeClock::time_point{};
     PyObject *primary, *auxiliary, *owners, *aux_owners, *three=nullptr, *metric=nullptr;
-    int natom, order = 1, direction=-1, count=1;
+    int natom, order = 1, direction=-1, count=1, workers=1, components=0, axes=7, paired=0;
+    double omega = 0.;
     PyObject *occupied=Py_None,*rho=Py_None,*primary_map=Py_None,*auxiliary_map=Py_None;
+    PyObject* auxiliary_centers=Py_None;
     if (columns) {
-        if (!PyArg_ParseTuple(args,"OOOOii|iOOOO",&primary,&auxiliary,&owners,&aux_owners,&natom,&direction,&count,&occupied,&rho,&primary_map,&auxiliary_map)) return nullptr;
+        if (!PyArg_ParseTuple(args,"OOOOii|iOOOOdpOipi",&primary,&auxiliary,&owners,&aux_owners,
+                &natom,&direction,&count,&occupied,&rho,&primary_map,&auxiliary_map,&omega,
+                &components,&auxiliary_centers,&axes,&paired,&workers)) return nullptr;
+        if (paired && (!components || omega <= 0.)) {
+            PyErr_SetString(PyExc_ValueError,"Paired RI derivatives require components and positive omega.");
+            return nullptr;
+        }
+        if (axes < 1 || axes > 7 || (!components && axes != 7)) {
+            PyErr_SetString(PyExc_ValueError,"RI axis selection requires a nonempty XYZ mask in component mode.");
+            return nullptr;
+        }
+        if (components && (count!=3 || occupied!=Py_None || rho!=Py_None)) {
+            PyErr_SetString(PyExc_ValueError,"RI center components require three unprojected axes.");
+            return nullptr;
+        }
         if (direction<0 || direction>=3*natom || (count!=1 && count!=3) || (count==3 && direction%3!=0)) {
             PyErr_SetString(PyExc_ValueError,"RI derivative direction must index a Cartesian coordinate.");
             return nullptr;
         }
-    } else if (!PyArg_ParseTuple(args, "OOOOOOi|i", &primary, &auxiliary, &owners,
-                          &aux_owners, &three, &metric, &natom, &order)) return nullptr;
+    } else if (!PyArg_ParseTuple(args, "OOOOOOi|iid", &primary, &auxiliary, &owners,
+                          &aux_owners, &three, &metric, &natom, &order, &workers, &omega)) return nullptr;
+    if (!std::isfinite(omega) || omega < 0.) {
+        PyErr_SetString(PyExc_ValueError,"RI omega must be finite and nonnegative.");
+        return nullptr;
+    }
+    if (workers < 1) {
+        PyErr_SetString(PyExc_ValueError,"RI derivative workers must be positive.");
+        return nullptr;
+    }
     if (order != 1 && order != 2) {
         PyErr_SetString(PyExc_ValueError,"RI contraction order must be 1 or 2.");
         return nullptr;
@@ -220,18 +244,52 @@ PyObject* ri_derivative_evaluate(PyObject* args, bool columns) {
     const npy_intp pm = PyArray_DIM(p.exps.obj, 1), am = PyArray_DIM(a.exps.obj, 1);
     const npy_intp nobs = columns ? 1 : PyArray_DIM(jbar.obj, 0);
     npy_intp shape[3] = {nobs, order == 1 ? natom : 3*natom, order == 1 ? 3 : 3*natom};
-    npy_intp three_shape[3]={count,naux,npair}, metric_shape[3]={count,output_naux,output_naux};
+    RIGradientContraction response{po, ao,
+        columns ? nullptr : static_cast<const double*>(PyArray_DATA(jbar.obj)), nullptr, nobs, natom};
+    response.order = order;
+    response.center_components = components;
+    ArrayRef centers;
+    if (auxiliary_centers!=Py_None) {
+        centers.obj=reinterpret_cast<PyArrayObject*>(PyArray_FROM_OTF(
+            auxiliary_centers, NPY_BOOL, NPY_ARRAY_IN_ARRAY));
+        if (!centers) return nullptr;
+        if (!components || PyArray_NDIM(centers.obj)!=1 || PyArray_DIM(centers.obj,0)!=natom) {
+            PyErr_SetString(PyExc_ValueError,"RI center selection requires a mask per atom in component mode.");
+            return nullptr;
+        }
+        response.auxiliary_centers=static_cast<const npy_bool*>(PyArray_DATA(centers.obj));
+    }
+    std::vector<npy_intp> rows;
+    if (components) {
+        // Keep the two primary slots in packed-pair order, restricting
+        // storage to the requested axes and representative auxiliary rows.
+        response.axis_mask = axes;
+        for (int k=0;k<3;++k)
+            response.axis_index[k] = (axes & (1<<k)) ? response.component_axes++ : -1;
+        rows.resize(naux);
+        for (npy_intp i=0;i<naux;++i)
+            rows[i] = (!centers || response.auxiliary_centers[ao[i]]) ? response.component_rows++ : -1;
+        response.component_row = rows.data();
+    }
+    npy_intp three_shape[3]={components ? 2*response.component_axes : count,
+                             components ? response.component_rows : naux,npair};
+    npy_intp metric_shape[3]={components ? response.component_axes : count,output_naux,output_naux};
     ArrayRef metric_output;
     if (columns) metric_output.obj=reinterpret_cast<PyArrayObject*>(PyArray_ZEROS(count==1?2:3,metric_shape+(count==1),NPY_DOUBLE,0));
     if (columns && !metric_output) return nullptr;
+    ArrayRef short_three, short_metric;
+    if (paired) {
+        short_three.obj=reinterpret_cast<PyArrayObject*>(PyArray_ZEROS(3,three_shape,NPY_DOUBLE,0));
+        short_metric.obj=reinterpret_cast<PyArrayObject*>(PyArray_ZEROS(3,metric_shape,NPY_DOUBLE,0));
+        if (!short_three || !short_metric) return nullptr;
+        response.second_three=static_cast<double*>(PyArray_DATA(short_three.obj));
+    }
     npy_intp projected_shape[4]={3,output_naux,output_nao,orbitals ? PyArray_DIM(orbitals.obj,1) : 0};
     PyObject* result = orbitals ? PyArray_ZEROS(4,projected_shape,NPY_DOUBLE,0) :
         (columns ? PyArray_ZEROS(count==1?2:3,three_shape+(count==1),NPY_DOUBLE,0) : PyArray_ZEROS(3, shape, NPY_DOUBLE, 0));
     if (!result) return nullptr;
     auto* out = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(result)));
-    RIGradientContraction response{po, ao,
-        columns ? nullptr : static_cast<const double*>(PyArray_DATA(jbar.obj)), out, nobs, natom};
-    response.order = order;
+    response.gradient=out;
     response.profile=profiling ? &profile : nullptr;
     if (columns) { response.first_three=out;response.direction=direction;response.first_count=count; }
     if (orbitals) {
@@ -247,19 +305,20 @@ PyObject* ri_derivative_evaluate(PyObject* args, bool columns) {
     try {
         if (!compute_ri_j3_shell_blocked(ps, px, pe, pw, pn, pm, as, ax, ae, aw, an, am,
             static_cast<const double*>(PyArray_DATA(bounds.obj)), nullptr, nullptr,
-            nao, naux, 0., &response)) {
+            nao, naux, 0., &response, nullptr, nullptr, 0, 0, nullptr, 0, nullptr, workers, omega)) {
             Py_DECREF(result);
             PyErr_SetString(PyExc_NotImplementedError,
                 "RI gradients require complete shells with primary pair l <= 6 and auxiliary l <= 6.");
             return nullptr;
         }
         const auto metric_start=profiling ? DerivativeClock::now() : DerivativeClock::time_point{};
-        metric_derivative_shells(as,ax,ae,aw,an,ao,naux,am,order,
-            columns ? direction/3 : -1,mw,nobs,
+        for (int range=0;range<=paired;++range) {
+          metric_derivative_shells(as,ax,ae,aw,an,ao,naux,am,order,
+            columns && !components ? direction/3 : -1,mw,nobs,paired && !range ? 0. : omega,
             [&](npy_intp i,npy_intp j,int x,int y,double derivative) {
                 if (columns) {
                     if (count==1 && x!=direction%3) return;
-                    auto* data=static_cast<double*>(PyArray_DATA(metric_output.obj));
+                    auto* data=static_cast<double*>(PyArray_DATA(range ? short_metric.obj : metric_output.obj));
                     if (!at.empty()) {
                         data+=x*output_naux*output_naux;
                         const double v=derivative*(int(ao[i]==direction/3)-int(ao[j]==direction/3));
@@ -269,7 +328,13 @@ PyObject* ri_derivative_evaluate(PyObject* args, bool columns) {
                         }
                         return;
                     }
-                    if (count==3) data+=x*naux*naux;
+                    if (response.axis_index[x]<0) return;
+                    if (count==3) data+=response.axis_index[x]*naux*naux;
+                    if (components) {
+                        data[i*naux+j]=derivative;
+                        data[j*naux+i]=-derivative;
+                        return;
+                    }
                     data[i*naux+j]=data[j*naux+i]=derivative*(int(ao[i]==direction/3)-int(ao[j]==direction/3));
                     return;
                 }
@@ -287,7 +352,8 @@ PyObject* ri_derivative_evaluate(PyObject* args, bool columns) {
                         }
                     }
                 }
-            });
+          });
+        }
         if (profiling) profile.seconds[3+order]+=derivative_elapsed(metric_start);
     } catch (const std::exception& error) {
         Py_DECREF(result);
@@ -299,6 +365,7 @@ PyObject* ri_derivative_evaluate(PyObject* args, bool columns) {
         merge_derivative_profile(profile);
     }
     if (orbitals) return Py_BuildValue("NOO",result,metric_output.obj,coulomb.obj);
+    if (paired) return Py_BuildValue("NOOO",result,metric_output.obj,short_three.obj,short_metric.obj);
     if (columns) return Py_BuildValue("NO",result,metric_output.obj);
     return result;
 }
@@ -309,4 +376,82 @@ PyObject* contract_ri_derivatives(PyObject*,PyObject* args) {
 
 PyObject* ri_derivative_columns(PyObject*,PyObject* args) {
     return ri_derivative_evaluate(args,true);
+}
+
+// Gather only the two rectangles touched by one nuclear displacement.
+// A reflection maps a packed pair to (source, swapped, phase), and an
+// auxiliary row to (representative, reflection, phase including the axis).
+PyObject* ri_center_panels(PyObject*, PyObject* args) {
+    PyObject *first, *second, *rows, *pairs, *moved, *columns, *mask;
+    if (!PyArg_ParseTuple(args, "OOOOOOO", &first, &second, &rows, &pairs,
+                          &moved, &columns, &mask)) return nullptr;
+    ArrayRef x(first, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY), y(second, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
+    ArrayRef a(rows, NPY_INTP, NPY_ARRAY_IN_ARRAY), p(pairs, NPY_INTP, NPY_ARRAY_IN_ARRAY);
+    ArrayRef r(moved, NPY_INTP, NPY_ARRAY_IN_ARRAY), c(columns, NPY_INTP, NPY_ARRAY_IN_ARRAY);
+    ArrayRef keep;
+    if (mask != Py_None) {
+        keep.obj = reinterpret_cast<PyArrayObject*>(PyArray_FROM_OTF(mask, NPY_BOOL, NPY_ARRAY_IN_ARRAY));
+        if (!keep) return nullptr;
+    }
+    if (!x || !y || !a || !p || !r || !c) return nullptr;
+    auto invalid = []() -> PyObject* {
+        PyErr_SetString(PyExc_ValueError, "Inconsistent RI component planes or center maps.");
+        return nullptr;
+    };
+    if (PyArray_NDIM(x.obj)!=2 || PyArray_NDIM(y.obj)!=2 || PyArray_NDIM(a.obj)!=2 ||
+        PyArray_NDIM(p.obj)!=3 || PyArray_NDIM(r.obj)!=1 || PyArray_NDIM(c.obj)!=2)
+        return invalid();
+    const auto nrep = PyArray_DIM(x.obj,0), npair = PyArray_DIM(x.obj,1);
+    const auto naux = PyArray_DIM(a.obj,0), nops = PyArray_DIM(p.obj,0);
+    const auto nr = PyArray_DIM(r.obj,0), nc = PyArray_DIM(c.obj,0);
+    if (PyArray_DIM(y.obj,0)!=nrep || PyArray_DIM(y.obj,1)!=npair ||
+        PyArray_DIM(a.obj,1)!=3 || PyArray_DIM(p.obj,1)!=npair || PyArray_DIM(p.obj,2)!=3 ||
+        PyArray_DIM(c.obj,1)!=2 || (keep && (PyArray_NDIM(keep.obj)!=2 ||
+          PyArray_DIM(keep.obj,0)!=naux || PyArray_DIM(keep.obj,1)!=npair))) return invalid();
+    const auto* aux = static_cast<const npy_intp*>(PyArray_DATA(a.obj));
+    const auto* pair = static_cast<const npy_intp*>(PyArray_DATA(p.obj));
+    const auto* row = static_cast<const npy_intp*>(PyArray_DATA(r.obj));
+    const auto* col = static_cast<const npy_intp*>(PyArray_DATA(c.obj));
+    for (npy_intp i=0;i<naux;++i)
+        if (aux[3*i]<0 || aux[3*i]>=nrep || aux[3*i+1]<0 || aux[3*i+1]>=nops) return invalid();
+    for (npy_intp i=0;i<nops*npair;++i)
+        if (pair[3*i]<0 || pair[3*i]>=npair || (pair[3*i+1]&~1)) return invalid();
+    for (npy_intp i=0;i<nr;++i)
+        if (row[i]<0 || row[i]>=naux) return invalid();
+    for (npy_intp j=0;j<nc;++j)
+        if (col[2*j]<0 || col[2*j]>=npair || col[2*j+1]<0 || col[2*j+1]>2) return invalid();
+
+    npy_intp ashape[2]={nr,npair}, pshape[2]={naux,nc};
+    ArrayRef da, dp;
+    da.obj=reinterpret_cast<PyArrayObject*>(PyArray_EMPTY(2,ashape,NPY_DOUBLE,0));
+    dp.obj=reinterpret_cast<PyArrayObject*>(PyArray_EMPTY(2,pshape,NPY_DOUBLE,0));
+    if (!da || !dp) return nullptr;
+    const auto* u = static_cast<const double*>(PyArray_DATA(x.obj));
+    const auto* v = static_cast<const double*>(PyArray_DATA(y.obj));
+    const auto* screened = keep ? static_cast<const npy_bool*>(PyArray_DATA(keep.obj)) : nullptr;
+    auto* out = static_cast<double*>(PyArray_DATA(da.obj));
+    for (npy_intp i=0;i<nr;++i) {
+        const auto* src = aux+3*row[i];
+        const auto* map = pair+3*src[1]*npair;
+        for (npy_intp j=0;j<npair;++j, map+=3) {
+            const auto k = src[0]*npair + map[0];
+            // Translational invariance gives the auxiliary derivative.
+            const double value = -(u[k]+v[k])*src[2]*map[2];
+            *out++ = (!screened || screened[row[i]*npair+j]) ? value : 0.;
+        }
+    }
+    out = static_cast<double*>(PyArray_DATA(dp.obj));
+    for (npy_intp i=0;i<naux;++i) {
+        const auto* src = aux+3*i;
+        const double* slot[] = {u+src[0]*npair, v+src[0]*npair};
+        const auto* base = pair+3*src[1]*npair;
+        for (npy_intp j=0;j<nc;++j) {
+            const auto dest = col[2*j], moving = col[2*j+1];
+            const auto* map = base+3*dest;
+            const auto k = map[0];
+            const double value = moving==2 ? slot[0][k]+slot[1][k] : slot[moving^map[1]][k];
+            *out++ = (!screened || screened[i*npair+dest]) ? value*src[2]*map[2] : 0.;
+        }
+    }
+    return Py_BuildValue("OO", da.obj, dp.obj);
 }

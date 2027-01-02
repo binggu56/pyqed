@@ -6,7 +6,8 @@ from pyqed.qchem.tddft import TDA, TDDFT
 from pyqed.qchem.transition_response import TransitionResponse
 
 
-def test_streamed_factor_actions(monkeypatch):
+@pytest.mark.parametrize('budget', [0, 16 << 20])
+def test_streamed_factor_actions(monkeypatch, budget):
     from types import SimpleNamespace
     from pyqed.qchem.basis import PackedRIFactors
     import pyqed.qchem.transition_response as module
@@ -46,15 +47,26 @@ def test_streamed_factor_actions(monkeypatch):
         lambda *a, **k: pytest.fail("full AO factor expansion"),
     )
     response = TransitionResponse(SimpleNamespace(_scf=mf))
+    response._exchange_budget = budget
     assert not calls
     v = rng.normal(size=(12, 3)) + 1j * rng.normal(size=(12, 3))
     np.testing.assert_allclose(response.tda(v), a @ v, atol=1e-12)
+    first_calls = len(calls)
     np.testing.assert_allclose(
         response.rpa(np.vstack((v, v * 0.2))),
         np.block([[a, b], [-b, -a]]) @ np.vstack((v, v * 0.2)),
         atol=1e-12,
     )
     assert max(calls) < len(f)
+    assert len(calls) == first_calls * (1 if budget else 2)
+    used = sum(block.nbytes for blocks in response._exchange_blocks.values() for block in blocks)
+    assert used <= budget
+    if budget:
+        # Restarts can change the Davidson width and hence the auxiliary batch size.
+        panels = list(response._exchange_panels(mol.eri_factors.pair_factors, 17, True))
+        assert len(calls) == first_calls
+        for parts, expected in zip(zip(*panels), (f[:, :3, :3], f[:, :3, 3:], f[:, 3:, 3:])):
+            np.testing.assert_allclose(np.concatenate(parts), expected, atol=1e-14)
 
 
 @pytest.fixture(params=["dense", "cd", "ri"])

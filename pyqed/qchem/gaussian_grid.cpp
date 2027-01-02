@@ -226,6 +226,35 @@ bool distance_jet(const double* vector,int positive,int negative,Jet& out) {
     }
     return true;
 }
+// A switch depends only on the two centers and the moving point's owner.
+// Update a full partition in place, keeping its old gradient until the
+// Hessian product rule is complete. This also works at a zero switch.
+void apply_switch(Jet& partition, const Jet& factor, const int* axes) {
+    const int n = partition.n;
+    double* d = partition.data.data()+1;
+    double* h = d+n;
+    const double v = partition.data[0], w = factor.data[0];
+    for (int k=0; k<n*(n+1)/2; ++k) h[k] *= w;
+    int k = 1+factor.n;
+    for (int i=0; i<factor.n; ++i) {
+        const int x = axes[i];
+        const double a = factor.data[1+i];
+        if (a != 0.) {
+            double* row = h+x*(x+1)/2;
+            for (int y=0; y<=x; ++y) row[y] += a*d[y];
+            for (int y=x; y<n; ++y) h[y*(y+1)/2+x] += a*d[y];
+        }
+        for (int j=0; j<=i; ++j, ++k) {
+            const int y = axes[j], hi = std::max(x,y), lo = std::min(x,y);
+            // Both triangles contribute when a center is also the owner.
+            h[hi*(hi+1)/2+lo] += (x==y && i!=j ? 2. : 1.)*v*factor.data[k];
+        }
+    }
+    for (int i=0; i<n; ++i) d[i] *= w;
+    for (int i=0; i<factor.n; ++i) d[axes[i]] += v*factor.data[1+i];
+    partition.data[0] *= w;
+}
+
 PyObject* becke_derivatives(PyObject*,PyObject* args) {
     PyObject *coords_obj,*centers_obj,*owners_obj,*local_obj;
     if (!PyArg_ParseTuple(args,"OOOO",&coords_obj,&centers_obj,&owners_obj,&local_obj)) return nullptr;
@@ -257,28 +286,31 @@ PyObject* becke_derivatives(PyObject*,PyObject* args) {
     bool valid=true;
     try {
         std::vector<Jet> distances,partitions,separations;
-        distances.reserve(na);partitions.reserve(na);separations.reserve(na*(na-1)/2);
+        distances.reserve(2*na);partitions.reserve(na);separations.reserve(na*(na-1)/2);
         for (int a=0;a<na;++a) {
-            distances.emplace_back(n);partitions.emplace_back(n);
+            distances.emplace_back(9);distances.emplace_back(9);partitions.emplace_back(n);
             for (int b=0;b<a;++b) {
-                separations.emplace_back(n);
+                separations.emplace_back(9);
                 double delta[3];for (int k=0;k<3;++k) delta[k]=atoms[3*a+k]-atoms[3*b+k];
-                valid=distance_jet(delta,a,b,separations.back()) && valid;
+                valid=distance_jet(delta,0,1,separations.back()) && valid;
                 if (valid) separations.back().inverse();
             }
         }
-        Jet delta(n),mu(n),scratch(n),total(n);
+        Jet delta(9),mu(9),scratch(n),total(n);
         Py_BEGIN_ALLOW_THREADS
         for (npy_intp g=0;g<ng && valid;++g) {
             for (int a=0;a<na;++a) {
                 double vector[3];for (int k=0;k<3;++k) vector[k]=xyz[3*g+k]-atoms[3*a+k];
-                valid=distance_jet(vector,static_cast<int>(owner[g]),a,distances[a]) && valid;
+                // Slots 0 and 1 denote the pair centers, slot 2 the owner.
+                // An atom's own grid has a constant distance to its center.
+                for (int slot=0; slot<2; ++slot)
+                    valid=distance_jet(vector,owner[g]==a ? slot : 2,slot,distances[2*a+slot]) && valid;
                 partitions[a].constant(1.);
             }
             if (!valid) break;
             for (int a=0;a<na;++a) for (int b=0;b<a;++b) {
                 for (std::size_t i=0;i<delta.data.size();++i)
-                    delta.data[i]=distances[a].data[i]-distances[b].data[i];
+                    delta.data[i]=distances[2*a].data[i]-distances[2*b+1].data[i];
                 multiply(delta,separations[a*(a-1)/2+b],mu);
                 if (mu.data[0]>1.) mu.constant(1.);
                 else if (mu.data[0]<-1.) mu.constant(-1.);
@@ -287,10 +319,12 @@ PyObject* becke_derivatives(PyObject*,PyObject* args) {
                 }
                 for (double& v:mu.data) v*=-.5;
                 mu.data[0]+=.5;
-                multiply(partitions[a],mu,scratch);partitions[a].data.swap(scratch.data);
+                const int o=static_cast<int>(owner[g]);
+                const int axes[9]={3*a,3*a+1,3*a+2,3*b,3*b+1,3*b+2,3*o,3*o+1,3*o+2};
+                apply_switch(partitions[a],mu,axes);
                 for (double& v:mu.data) v=-v;
                 mu.data[0]+=1.;
-                multiply(partitions[b],mu,scratch);partitions[b].data.swap(scratch.data);
+                apply_switch(partitions[b],mu,axes);
             }
             total.constant(0.);
             for (const Jet& partition:partitions)
@@ -346,16 +380,26 @@ PyObject* geometry_density_response(PyObject*, PyObject* args) {
     auto* grad=static_cast<const double*>(PyArray_DATA(ag.p));auto* hess=static_cast<const double*>(PyArray_DATA(ah.p));
     auto* weighted=static_cast<const double*>(PyArray_DATA(d.p));auto* grad_dm=static_cast<const double*>(PyArray_DATA(dg.p));
     Py_BEGIN_ALLOW_THREADS
-    for (npy_intp g=0;g<ng;++g) for (npy_intp i=0;i<na;++i) {
-        if (owner[g]==atom[i]) continue;
-        const npy_intp offset=g*na+i;
-        for (int k=0;k<3;++k) {
-            double values[4];const double v=grad[k*stride+offset];
-            values[0]=2*v*weighted[offset];
-            for (int t=0;t<3;++t) values[t+1]=2*(hess[(t*3+k)*stride+offset]*weighted[offset]+grad_dm[t*stride+offset]*v);
-            for (int t=0;t<4;++t) {
-                out[((3*atom[i]+k)*4+t)*ng+g]-=values[t];
-                if (owner[g]>=0) out[((3*owner[g]+k)*4+t)*ng+g]+=values[t];
+    // Reduce contiguous AO runs locally before scattering to the two owners.
+    // Keep the grid index adjacent in the output, including for unsorted AOs.
+    for (npy_intp start=0,stop;start<na;start=stop) {
+        const auto center=atom[start];
+        stop=start+1;
+        while (stop<na && atom[stop]==center) ++stop;
+        for (npy_intp g=0;g<ng;++g) {
+            if (owner[g]==center) continue;
+            for (int k=0;k<3;++k) {
+                double values[4]={};
+                for (npy_intp i=g*na+start;i<g*na+stop;++i) {
+                    const double v=grad[k*stride+i];
+                    values[0]+=v*weighted[i];
+                    for (int t=0;t<3;++t)
+                        values[t+1]+=hess[(t*3+k)*stride+i]*weighted[i]+grad_dm[t*stride+i]*v;
+                }
+                for (int t=0;t<4;++t) {
+                    out[((3*center+k)*4+t)*ng+g]-=2*values[t];
+                    if (owner[g]>=0) out[((3*owner[g]+k)*4+t)*ng+g]+=2*values[t];
+                }
             }
         }
     }
@@ -389,6 +433,119 @@ PyObject* center_pair_contraction(PyObject*, PyObject* args) {
         const auto a=atom[i],b=owner[g];if (a==b) continue;
         const double value=v[g*na+i];out[a*natom+a]+=value;
         if (b>=0) { out[b*natom+b]+=value;out[a*natom+b]-=value;out[b*natom+a]-=value; }
+    }
+    Py_END_ALLOW_THREADS
+    return result;
+}
+
+// Input planes are the values and three gradients of occupied orbitals
+// and their changes. Keep the density and potential variations local.
+PyObject* occupied_xc_response(PyObject*, PyObject* args) {
+    PyObject *occ_obj, *delta_obj, *kernel_obj, *weights_obj;
+    if (!PyArg_ParseTuple(args, "OOOO", &occ_obj, &delta_obj, &kernel_obj, &weights_obj))
+        return nullptr;
+    Array occ(occ_obj, NPY_DOUBLE), delta(delta_obj, NPY_DOUBLE),
+          kernel(kernel_obj, NPY_DOUBLE), weights(weights_obj, NPY_DOUBLE);
+    if (!occ.p || !delta.p || !kernel.p || !weights.p) return nullptr;
+    if (PyArray_NDIM(occ.p) != 3 || PyArray_DIM(occ.p, 0) != 4 ||
+        PyArray_NDIM(delta.p) != 4 || PyArray_DIM(delta.p, 0) != 4 ||
+        PyArray_DIM(delta.p, 1) != PyArray_DIM(occ.p, 1) ||
+        PyArray_DIM(delta.p, 3) != PyArray_DIM(occ.p, 2) ||
+        PyArray_NDIM(kernel.p) != 3 || PyArray_DIM(kernel.p, 0) != 4 ||
+        PyArray_DIM(kernel.p, 1) != 4 || PyArray_DIM(kernel.p, 2) != PyArray_DIM(occ.p, 1) ||
+        PyArray_NDIM(weights.p) != 1 || PyArray_DIM(weights.p, 0) != PyArray_DIM(occ.p, 1)) {
+        PyErr_SetString(PyExc_ValueError, "Inconsistent occupied XC response dimensions.");
+        return nullptr;
+    }
+    const npy_intp ng = PyArray_DIM(occ.p, 1), no = PyArray_DIM(occ.p, 2),
+                   nb = PyArray_DIM(delta.p, 2), plane = ng * no, stride = plane * nb;
+    PyObject* result = PyArray_SimpleNew(4, PyArray_DIMS(delta.p), NPY_DOUBLE);
+    if (!result || !stride) return result;
+    auto* o = static_cast<const double*>(PyArray_DATA(occ.p));
+    auto* d = static_cast<const double*>(PyArray_DATA(delta.p));
+    auto* f = static_cast<const double*>(PyArray_DATA(kernel.p));
+    auto* w = static_cast<const double*>(PyArray_DATA(weights.p));
+    auto* out = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(result)));
+    Py_BEGIN_ALLOW_THREADS
+    for (npy_intp g = 0; g < ng; ++g) {
+        const double* a = o + g * no;
+        for (npy_intp b = 0; b < nb; ++b) {
+            const auto start = (g * nb + b) * no;
+            const double* x = d + start;
+            double dz[4] = {}, dv[4] = {};
+            for (npy_intp i = 0; i < no; ++i) {
+                dz[0] += a[i] * x[i];
+                for (int k = 1; k < 4; ++k)
+                    dz[k] += a[k * plane + i] * x[i] + a[i] * x[k * stride + i];
+            }
+            for (int k = 0; k < 4; ++k) {
+                for (int j = 0; j < 4; ++j)
+                    dv[k] += f[(4*k+j) * ng + g] * dz[j];
+                dv[k] *= 4 * w[g];
+            }
+            double* y = out + start;
+            for (npy_intp i = 0; i < no; ++i) {
+                double value = dv[0] * a[i];
+                for (int k = 1; k < 4; ++k) {
+                    value += dv[k] * a[k * plane + i];
+                    y[k * stride + i] = dv[k] * a[i];
+                }
+                y[i] = value;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return result;
+}
+
+// Build a VO sector directly in the layout used by the CPKS matrix product.
+// The first plane holds the value, the remaining three its Cartesian gradient.
+PyObject* orbital_xc_pairs(PyObject*, PyObject* args) {
+    PyObject *oo, *vv, *ff, *pp;
+    if (!PyArg_ParseTuple(args, "OOOO", &oo, &vv, &ff, &pp)) return nullptr;
+    Array occ(oo, NPY_DOUBLE), vir(vv, NPY_DOUBLE), kernel(ff, NPY_DOUBLE), pairs(pp, NPY_INTP);
+    if (!occ.p || !vir.p || !kernel.p || !pairs.p) return nullptr;
+    if (PyArray_NDIM(occ.p) != 3 || PyArray_DIM(occ.p, 0) != 4 ||
+        PyArray_NDIM(vir.p) != 3 || PyArray_DIM(vir.p, 0) != 4 ||
+        PyArray_DIM(vir.p, 1) != PyArray_DIM(occ.p, 1) ||
+        PyArray_NDIM(kernel.p) != 3 || PyArray_DIM(kernel.p, 0) != PyArray_DIM(occ.p, 1) ||
+        PyArray_DIM(kernel.p, 1) != 4 || PyArray_DIM(kernel.p, 2) != 4 ||
+        PyArray_NDIM(pairs.p) != 2 || PyArray_DIM(pairs.p, 0) != 2) {
+        PyErr_SetString(PyExc_ValueError, "Inconsistent orbital XC pair dimensions.");
+        return nullptr;
+    }
+    const npy_intp ng = PyArray_DIM(occ.p, 1), no = PyArray_DIM(occ.p, 2),
+                   nv = PyArray_DIM(vir.p, 2), count = PyArray_DIM(pairs.p, 1);
+    auto* idx = static_cast<const npy_intp*>(PyArray_DATA(pairs.p));
+    for (npy_intp t = 0; t < count; ++t) {
+        if (idx[t] < 0 || idx[t] >= nv || idx[count+t] < 0 || idx[count+t] >= no) {
+            PyErr_SetString(PyExc_ValueError, "Invalid VO pair index.");
+            return nullptr;
+        }
+    }
+    npy_intp shape[] = {2, ng, 4, count};
+    PyObject* result = PyArray_SimpleNew(4, shape, NPY_DOUBLE);
+    if (!result || !count || !ng) return result;
+    auto* o = static_cast<const double*>(PyArray_DATA(occ.p));
+    auto* v = static_cast<const double*>(PyArray_DATA(vir.p));
+    auto* f = static_cast<const double*>(PyArray_DATA(kernel.p));
+    auto* out = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(result)));
+    Py_BEGIN_ALLOW_THREADS
+    for (npy_intp g = 0; g < ng; ++g) {
+        const double* w = f + 16*g;
+        double* x = out + 4*g*count;
+        double* y = x + 4*ng*count;
+        for (npy_intp t = 0; t < count; ++t) {
+            const double* a = v + g*nv + idx[t];
+            const double* i = o + g*no + idx[count+t];
+            double z[4] = {a[0]*i[0]};
+            for (int k = 1; k < 4; ++k)
+                z[k] = a[k*ng*nv]*i[0] + a[0]*i[k*ng*no];
+            for (int k = 0; k < 4; ++k) {
+                x[k*count+t] = z[k];
+                y[k*count+t] = w[4*k]*z[0] + w[4*k+1]*z[1] + w[4*k+2]*z[2] + w[4*k+3]*z[3];
+            }
+        }
     }
     Py_END_ALLOW_THREADS
     return result;
@@ -435,7 +592,10 @@ PyObject* weighted_gradient(PyObject*, PyObject* args) {
     Py_DECREF(w);Py_DECREF(a);return result;
 }
 
-PyMethodDef methods[]={{"geometry_density_response",geometry_density_response,METH_VARARGS,"First density-variable geometry response."},{"center_pair_contraction",center_pair_contraction,METH_VARARGS,"Sparse AO/grid-center pair contraction."},{"weighted_gradient",weighted_gradient,METH_VARARGS,"Blocked Cartesian weighted AO contraction."},{"derivatives",derivatives,METH_VARARGS,
+PyMethodDef methods[]={
+    {"occupied_xc_response", occupied_xc_response, METH_VARARGS, "Batched occupied LDA/GGA kernel action."},
+    {"orbital_xc_pairs", orbital_xc_pairs, METH_VARARGS, "VO transition variables and their weighted XC action."},
+    {"geometry_density_response",geometry_density_response,METH_VARARGS,"First density-variable geometry response."},{"center_pair_contraction",center_pair_contraction,METH_VARARGS,"Sparse AO/grid-center pair contraction."},{"weighted_gradient",weighted_gradient,METH_VARARGS,"Blocked Cartesian weighted AO contraction."},{"derivatives",derivatives,METH_VARARGS,
     "Evaluate contracted Cartesian Gaussian derivatives through third order."},{"becke_derivatives",becke_derivatives,METH_VARARGS,"Value, first and second moving Becke weight derivatives."},
     {nullptr,nullptr,0,nullptr}};
 PyModuleDef module={PyModuleDef_HEAD_INIT,"_gaussian_grid",nullptr,-1,methods};

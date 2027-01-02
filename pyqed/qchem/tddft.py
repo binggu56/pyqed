@@ -11,14 +11,23 @@ from .dft.scf import ensure_grid_for_xc
 from .dft.xc import eval_fxc, hybrid_coeff, xc_type
 
 
-class Gradients:
+def _uses_hybrid_gradient(mf):
+    from ._libxc import B3LYP_NAMES, RANGE_PARAMETERS
+
+    xc = getattr(mf, 'xc', '').lower()
+    return xc in B3LYP_NAMES or xc in RANGE_PARAMETERS
+
+
+class _Gradients:
     """
     Analytic nuclear gradients for native ``pyqed.qchem.tddft`` excited states.
 
     Notes
     -----
-    The default differentiates native pure-LDA TDA/TDDFT energies analytically
-    with orbital adjoints, including moving-grid and third XC derivatives. See
+    Native pure-LDA TDA/TDDFT uses analytic orbital adjoints. B3LYP,
+    B3LYP5 and CAM-B3LYP use forward orbital response via
+    :mod:`pyqed.qchem.dft.hybrid_response`.
+    Both include moving-grid and third XC derivatives. See
     ``pyqed.qchem.tddft_grad`` for restrictions and the adaptation of Furche and
     Ahlrichs, JCP 117, 7433 (2002), doi:10.1063/1.1508368.
     ``backend='pyscf'`` is an explicit reference calculation, not the native
@@ -30,24 +39,14 @@ class Gradients:
             raise ValueError("Gradient backend must be 'native' or 'pyscf'.")
         self.base = td
         self.backend = backend
-        self._mirror_scf = None
-        self._mirror_td = None
-        self._native_gradients = None
-
-    def dump_flags(self):
-        return self
 
     def _build_mirror(self):
-        if self._mirror_td is not None:
-            return self._mirror_scf, self._mirror_td
-
         try:
             from pyscf import dft as pyscf_dft
             from pyscf import tdscf as pyscf_tdscf
         except Exception as exc:
             raise NotImplementedError(
-                "Analytic excited-state gradients for pyqed TDDFT currently require "
-                "a local PySCF installation."
+                "The PySCF reference gradient requires a local PySCF installation."
             ) from exc
 
         mol = self.base.mol
@@ -90,26 +89,23 @@ class Gradients:
         from .tddft_nac import _assign_roots, _response_overlap
         self._mirror_order, _ = _assign_roots(_response_overlap(self.base, td))
 
-        self._mirror_scf = mf
-        self._mirror_td = td
         return mf, td
 
     def run(self, state=1, atmlst=None):
+        if self.backend == 'native' and _uses_hybrid_gradient(self.base._scf):
+            from .dft.hybrid_response import gradient
+            from .excited_derivatives import _gradient_atoms
+            result = gradient(self.base, state, _gradient_atoms(self.base, state, atmlst))
+            if not np.all(np.isfinite(result)):
+                raise FloatingPointError('Nonfinite analytic excited-state derivative.')
+            return result
         if state == 0:
-            grad = self.base._scf.nuc_grad_method().run(atmlst=atmlst)
-            return np.asarray(grad, dtype=float)
-
-        if state < 0:
-            raise ValueError("state must be >= 0.")
+            return self.base._scf.grad(atmlst=atmlst)
 
         if self.backend == 'native':
-            if state > len(self.base.e):
-                raise ValueError('Requested excited state is outside the computed roots.')
-            if self._native_gradients is None:
-                from .tddft_grad import excited_state_gradients
-                self._native_gradients = excited_state_gradients(self.base)
-            grad = self._native_gradients[state]
-            return grad.copy() if atmlst is None else grad[list(atmlst)].copy()
+            from .tddft_grad import excited_state_gradients
+            grad = excited_state_gradients(self.base)[state]
+            return grad.copy() if atmlst is None else grad[atmlst]
 
         mf, td = self._build_mirror()
         if state > len(td.e):
@@ -119,7 +115,6 @@ class Gradients:
         grad = td.nuc_grad_method().kernel(state=int(self._mirror_order[state]), atmlst=atmlst)
         return np.asarray(grad, dtype=float)
 
-    kernel = run
 
 
 def _eig_hermitian(a, nstates=None):
@@ -131,6 +126,8 @@ def _eig_hermitian(a, nstates=None):
 
 
 def _ov_blocks(mf):
+    if mf.mo_energy is None or mf.mo_coeff is None or mf.mo_occ is None:
+        raise ValueError("Run SCF before constructing TDA/TDDFT.")
     mo_energy = np.asarray(mf.mo_energy)
     mo_coeff = np.asarray(mf.mo_coeff)
     mo_occ = np.asarray(mf.mo_occ)
@@ -232,11 +229,9 @@ def get_ab(mf):
 
     Notes
     -----
-    This initial native implementation supports:
-    - RHF references as TDHF (no XC kernel)
-    - RKS references with LDA-family kernels (`lda`, `svwn`, etc.)
-
-    GGA/global-hybrid and CAM-B3LYP kernels use the shared blocked response action.
+    Supports RHF (TDHF) and RKS with LDA, GGA, global hybrids including
+    B3LYP, and CAM-B3LYP. GGA and hybrid kernels use the same blocked
+    response action as the matrix-free solver.
     """
     if hasattr(mf, 'xc') and xc_type(mf.xc) == 'GGA':
         from types import SimpleNamespace
@@ -281,7 +276,7 @@ def get_ab(mf):
             b += kxc
         else:
             raise NotImplementedError(
-                f"Linear-response TDDFT currently supports only LDA-family kernels, got '{mf.xc}'."
+                f"Linear-response TDDFT does not support the {xctype} kernel for '{mf.xc}'."
             )
 
     return a, b
@@ -291,14 +286,15 @@ class TDA:
     """
     Restricted singlet TDA on top of RHF or native RKS references.
 
-    Nonadiabatic couplings are configured through :meth:`nac`.  The
-    attached evaluator uses native pure-LDA orbital adjoints and implements
-    an adaptation of the PWA equations of Zhang and Herbert,
+    Call :meth:`nac` after :meth:`run` for current-geometry couplings. The
+    attached evaluator uses pure-LDA orbital adjoints or B3LYP/B3LYP5/CAM-B3LYP
+    forward CPKS. It adapts the PWA equations of Zhang and Herbert,
     J. Chem. Phys. 142, 064109 (2015), doi:10.1063/1.4907376.  Analytic
     integral, grid, and orbital-response derivatives are obtained internally
     from the same electronic-structure calculation as the forces. Exact and
-    CD/RI ERIs are supported for real closed-shell isolated roots;
-    GGA/hybrids, solvent and embedding are unsupported. CD/RI response is
+    CD/RI ERIs are supported for real closed-shell isolated roots.
+    CAM-B3LYP supports exact or separately RI-fitted short-range exchange.
+    Other GGAs/hybrids, solvent and embedding are unsupported. CD/RI response is
     local to fixed pivots/rank; see ``eri_response``. Uniform translation
     is projected out; quadratic transition-density terms are omitted.
     Full quadratic response is unavailable in the molecular scanner.
@@ -308,19 +304,32 @@ class TDA:
     def __init__(self, mf):
         self._scf = mf
         self.mol = mf.mol
-        self.a = None
-        self.b = None
-        self.e = None
-        self.xy = None
-        self.nstates = None
         self.backend = 'pyqed'
-        self._nac_mode = 'analytic'
-        self._nac_approximation = 'pwa'
-        self._geometry_scanner = None
-
+        self._nac_method = 'pwa'
+        self._clear_solution()
         _, _, occidx, viridx, _, _ = _ov_blocks(mf)
         self.nocc = len(occidx)
         self.nvir = len(viridx)
+
+    def _clear_solution(self):
+        self.a = self.b = self.e = self.xy = self.nstates = None
+        self._next_energy = self._reference_key = None
+        self.solver_info = {}
+        self._derivative_cache = None
+        self._response_blocks = None
+        self._geometry_scanner = None
+
+    def _reference_state(self):
+        from .dft.rks import RKS
+        from .response import _electronic_key
+        mf = self._scf
+        if isinstance(mf, RKS):
+            mf._require_current_scf()
+            return _electronic_key(mf, extra=(getattr(mf, '_density_orbitals', None),))
+
+    def _require_reference(self):
+        if self._reference_key is not None and self._reference_key != self._reference_state():
+            raise ValueError("The SCF solution changed. Run TDA/TDDFT again before taking derivatives.")
 
     def get_ab(self):
         a, b = get_ab(self._scf)
@@ -355,67 +364,150 @@ class TDA:
             setattr(td.with_solvent, key, value)
         return td
 
-    def nuc_grad_method(self, backend="pyscf"):
-        return Gradients(self, backend=backend)
+    def grad(self, state=1, *, atmlst=None, method='analytic', backend='native', **options):
+        """Return the nuclear gradient of the total state energy.
 
-    def nuc_grad(self, backend='native'):
-        return Gradients(self, backend=backend)
+        Use the current TDA/TDDFT solution. State 1 is the first excited
+        state (default) and state 0 is the ground state. The result has
+        shape ``(natom, 3)`` in hartree/bohr, or one row per zero-based
+        atom in ``atmlst``, in the requested order. Full analytic excited-state
+        gradients share the default PWA response with :meth:`nac` and
+        reuse the ground gradient with ``mf.grad()`` on the same RKS reference. Set
+        ``td.nac_method = None`` to compute gradients alone.
+        Converge RKS again after changing molecular or grid inputs. Repeat
+        the TD solve after every new RKS solution.
+
+        The native analytic method uses orbital adjoints for pure LDA.
+        For a root-followed numerical check, ``method='finite_difference'``
+        accepts ``step`` (bohr), ``min_overlap`` and ``gap_tolerance`` (hartree).
+        ``backend='pyscf'`` selects an external excited-state reference.
+
+        For B3LYP, B3LYP5 and CAM-B3LYP, singlet TDA/TDDFT gradients adapt
+        Furche and Ahlrichs (JCP 117, 7433, doi:10.1063/1.1508368) using
+        forward CPKS and Libxc third derivatives. Verified Cartesian reflections
+        reduce the XC matrix on symmetric atom-centered grids. With two
+        Cholesky RI fits, the solver can build and factor CPKS in common
+        reflection sectors and return the solution in the input MO basis.
+        The dense solve covers broken symmetry and unsafe sector coupling.
+        CAM-B3LYP includes the
+        analytic short-range exchange derivative at fixed omega. With
+        short-range RI, the erfc metric and moving auxiliary basis enter
+        at fixed metric rank and screening mask (Weigend RI-K adaptation,
+        doi:10.1039/B204199P).
+        With molecular symmetry enabled, the two-fit CAM-B3LYP driver
+        checks grid and state symmetry before reusing nuclear directions.
+        Matching full-range and short-range bases share a derivative
+        shell pass. Each fit keeps its own metric and screening mask.
+        With cached spherical Cholesky fits, each atomic displacement
+        uses only moving auxiliary rows and AO pairs, retaining both
+        terms of the metric response. Large state-pair adjoints use
+        auxiliary panels to bound their packed weights to 768 MiB.
+        Requires isolated roots and a real closed-shell, full-rank gas-phase
+        reference. Hybrid response records ``directions``, ``max_cpks_residual``
+        and ``minimum_gap`` (hartree) in ``td.solver_info['derivatives']``.
+        The CPKS check scales each residual by max(1, RHS norm) and
+        requires at most 1e-9. Root isolation uses a 1e-7 hartree cutoff.
+        """
+        from .excited_derivatives import _gradient_atoms
+
+        if self.e is None or self.xy is None:
+            raise ValueError("Run TDA/TDDFT before requesting gradients.")
+        self._require_reference()
+        atoms = _gradient_atoms(self, state, atmlst)
+        if method == 'finite_difference':
+            if backend != 'native':
+                raise ValueError('Finite-difference forces use the native Hamiltonian only.')
+            from .excited_derivatives import _finite_difference_gradient
+            return _finite_difference_gradient(self, state, atoms, **options)
+        if method != 'analytic':
+            raise ValueError('method must be analytic or finite_difference.')
+        if options:
+            raise TypeError(f"Unexpected analytic gradient options: {', '.join(options)}")
+        if backend == 'native' and self.nac_method == 'pwa':
+            from .tddft_nac import _shared_gradient
+            gradient = _shared_gradient(self, state, atoms)
+            if gradient is not None:
+                return gradient
+        return _Gradients(self, backend=backend).run(state, None if atmlst is None else atoms)
 
     @property
     def response_method(self):
         return getattr(self, '_response_method', 'tddft' if isinstance(self, TDDFT) else 'tda')
 
-    def nac(self, approximation='pwa'):
-        """Configure derivative couplings and return ``self``.
+    @property
+    def nac_method(self):
+        """Couplings for nac() and new scanners: 'pwa', TDA 'overlap_fd', or None."""
+        return self._nac_method
 
-        ``'pwa'`` selects native analytic pure-LDA response (exact or CD/RI ERIs).
+    @nac_method.setter
+    def nac_method(self, method):
+        if isinstance(method, str):
+            method = method.lower()
+        if method == 'quadratic':
+            raise NotImplementedError("Molecular quadratic-response NACs are unavailable.")
+        if method == 'overlap_fd' and self.response_method != 'tda':
+            raise NotImplementedError("overlap_fd requires TDA. Use 'pwa' for full TDDFT.")
+        if method not in ('pwa', 'overlap_fd', None):
+            raise ValueError("nac_method must be 'pwa', 'overlap_fd', or None.")
+        self._nac_method = method
+        self._derivative_cache = None
+        self._geometry_scanner = None
+
+    def nac(self, *, nstates=None):
+        """Return derivative couplings for the solved states at this geometry.
+
+        The array has shape ``(nstates, nstates, 3*natom)`` in inverse bohr.
+        The optional count includes the ground state at index zero. By
+        default all solved roots are included. Analytic PWA shares a
+        response with :meth:`grad` for the current solution. Set ``td.nac_method`` to
+        ``'overlap_fd'`` for numerical TDA overlaps or ``None`` for zeros.
+        Repeat the TD solve if the underlying RKS solution changes.
+        A small gap amplifies numerical errors. Check convergence with
+        respect to the grid and SCF and TD tolerances, and align phases
+        before comparing couplings from different solutions.
+        Use ``td.evaluate(coords)`` for energies, gradients and couplings
+        together at another geometry.
+
+        ``'pwa'`` selects analytic LDA, B3LYP, B3LYP5 or CAM-B3LYP response for
+        isolated real restricted singlet roots (exact or CD/RI ERIs).
         It adapts Zhang--Herbert Eq. (33), JCP 142, 064109 (2015),
         doi:10.1063/1.4907376, omitting quadratic transition-density terms
         and projecting out uniform translation, not implementing full ETFs.
-        GGA/hybrids, solvent, and embedding are unsupported. CD/RI factor
+        Hybrids share the gradient's forward CPKS solve and include both
+        X/Y amplitudes and moving-grid derivatives. They use the same grid
+        reflection checks as :meth:`grad` for the XC matrix. CAM-B3LYP (Yanai,
+        Tew and Handy, doi:10.1016/j.cplett.2004.06.011) uses 19% short-
+        and 65% long-range exchange at fixed omega = 0.33 bohr^-1.
+        With ``eri='ri', options={'short_range_exchange': 'ri'}`` the
+        erfc fit is differentiated at fixed rank and screening mask,
+        including auxiliary motion (adapted RI-K, doi:10.1039/B204199P).
+        For symmetry-equivalent atoms the two-fit driver applies both
+        state signs and the Cartesian transformation to each coupling.
+        The shared RI response reconstructs equivalent auxiliary centers
+        with each fit's screening mask and retains both exchange permutations.
+        As in :meth:`grad`, cached spherical Cholesky fits contract
+        the moving AO pairs and auxiliary rows directly. Common reflection
+        sectors can serve CPKS and the neighboring-root check. For few
+        roots, transition fields and state-pair Fock projections reuse
+        the same occupied and virtual amplitude products in both fits.
+        Other GGAs/hybrids, solvent and embedding are unsupported. CD/RI factor
         response is local to fixed pivots/rank; see ``eri_response``.
-        Full quadratic response is not
-        implemented for molecular scanners and is rejected at setup. Use
-        ``'overlap_fd'`` for TDA determinant-overlap couplings or ``None`` to turn
-        couplings off.  Molecular geometry, orbitals, response amplitudes, and
-        their analytic derivatives are taken from this TDDFT calculation.
         """
-        if approximation is None or str(approximation).lower() == 'none':
-            self._nac_mode = 'none'
-        else:
-            approximation = str(approximation).lower()
-            if approximation == 'quadratic':
-                raise NotImplementedError(
-                    "Molecular quadratic-response NACs are unavailable; use nac('pwa')."
-                )
-            if approximation == 'overlap_fd':
-                if self.response_method != 'tda':
-                    raise NotImplementedError(
-                        "overlap_fd requires TDA; full X/Y TDDFT must use nac('pwa')."
-                    )
-                self._nac_mode = 'overlap_fd'
-            elif approximation == 'pwa':
-                self._nac_mode = 'analytic'
-                self._nac_approximation = approximation
-            else:
-                raise ValueError(
-                    "NAC approximation must be 'pwa', 'quadratic', "
-                    "'overlap_fd', or None."
-                )
-        self._geometry_scanner = None
-        return self
+        from .tddft_nac import nac
+        self._require_reference()
+        return nac(self, nstates=nstates)
 
     def _get_geometry_scanner(self):
         if self.e is None:
             raise ValueError("Run TDA/TDDFT before using it as a scanner.")
+        if any(getattr(obj, 'with_solvent', None) is not None
+               for obj in (self, self._scf)):
+            raise NotImplementedError(
+                'Molecular TDDFT scanners do not support PCM response/forces yet.'
+            )
         if self._geometry_scanner is None:
             from pyqed.namd.mf import _TDDFTScanner
 
-            if any(getattr(obj, 'with_solvent', None) is not None
-                   for obj in (self, self._scf)):
-                raise NotImplementedError(
-                    'Molecular TDDFT scanners do not support PCM response/forces yet.'
-                )
             if getattr(self._scf, 'mm_mol', None) is not None:
                 raise NotImplementedError('Pass fixed point charges through the molecular scanner.')
             grid = getattr(self._scf, 'grid', None)
@@ -426,9 +518,8 @@ class TDA:
                 nstates=self.nstates,
                 xc=getattr(self._scf, 'xc', None),
                 method=self.response_method,
-                nac_method=self._nac_mode,
-                nac_approximation=self._nac_approximation,
-                reference=self._scf,
+                nac_method='analytic' if self.nac_method == 'pwa' else self.nac_method or 'none',
+                reference_td=self,
                 point_charge_coords=getattr(self._scf, '_embedding_coords', None),
                 point_charges=getattr(self._scf, '_embedding_charges', None),
             )
@@ -455,8 +546,8 @@ class TDA:
         return self._get_geometry_scanner().point_data(coords)
 
     def validate_surface_hopping(self):
-        if self._nac_mode not in {"overlap_fd", "analytic"}:
-            raise ValueError("TDDFT surface hopping requires td.nac('pwa') or TDA td.nac('overlap_fd').")
+        if self.nac_method is None:
+            raise ValueError("Surface hopping requires td.nac_method = 'pwa' or TDA 'overlap_fd'.")
         self._get_geometry_scanner()
 
     def state_overlap(self, coords_ref, coords_other, ref_data=None, other_data=None):
@@ -512,6 +603,30 @@ class TDA:
         ints = self.mol.moment_integral(center=np.asarray(center, dtype=float))
         return self._contract_multipole(ints, hermi=True)
 
+    def kick_response(self, times, strength=1e-4, axis='x'):
+        """Return the induced electronic dipole (ntime, 3) in atomic units.
+
+        Spectral form of Kubo linear response (doi:10.1143/JPSJ.12.570)
+        for the real singlet roots computed by this TDA or TDDFT run.
+        Uses the same exp(-i strength mu_axis) kick as RTTDDFT, with
+        elapsed times since the kick. Only the computed roots contribute.
+        No broadening, permanent dipole or nonlinear terms are included.
+        """
+        from .rttdhf import _axis_to_index
+
+        times = np.asarray(times, dtype=float)
+        if times.ndim != 1 or not np.isfinite(times).all() or np.any(times < 0):
+            raise ValueError("Expected finite nonnegative elapsed times in one dimension.")
+        if not isinstance(axis, str) and axis not in (0, 1, 2):
+            raise ValueError("Expected a Cartesian kick axis.")
+        index = _axis_to_index(axis)
+        if np.ndim(strength) or not np.isrealobj(strength) or not np.isfinite(strength):
+            raise ValueError("Kick strength must be a finite real scalar.")
+        mu = self.transition_dipole()
+        # The two position matrix elements cancel the electronic charge signs.
+        weights = mu[:, index, None] * mu
+        return -2 * strength * (np.sin(np.outer(times, self.e)) @ weights)
+
     def transition_magnetic_dipole(self, center=None, convention='standard'):
         """
         Transition magnetic dipole moments.
@@ -528,28 +643,50 @@ class TDA:
         )
         return self._contract_multipole(ints, hermi=False)
 
+    def _run_for_derivatives(self, nstates):
+        """Solve the upper neighbour with the requested roots, outside the tracked set."""
+        if nstates >= self.nocc * self.nvir:
+            return self.run(nstates)
+        self.run(nstates + 1, tolerance=1e-10)
+        self._next_energy = self.e[-1]
+        self.e = self.e[:-1]
+        self.xy.pop()
+        self.nstates = nstates + 1
+        for key in ('response_residuals', 'residual_norms', 'projected_residual_norms'):
+            if key in self.solver_info:
+                self.solver_info[key] = self.solver_info[key][:-1]
+        return self
+
     def run(self, nstates=None, *, solver='davidson', tolerance=1e-9,
             iterations=200, space=None):
-        """Solve selected roots without building A/B (default: three roots).
+        """Solve selected roots without building full A/B (default: three roots).
 
         Uses blocked Casida response (1995, doi:10.1142/9789812830586_0005)
         and restarted Davidson (1975, doi:10.1016/0021-9991(75)90065-0).
         These are adaptations, not reproductions of reference software.
-        Real singlet pure LDA and TDHF only; CD/RI accuracy is inherited
+        Real singlet LDA/GGA, global hybrids, CAM-B3LYP and TDHF; CD/RI accuracy is inherited
         from the SCF integral representation. Full pure-LDA TDDFT uses the
         Hermitian squared-frequency equation and requires positive gaps and
         selected squared roots. This is not a complete stability analysis.
-        TDHF uses nonsymmetric Davidson, without an interior-root completeness
-        guarantee. Failures raise; no dense or external-solver fallback.
+        TDHF and full hybrid TDDFT use nonsymmetric Davidson, without an
+        interior-root completeness guarantee. For two CAM-B3LYP RI fits,
+        reuse bounded A+B and A-B blocks when the discrete grid and both
+        fits admit the same reflections. Stable sector Casida solutions seed
+        one global Davidson solve. Without sectors, bounded J/K matrices
+        can be shared with CPKS while XC stays matrix-free during Davidson.
+        Check roots with the unreduced action and use it
+        throughout if the reduction is unavailable or fails this check.
+        Solver failures raise without a dense or external-solver fallback.
         ``solver='dense'`` explicitly requests the reference implementation.
         ``get_ab()`` explicitly materializes matrices for diagnostics.
         """
+        self._clear_solution()
+        self._reference_key = self._reference_state()
         if solver == 'dense':
             return self._run_dense(nstates)
         if solver != 'davidson':
             raise ValueError("solver must be 'davidson' or 'dense'")
-        from pyqed.linalg import davidson, davidson_nonsymmetric
-        from .transition_response import TransitionResponse
+        from .transition_response import TransitionResponse, _orbital_block_action, _orbital_block_guess
         dim = self.nocc*self.nvir
         roots = min(3, dim) if nstates is None else nstates
         if isinstance(roots, bool) or int(roots) != roots or not 1 <= roots <= dim:
@@ -558,12 +695,57 @@ class TDA:
         self.a = self.b = None
         self._response_method = 'tddft' if isinstance(self, TDDFT) else 'tda'
         response = TransitionResponse(self)
-        full = self._response_method == 'tddft'
+        tda = self._response_method == 'tda'
+        direct = response.tda if tda else response.rpa
         controls = dict(tolerance=tolerance, iterations=iterations, space=space)
-        if full and response.exchange:
-            action = response.rpa
+        # Retain one more candidate for the derivative isolation check.
+        count = min(dim, roots + 1)
+        blocks = response._davidson_blocks(self._scf, count)
+        sectors = blocks is not None
+        if not sectors:
+            blocks = response._davidson_jk(self._scf)
+        if blocks is None:
+            return self._solve_davidson(roots, response.gap, direct, **controls,
+                                        casida=None if response.exchange else response.casida)
+
+        from .excited_orbital_response import _response_key
+        gap = response.gap.reshape(self.nocc, self.nvir).T
+        guess = _orbital_block_guess(gap, *blocks, count, tda=tda) if sectors else None
+        action = _orbital_block_action(gap, *blocks, tda=tda,
+                                       grid=None if sectors else response._grid_action)
+        solved = self._solve_davidson(roots, response.gap, action, guess=guess,
+                                      check=lambda v: response._check_roots(direct, v), **controls)
+        if solved is None:
+            del blocks, action, guess
+            self._solve_davidson(roots, response.gap, direct, **controls)
+            self.solver_info['response_blocks_rejected' if sectors else 'ri_response_rejected'] = True
+            return self
+        key = _response_key(self._scf, response.short_range)
+        self._response_blocks = (key, *blocks, guess)
+        if sectors:
+            self.solver_info['response_block_sizes'] = tuple(map(len, blocks[0].parts))
+        else:
+            self.solver_info['ri_response_bytes'] = sum(m.nbytes for m in blocks)
+        return self
+
+    def _solve_davidson(self, roots, gap, action, *, tolerance, iterations=200,
+                        space=None, casida=None, check=None, guess=None):
+        """Use the same root selection and residual checks for a derivative probe."""
+        from pyqed.linalg import davidson, davidson_nonsymmetric
+        from ._libxc import RANGE_PARAMETERS
+        full = self.response_method == 'tddft'
+        if guess is not None:
+            guess = guess[:, :roots]
+        elif (getattr(self._scf, 'xc', '').lower() in RANGE_PARAMETERS
+              and getattr(self.mol, 'eri_factors', None) is not None and np.all(gap > 0)):
+            # With no sector solves the lowest orbital gaps alone may all
+            # miss a low state. Add a trial spanning the other transitions.
+            guess = np.zeros((len(gap) * (2 if full else 1), 1))
+            guess[:len(gap), 0] = 1. / gap
+        controls = dict(tolerance=tolerance, iterations=iterations, space=space, guess=guess)
+        if full and casida is None:
             e, v, info = davidson_nonsymmetric(lambda x: action(x[:, None])[:, 0],
-                roots, diag=np.r_[response.gap, -response.gap], matmat=action,
+                roots, diag=np.r_[gap, -gap], matmat=action,
                 selection='positive_real', **controls)
             pivots = v[np.argmax(abs(v), axis=0), np.arange(v.shape[1])]
             v *= np.exp(-1j*np.angle(pivots))
@@ -572,24 +754,27 @@ class TDA:
             e, v = e.real, v.real
             x, y = np.split(v, 2)
         else:
-            if full and np.any(response.gap <= 0):
+            if full and np.any(gap <= 0):
                 raise ValueError('Casida response requires positive orbital gaps.')
-            action = response.casida if full else response.tda
-            diagonal = response.gap**2 if full else response.gap
-            e, v, info = davidson(lambda x: action(x[:, None])[:, 0], roots,
-                diag=diagonal, matmat=action, dtype=float, backend='compiled', **controls)
+            diagonal = gap**2 if full else gap
+            apply = casida if full else action
+            e, v, info = davidson(lambda x: apply(x[:, None])[:, 0], roots,
+                diag=diagonal, matmat=apply, dtype=float, backend='compiled', **controls)
             if full:
                 if np.any(e <= 0):
                     raise ValueError('Nonpositive squared TDDFT frequency: unstable reference.')
                 e = np.sqrt(e)
-                plus = np.sqrt(response.gap[:, None]/e)*v
-                minus = np.sqrt(e/response.gap[:, None])*v
+                plus = np.sqrt(gap[:, None]/e)*v
+                minus = np.sqrt(e/gap[:, None])*v
                 x, y = (plus+minus)/2, (plus-minus)/2
             else:
                 x, y = v, np.zeros_like(v)
-        residual = response.rpa(np.vstack((x, y))) - np.vstack((x, y))*e if full else response.tda(x)-x*e
-        residuals = np.linalg.norm(residual, axis=0)/np.maximum(1., np.linalg.norm(np.vstack((x, y)), axis=0))
-        if np.max(residuals) > max(10*tolerance, 1e-10):
+        vectors = np.vstack((x, y)) if full else x
+        residual = (action if check is None else check)(vectors) - vectors*e
+        residuals = np.linalg.norm(residual, axis=0)/np.maximum(1., np.linalg.norm(vectors, axis=0))
+        if check is not None and not np.all(residuals <= tolerance):
+            return None
+        if not np.all(residuals <= max(10*tolerance, 1e-10)):
             raise RuntimeError(f'TD response residual check failed: {residuals}')
         self.e = e
         self.xy = [(x[:, k].reshape(self.nocc, self.nvir), y[:, k].reshape(self.nocc, self.nvir)) for k in range(roots)]
@@ -616,12 +801,28 @@ class TDA:
 class TDDFT(TDA):
     """
     Restricted singlet linear-response TDDFT.
+
+    The adiabatic Casida equations (doi:10.1142/9789812830586_0005) use
+    the reference's semilocal Hessian and hybrid exchange in both blocks.
+    B3LYP and B3LYP5 use 20% full-range exchange (Stephens et al.,
+    doi:10.1021/j100096a001). CAM-B3LYP uses the fixed range separation
+    of Yanai, Tew and Handy (doi:10.1016/j.cplett.2004.06.011).
+    For symmetric double RI fits, sector Casida solutions can initialize
+    global harmonic Davidson (Morgan, doi:10.1016/0024-3795(91)90381-6).
+    Without those sectors, a pair of projected J/K matrices can be
+    shared with the hybrid CPKS and neighboring-root calculations when
+    both fit within 384 MiB. Davidson then applies XC on the grid.
+    The final residual uses the full grid and both complete RI fits.
+    This does not certify stability or the completeness of interior roots.
+    These adaptations omit frequency dependence and XC memory.
     """
 
     def run(self, nstates=None, using_tda=False, **kwargs):
         if using_tda:
+            self._clear_solution()
             # Keep the requested response method even on a TDDFT instance.
             tda = TDA(self._scf)
+            tda.nac_method = self.nac_method
             if hasattr(self, 'with_solvent'):
                 tda.with_solvent = self.with_solvent
             tda.run(nstates=nstates, **kwargs)

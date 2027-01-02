@@ -127,8 +127,10 @@ namespaces = false
 [tool.setuptools.package-data]
 "pyqed.qchem.mcscf" = ["schur_gpu.cu"]
 "pyqed" = ["*.hpp"]
+"pyqed.linalg" = ["*.hpp", "davidson_module.cpp", "nonsymmetric_module.cpp", "matrix_product.cpp"]
 "pyqed.qchem" = [
     "*.hpp",
+    "short_range_boys.h",
     "H2/*.in",
     "basis_set/gth-*.dat",
     "basis_set/*.gbs",

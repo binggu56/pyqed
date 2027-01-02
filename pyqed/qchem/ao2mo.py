@@ -13,10 +13,12 @@ except ImportError:
     _ao2mo = None
 
 
-def _compiled_blas_kernel(name):
+def _compiled_blas_kernel(name, *, warn=True):
     kernel = None if _ao2mo is None else getattr(_ao2mo, name, None)
     if _ao2mo is not None and getattr(_ao2mo, 'has_blas', False) and callable(kernel):
         return kernel
+    if not warn:
+        return None
     reason = ('extension could not be loaded' if _ao2mo is None else
               'build has no compiled BLAS support' if not getattr(_ao2mo, 'has_blas', False) else
               f'build is missing {name}')
@@ -84,13 +86,51 @@ def ao2mo_packed(eri_s8, mo_coeff, *, workers=None):
     if c.ndim != 2 or np.iscomplexobj(c) or np.iscomplexobj(source):
         raise ValueError('Expected real s8 integrals and real (nao,nmo) coefficients.')
     nao,nmo = c.shape
-    ap,mp = nao*(nao+1)//2,nmo*(nmo+1)//2
+    ap = nao*(nao+1)//2
     if nao < 1 or source.shape != (ap*(ap+1)//2,):
         raise ValueError('s8 integral shape is inconsistent with the coefficients.')
     if nmo == 0:
         return np.empty((0,)*4,dtype=np.float64)
     kernel = _compiled_blas_kernel('packed_half_transform')
     return _transform_pairs(source,c,kernel=kernel,workers=workers)
+
+
+def _transform_pair_rows(data, left, right, start, stop, kernel):
+    """Transform a block of symmetric AO matrices from s8, s4 or RI rows.
+
+    A missing right coefficient requests the real lower triangle. Otherwise
+    return rectangular pairs, contracting the narrower orbital space first.
+    """
+    nao, nl = left.shape
+    if data.ndim == 2:
+        # Slice before a possible contiguous copy in the compiled kernel.
+        data = data[start:stop]
+        start, stop = 0, len(data)
+    if kernel is not None:
+        if right is None:
+            return kernel(data, left, start, stop)
+        nr = right.shape[1]
+        if nl < nr:
+            return kernel(data, right, start, stop, left).reshape(stop-start, nr, nl).swapaxes(1, 2)
+        return kernel(data, left, start, stop, right).reshape(stop-start, nl, nr)
+    from .basis import _packed_pair_pair_indices, _pair_factors_to_full
+
+    if data.ndim == 1:
+        rows = np.arange(start, stop)[:, None]
+        data = data[_packed_pair_pair_indices(rows, np.arange(nao*(nao+1)//2))]
+    if data.ndim == 2:
+        matrices = _pair_factors_to_full(data, nao)
+    elif data.ndim == 3:
+        matrices = data[start:stop]
+    else:
+        i, j = np.tril_indices(nao)
+        matrices = data[i[start:stop], j[start:stop]]
+    if right is None:
+        i, j = np.tril_indices(nl)
+        return (left.T @ (matrices @ left))[:, i, j]
+    if nl < right.shape[1]:
+        return (left.conj().T @ matrices) @ right
+    return left.conj().T @ (matrices @ right)
 
 
 def _transform_pairs(source, c, *, kernel, workers, right=None):
@@ -101,32 +141,10 @@ def _transform_pairs(source, c, *, kernel, workers, right=None):
     source, c = np.ascontiguousarray(source, dtype=float), np.ascontiguousarray(
         c, dtype=float
     )
-    from .basis import _ao_pair_index_matrix, _packed_pair_pair_indices
-
-    ao_pairs = _ao_pair_index_matrix(nao)
-    ai, aj = np.tril_indices(nao)
-    mi, mj = np.tril_indices(nmo)
+    from .basis import _ao_pair_index_matrix
 
     def transform_rows(data, start, stop):
-        if kernel is not None:
-            return (
-                kernel(data, c, start, stop)
-                if right is None
-                else kernel(data, c, start, stop, right)
-            )
-        if data.ndim == 1:
-            rows = np.arange(start, stop)[:, None, None]
-            matrices = data[_packed_pair_pair_indices(rows, ao_pairs)]
-        elif data.ndim == 2:
-            matrices = data[start:stop, ao_pairs]
-        else:
-            matrices = data[ai[start:stop], aj[start:stop]]
-        transformed = c.T @ (matrices @ (c if right is None else right))
-        return (
-            transformed[:, mi, mj]
-            if right is None
-            else transformed.reshape(stop - start, mp)
-        )
+        return _transform_pair_rows(data, c, right, start, stop, kernel).reshape(stop-start, mp)
 
     count = (
         1

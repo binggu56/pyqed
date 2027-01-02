@@ -47,7 +47,8 @@ class TDDFTResponse:
             raise NotImplementedError('TDDFT adjoints require real closed-shell orbitals.')
         if len(td.e) > 1 and np.min(abs(np.diff(np.sort(td.e)))) < 1e-8:
             raise ValueError('Degenerate excited-state gradients require a subspace treatment.')
-        ground = mf.nuc_grad_method()
+        ground = mf._gradient_driver(shared=True)
+        include_ground = ground.cached is None
         ground._ensure_ao_grad()
         grid, coeff, eps, dm = mf.grid, mf.mo_coeff, mf.mo_energy, mf.dm
         phi, weights = np.asarray(grid.ao), np.asarray(grid.weights)
@@ -125,7 +126,7 @@ class TDDFTResponse:
             smbar[np.ix_(occ, vir)] = -ubar[np.ix_(occ, vir)]
             sensitivities.append([a, smbar, coeff@connection@coeff.T, phibar, weightbar, dl, dr, scale])
         z = orbital.solve(np.asarray(rhs))
-        pairs = [[(.5, dm, dm)]]
+        pairs = [[(.5, dm, dm)]] if include_ground else []
         for alpha, (a, smbar, ketbar, phibar, weightbar, dl, dr, scale) in enumerate(sensitivities):
             za = cv@z[alpha]@co.T
             a -= za
@@ -155,9 +156,10 @@ class TDDFTResponse:
         self.timings['grid_weights'] = perf_counter()-grid_started
         contraction_started = perf_counter()
         values = integral_gradients.copy()
-        hbars = np.array([dm]+[s[0] for s in sensitivities])
-        sbars = np.array([-ground.make_rdm1e()]+[coeff@s[1]@coeff.T for s in sensitivities])
-        kbars = np.array([np.zeros_like(dm)]+[s[2] for s in sensitivities])
+        hbars = np.array(([dm] if include_ground else []) + [s[0] for s in sensitivities])
+        sbars = np.array(([-ground.make_rdm1e()] if include_ground else [])
+                         + [coeff@s[1]@coeff.T for s in sensitivities])
+        kbars = np.array(([np.zeros_like(dm)] if include_ground else []) + [s[2] for s in sensitivities])
         for atom in range(mol.natom):
             dh = hcore(atom)
             for axis in range(3):
@@ -168,8 +170,8 @@ class TDDFTResponse:
         # Reduce AO-center and moving-grid contributions once per point block,
         # rather than constructing a full dphi for every nuclear coordinate.
         for section, p, weight in orbital.blocks():
-            phibars = np.array([2*(weight*potential[section])[:, None]*(p@dm)]
-                              +[s[3][section] for s in sensitivities])
+            ground_phi = [2*(weight*potential[section])[:, None]*(p@dm)] if include_ground else []
+            phibars = np.array(ground_phi + [s[3][section] for s in sensitivities])
             ao_force = np.einsum('ogp,xgp->opx', phibars, grid.ao_grad[:, section], optimize=True)
             for atom in range(mol.natom):
                 values[:, atom] -= ao_force[:, owners == atom].sum(axis=1)
@@ -180,19 +182,26 @@ class TDDFTResponse:
                     for axis in range(3):
                         values[obs, :, axis] += np.bincount(point_owners,
                             weights=point_force[obs, :, axis], minlength=mol.natom)
-                weightbars = np.array([rho[section]*exc[section]]+[s[4][section] for s in sensitivities])
+                ground_weights = [rho[section]*exc[section]] if include_ground else []
+                weightbars = np.array(ground_weights + [s[4][section] for s in sensitivities])
                 values += np.einsum('og,agx->oax', weightbars, dw[:, section], optimize=True)
         self.timings['primitive_contractions'] = perf_counter()-contraction_started
         self.gradients = np.empty((len(xy)+1, mol.natom, 3))
-        self.gradients[0] = values[0]+ground.nuclear()
-        self.gradients[1:] = values[1:len(xy)+1]+self.gradients[0]
+        if include_ground:
+            self.gradients[0] = values[0] + ground.nuclear()
+            values = values[1:]
+        else:
+            self.gradients[0] = ground.cached
+        self.gradients[1:] = values[:len(xy)] + self.gradients[0]
         self.couplings = None
         if with_nac:
             raw = np.zeros((len(xy)+1, len(xy)+1, mol.natom, 3))
             for alpha, (i, j, *_) in enumerate(observables[len(xy):], len(xy)):
-                raw[i, j], raw[j, i] = values[alpha+1], -values[alpha+1]
+                raw[i, j], raw[j, i] = values[alpha], -values[alpha]
             self.raw_couplings = raw
             self.couplings = (raw-raw.mean(axis=2, keepdims=True)).reshape(len(xy)+1, len(xy)+1, -1)
+        if include_ground:
+            ground.store(self.gradients[0])
         self.timings['explicit_derivatives'] = perf_counter()-explicit_started
         self.timings['total'] = perf_counter()-started
         self.success = True

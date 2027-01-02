@@ -137,7 +137,7 @@ def _evaluate_geometry(mf, mol_template, coords, trajectory, callback):
     step_mf.verbose = mf.verbose
     step_mf.run()
 
-    grad = step_mf.nuc_grad_method().run()
+    grad = step_mf.grad()
     record = {
         'coords': np.asarray(coords, dtype=float).copy(),
         'energy': float(step_mf.e_tot),

@@ -56,6 +56,94 @@ def _ao_atom_indices(mol):
     return owners
 
 
+def _independent_center_directions(owners, natom):
+    """Omit the most populated center using exact integral translation invariance."""
+    anchor = int(np.argmax(np.bincount(owners, minlength=natom)))
+    directions = [i for i in range(3*natom) if i//3 != anchor]
+    expand = np.zeros((3*natom, len(directions)))
+    for col, axis in enumerate(directions):
+        expand[axis, col] = 1.
+        expand[3*anchor + axis%3, col] = -1.
+    return directions, expand
+
+
+def _basis_image(owners, perm):
+    """Match functions within each atom in stable shell order."""
+    order = np.argsort(owners, kind='stable')
+    idx = np.empty_like(order)
+    idx[np.argsort(perm[owners], kind='stable')] = order
+    return idx
+
+
+def _cartesian_reflection(basis, owners, origin, perm, signs):
+    """Verify the centers, powers and contractions in a packed Cartesian basis."""
+    index = _basis_image(owners, perm)
+    if (not np.array_equal(owners[index], perm[owners])
+            or not np.allclose((basis[1]-origin)*signs, basis[1][index]-origin,
+                               atol=1e-12, rtol=0)
+            or any(not np.array_equal(x[index], x) for x in (basis[0], *basis[2:]))):
+        return None
+    return index
+
+
+def _center_reflections(mol):
+    """Iterate over the Cartesian sign operations that preserve the actual nuclei."""
+    from .symmetry import _matrix_signs
+
+    info = getattr(mol, 'symmetry_info', None)
+    if info is None or info.group.linear or info.group.continuous:
+        return
+    coords = mol.atom_coords() - info.origin
+    charges = np.asarray(mol.atom_charges())
+    for name, rot in zip(info.group.operation_names, info.group.operation_matrices):
+        try:
+            signs = np.array(_matrix_signs(rot))
+        except NotImplementedError:
+            continue
+        perm = info.atom_permutations[name]
+        if (np.array_equal(charges, charges[perm])
+                and np.allclose(coords * signs, coords[perm], atol=1e-12, rtol=0)):
+            yield perm, signs
+
+
+def _one_electron_pair_images(mol, basis, owners):
+    """Choose one packed pair per orbit for a full Cartesian gradient."""
+    from .basis import _ao_pair_indices, _packed_pair_pair_indices
+
+    p, q = _ao_pair_indices(len(owners))
+    source = np.arange(len(p))
+    op = np.full(len(p), -1)
+    images = []
+    for perm, xyz in _center_reflections(mol):
+        index = _cartesian_reflection(basis, owners, mol.symmetry_info.origin, perm, xyz)
+        if index is None:
+            continue
+        mapped = _packed_pair_pair_indices(index[p], index[q])
+        update = mapped < source
+        if np.any(update):
+            op[update] = len(images)
+            source[update] = mapped[update]
+            images.append((perm, xyz, np.prod(xyz ** basis[0], axis=1)))
+    if not images or not np.array_equal(source[source], source):
+        return None, None
+
+    def restore(out):
+        # Rotate the nuclear coordinate as well as both Cartesian AO indices.
+        g = out.reshape(mol.natom, 3, len(owners), len(owners))
+        step = max(1, (8 << 20)//(24*mol.natom))
+        for k, (perm, xyz, phase) in enumerate(images):
+            targets = np.flatnonzero(op == k)
+            for start in range(0, len(targets), step):
+                dst = targets[start:start+step]
+                src = source[dst]
+                i, j = p[dst], q[dst]
+                values = g[:, :, p[src], q[src]][perm]
+                values *= xyz[:, None] * (phase[i]*phase[j])
+                g[:, :, i, j] = g[:, :, j, i] = values
+
+    return op < 0, restore
+
+
 def _as_order(order):
     out = tuple(int(x) for x in order)
     if len(out) != 3 or any(x < 0 for x in out):
@@ -1001,6 +1089,12 @@ def _directional_one_electron_derivatives_cpp(
     shells, origins, exps, weights, nprim = _pack_signatures_for_numba(signatures)
     atom_ids = (np.full(len(basis), -1, dtype=int) if fixed_basis
                 else _atom_ids_for_basis(basis, coords))
+    support = restore = None
+    if (order == 1 and not fixed_basis and kernel in ('nuclear', 'hcore')
+            and getattr(mol, 'symmetry_info', None) is not None and len(direction) == 3*natm
+            and np.array_equal(direction.reshape(3*natm, -1), np.eye(3*natm))):
+        support, restore = _one_electron_pair_images(
+            mol, (shells, origins, exps, weights, nprim), atom_ids)
     workers = _builtin_worker_count(mol, len(basis))
     if density is not None:
         density = np.asarray(density,dtype=float)
@@ -1021,8 +1115,10 @@ def _directional_one_electron_derivatives_cpp(
         int(kernel_ids[kernel]),
         int(order),
         int(workers),
-        *(() if density is None else (np.ascontiguousarray(density),)),
+        density, support,
     )
+    if restore is not None:
+        restore(out)
     if density is not None:
         return np.asarray(out,dtype=float)
     return _transform_one(np.asarray(out, dtype=float), transform)
@@ -1418,13 +1514,16 @@ def _eri_center_coeff(atom, center_atom):
     return 1.0 if atom == center_atom else 0.0
 
 
-def iter_eri_first_derivative_columns(mol, *, max_memory_mb=256, block_size=32):
+def iter_eri_first_derivative_columns(mol, *, max_memory_mb=256, block_size=32,
+                                      omega=0., cartesian=False, atoms=None):
     """Yield ``(start, stop, derivatives)`` for packed AO-pair columns.
 
-    Each derivative block has shape ``(3*natom, stop-start, npair)``.
+    Each derivative block has shape ``(3*len(atoms), stop-start, npair)``.
     Reuses the exact compiled shell-column kernel, including spherical AO
     projection, without fitting or screening. The memory budget covers the
     returned block and kernel worker copies, not shell caches or caller data.
+    Positive omega selects erfc(omega*r)/r. Cartesian output skips spherical
+    projection. With atoms omitted the directions span all nuclear centers.
     No full pair-pair derivative array is constructed. Workers follow the
     molecule/central worker budget; the outer iterator is serial.
     """
@@ -1436,7 +1535,9 @@ def iter_eri_first_derivative_columns(mol, *, max_memory_mb=256, block_size=32):
         _integrals_cpp, "compute_eri_derivative_columns"
     ):
         raise ImportError("Rebuild the Gaussian extension for packed ERI derivatives.")
-    basis, transform = _basis_and_transform(mol)
+    basis, transform = mol._cart_basis() if cartesian else _basis_and_transform(mol)
+    if cartesian:
+        transform = None
     arrays = _pack_signatures_for_numba(tuple(_basis_signature(fn) for fn in basis))
     arrays = tuple(
         np.ascontiguousarray(a, dtype=dtype)
@@ -1451,14 +1552,20 @@ def iter_eri_first_derivative_columns(mol, *, max_memory_mb=256, block_size=32):
     nao = transform.shape[1]
     npair = nao * (nao + 1) // 2
     workers = _builtin_worker_count(mol, len(basis))
-    ncoord = 3 * mol.natom
+    atoms = list(range(mol.natom)) if atoms is None else list(atoms)
+    ncoord = 3 * len(atoms)
+    if not ncoord:
+        return
     capacity = int(max_memory_mb * 1024**2 // (8 * ncoord * npair * (workers + 1)))
     if capacity < 1:
         raise MemoryError(
             "ERI derivative memory budget cannot hold one packed column and worker copies."
         )
     block_size = min(block_size, capacity)
-    directions = np.eye(ncoord).reshape(-1, mol.natom, 3)
+    directions = np.zeros((len(atoms), 3, mol.natom, 3))
+    directions[np.arange(len(atoms)), :, atoms, :] = np.eye(3)
+    directions = directions.reshape(ncoord, mol.natom, 3)
+    controls = (None, True, 0, 0., False, 1, -1, None, omega) if omega else ()
     for start in range(0, npair, block_size):
         stop = min(start + block_size, npair)
         block = _integrals_cpp.compute_eri_derivative_columns(
@@ -1467,7 +1574,7 @@ def iter_eri_first_derivative_columns(mol, *, max_memory_mb=256, block_size=32):
             directions,
             transform,
             np.arange(start, stop, dtype=np.int64),
-            workers
+            workers, *controls
         )
         yield start, stop, block
         del block

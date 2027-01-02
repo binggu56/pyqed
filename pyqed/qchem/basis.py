@@ -10,6 +10,7 @@ from pyqed.parallel import resolve_workers
 
 import os
 import re
+import sys
 import math
 import ctypes
 import multiprocessing as mp
@@ -2335,31 +2336,10 @@ def _global_cartesian_to_spherical_transform(signatures):
 def _transform_pair_factors_to_spherical(pair_factors, primary_transform):
     pair_factors = np.asarray(pair_factors, dtype=np.float64)
     primary_transform = np.asarray(primary_transform, dtype=np.float64)
-    ncart, nsph = primary_transform.shape
-    cart_rows, cart_cols = np.tril_indices(ncart)
-    sph_rows, sph_cols = np.tril_indices(nsph)
-    if pair_factors.ndim != 2 or pair_factors.shape[1] != cart_rows.size:
+    ncart = primary_transform.shape[0]
+    if pair_factors.ndim != 2 or pair_factors.shape[1] != ncart*(ncart+1)//2:
         raise ValueError("Cartesian CD factors have an inconsistent pair shape.")
-
-    transformed_pairs = np.empty(
-        (pair_factors.shape[0], sph_rows.size), dtype=np.float64
-    )
-    bytes_per_factor = max(1, ncart * ncart * np.dtype(np.float64).itemsize)
-    block_size = max(1, min(pair_factors.shape[0], (32 << 20) // bytes_per_factor))
-    for start in range(0, pair_factors.shape[0], block_size):
-        stop = min(start + block_size, pair_factors.shape[0])
-        dense = np.zeros((stop - start, ncart, ncart), dtype=np.float64)
-        dense[:, cart_rows, cart_cols] = pair_factors[start:stop]
-        dense[:, cart_cols, cart_rows] = pair_factors[start:stop]
-        spherical = np.einsum(
-            "pa,xpq,qb->xab",
-            primary_transform,
-            dense,
-            primary_transform,
-            optimize=True,
-        )
-        transformed_pairs[start:stop] = spherical[:, sph_rows, sph_cols]
-    return np.ascontiguousarray(transformed_pairs)
+    return mo_pair_factors(pair_factors, primary_transform, packed=True).pair_factors
 
 
 def _matrix_free_spherical_cd_factors(
@@ -2611,17 +2591,55 @@ def _matrix_free_spherical_cd_factors(
     return factors, info
 
 
-def _ri_storage(shape, dtype=np.float64):
-    """Packed RI workspace, using anonymous local disk above 32 MiB."""
-    size = math.prod(shape) * np.dtype(dtype).itemsize
-    if size <= 32 * 2**20:
-        return np.empty(shape, dtype=dtype)
+def _ri_scratch_file():
     scratch = os.environ.get("PYQED_SCRATCH_DIR") or (
         "/private/tmp" if os.path.isdir("/private/tmp") else "/tmp")
     os.makedirs(scratch, exist_ok=True)
-    with tempfile.TemporaryFile(dir=scratch) as file:
+    return tempfile.TemporaryFile(dir=scratch)
+
+
+def _ri_storage(shape, dtype=np.float64, *, memory_mb=32):
+    """Use anonymous scratch above the in-memory threshold for this array."""
+    size = math.prod(shape) * np.dtype(dtype).itemsize
+    if size <= memory_mb * 2**20:
+        return np.empty(shape, dtype=dtype)
+    with _ri_scratch_file() as file:
         file.truncate(size)
         return np.memmap(file, mode="r+", dtype=dtype, shape=shape)
+
+
+def _ri_panel_storage(shape, memory_mb):
+    """Return an array or a scratch file to map once all panels are written."""
+    if hasattr(os, "pwrite") and math.prod(shape)*8 > memory_mb * 2**20:
+        return None, _ri_scratch_file()
+    return _ri_storage(shape, memory_mb=memory_mb), None
+
+
+def _write_ri_panel(file, panel, start, npair):
+    """Write each contiguous row before mapping, avoiding sparse mmap faults."""
+    fd = file.fileno()
+    offset = start * panel.itemsize
+    stride = npair * panel.itemsize
+    for row in panel:
+        data = memoryview(row).cast("B")
+        while data:
+            n = os.pwrite(fd, data, offset)
+            if n == 0:
+                raise OSError("Short write to RI scratch file")
+            offset += n
+            data = data[n:]
+        offset += stride - row.nbytes
+
+
+def _project_ri_metric(metric, transform):
+    """Apply the shell-local Cartesian-to-spherical map on both metric axes."""
+    if transform is None:
+        return metric
+    if transform.shape[0] < 128:
+        return transform.T @ metric @ transform
+    from scipy.sparse import csr_matrix
+    rows = csr_matrix(transform.T)
+    return (rows @ (rows @ metric).T).T
 
 
 def _transform_ri_tensors_to_spherical(metric, j3_pair, primary_transform, aux_transform):
@@ -2631,38 +2649,18 @@ def _transform_ri_tensors_to_spherical(metric, j3_pair, primary_transform, aux_t
     aux_transform = np.asarray(aux_transform, dtype=np.float64)
     naux_cart = aux_transform.shape[0]
     nao_cart, nao_sph = primary_transform.shape
-    cart_rows, cart_cols = np.tril_indices(nao_cart)
-    sph_rows, sph_cols = np.tril_indices(nao_sph)
+    nsph_pairs = nao_sph*(nao_sph+1)//2
     if metric.shape != (naux_cart, naux_cart):
         raise ValueError("Cartesian RI metric shape is inconsistent with the auxiliary transform.")
-    if j3_pair.shape != (naux_cart, cart_rows.size):
+    if j3_pair.shape != (naux_cart, nao_cart*(nao_cart+1)//2):
         raise ValueError("Cartesian RI three-center tensor has an inconsistent pair shape.")
 
-    bytes_per_aux = max(1, nao_cart * nao_cart * np.dtype(np.float64).itemsize)
-    block_size = max(1, min(naux_cart, (32 << 20) // bytes_per_aux))
-    primary_spherical = _ri_storage((naux_cart, sph_rows.size))
-    for start in range(0, naux_cart, block_size):
-        stop = min(start + block_size, naux_cart)
-        dense = np.zeros((stop - start, nao_cart, nao_cart), dtype=np.float64)
-        dense[:, cart_rows, cart_cols] = j3_pair[start:stop]
-        dense[:, cart_cols, cart_rows] = j3_pair[start:stop]
-        transformed = np.einsum(
-            "pa,xpq,qb->xab",
-            primary_transform,
-            dense,
-            primary_transform,
-            optimize=True,
-        )
-        primary_spherical[start:stop] = transformed[:, sph_rows, sph_cols]
-
-    metric_spherical = np.linalg.multi_dot(
-        (aux_transform.T, metric, aux_transform)
-    )
-    del dense, transformed
-    j3_spherical = _ri_storage((aux_transform.shape[1], sph_rows.size))
+    primary_spherical = mo_pair_factors(j3_pair, primary_transform, packed=True).pair_factors
+    metric_spherical = _project_ri_metric(metric, aux_transform)
+    j3_spherical = _ri_storage((aux_transform.shape[1], nsph_pairs))
     pair_block = max(1, (16 << 20)//max(8*naux_cart, 1))
-    for start in range(0, sph_rows.size, pair_block):
-        stop = min(start+pair_block, sph_rows.size)
+    for start in range(0, nsph_pairs, pair_block):
+        stop = min(start+pair_block, nsph_pairs)
         j3_spherical[:, start:stop] = aux_transform.T @ primary_spherical[:, start:stop]
     return (
         np.ascontiguousarray(metric_spherical, dtype=np.float64),
@@ -3180,10 +3178,12 @@ def _compute_native_ri_pair_tensors_cpp(
         np.ascontiguousarray(aux_transform, dtype=np.float64),
     )
     workers = resolve_workers(workers)
-    factors = factor_info = operator = None
+    factors = factor_info = operator = projected_metric = None
+    scratch = result = None
     whitening_seconds = block_seconds = 0.0
     blocks = peak_pairs = 0
     if factor_options is not None:
+        build_data = factor_options.get("build_data")
         nprimary = len(signatures) if primary_transform is None else primary_transform.shape[1]
         naux = len(aux_signatures) if aux_transform is None else aux_transform.shape[1]
         npair = nprimary*(nprimary+1)//2
@@ -3192,16 +3192,25 @@ def _compute_native_ri_pair_tensors_cpp(
 
         def consume(array, start, stop):
             nonlocal factors, factor_info, operator, whitening_seconds, block_seconds, blocks, peak_pairs
+            nonlocal projected_metric, scratch
             begin = time.perf_counter()
             if start is None:
-                metric = array if aux_transform is None else aux_transform.T @ array @ aux_transform
+                projected_metric = _project_ri_metric(array, aux_transform)
                 operator, factor_info = _ri_metric_operator(
-                    metric, factor_options.get("tol", 1e-10), factor_options.get("solver", "auto"))
-                factors = _ri_storage((factor_info["metric_rank"], npair))
+                    projected_metric, factor_options.get("tol", 1e-10), factor_options.get("solver", "auto"))
+                if (build_data is not None and factor_info["metric_solver"] == "cholesky"
+                        and operator.nbytes + pair_bounds.nbytes + 8*len(array) <= 32 << 20):
+                    build_data.update(root=operator, norms=np.sqrt(abs(np.diag(array))))
+                shape = (factor_info["metric_rank"], npair)
+                memory_mb = factor_options.get("memory_mb", 32)
+                factors, scratch = _ri_panel_storage(shape, memory_mb)
                 factor_info["block_size"] = block_size
             else:
-                _whiten_ri_block(operator, array, factor_info["metric_solver"],
-                                 out=factors[:, start:stop], workers=workers)
+                out = None if scratch is not None else factors[:, start:stop]
+                panel = _whiten_ri_block(operator, array, factor_info["metric_solver"],
+                                         out=out, workers=workers)
+                if scratch is not None:
+                    _write_ri_panel(scratch, panel, start, npair)
                 blocks += 1
                 peak_pairs = max(peak_pairs, stop-start)
                 block_seconds += time.perf_counter()-begin
@@ -3238,10 +3247,18 @@ def _compute_native_ri_pair_tensors_cpp(
         if omega or factor_options is not None or pair_support is not None:
             raise
         return None
-    if primary_transform is not None:
-        metric = aux_transform.T @ metric @ aux_transform
+    finally:
+        if scratch is not None:
+            with scratch:
+                if result is not None:
+                    factors = np.memmap(scratch, mode="r+", dtype=np.float64,
+                                        shape=(factor_info["metric_rank"], npair))
+    if projected_metric is not None:
+        metric = projected_metric
+    elif primary_transform is not None:
+        metric = _project_ri_metric(metric, aux_transform)
     ntask = len(_contiguous_shell_blocks_from_signatures(signatures)) if shell_blocked else len(signatures)
-    _NATIVE_RI_LAST_KERNEL_INFO = {
+    kernel_info = {
         "tensor_kernel": "cpp-shell-block-vrr-hrr" if shell_blocked else "cpp-ao-loop-packed",
         "parallel_mode": "threads" if workers > 1 else "serial",
         "workers": int(workers),
@@ -3253,9 +3270,12 @@ def _compute_native_ri_pair_tensors_cpp(
     }
     if factor_options is not None:
         j3_pair = factors
-        _NATIVE_RI_LAST_KERNEL_INFO.update(
+        kernel_info.update(
             streamed=True, factor_info=factor_info, whitening_seconds=whitening_seconds,
             block_count=blocks, peak_block_pairs=peak_pairs, whitening_workers=int(workers))
+        if build_data is not None:
+            build_data["kernel_info"] = kernel_info
+    _NATIVE_RI_LAST_KERNEL_INFO = kernel_info
     return (
         np.asarray(metric, dtype=np.float64),
         np.asarray(j3_pair, dtype=np.float64),
@@ -4120,7 +4140,8 @@ def _ri_metric_operator(metric, tol, solver):
     if not np.any(keep):
         raise ValueError("Auxiliary Coulomb metric has no eigenvalues above ri_metric_tol.")
     return evecs[:, keep].T / np.sqrt(evals[keep])[:, None], {
-        "metric_solver": "eigh", "metric_rank": int(np.count_nonzero(keep))}
+        "metric_solver": "eigh", "metric_rank": int(np.count_nonzero(keep)),
+        "metric_min_eig": float(evals[0]), "metric_max_eig": float(evals[-1])}
 
 
 def _whiten_ri_block(operator, block, solver, *, out=None, workers=None):
@@ -4146,16 +4167,14 @@ def _whiten_ri_block(operator, block, solver, *, out=None, workers=None):
 
 
 def _metric_factorize_ri(
-    metric, j3_pair, tol=1e-10, solver="auto", block_size=None, disk_backed=False, workers=None
+    metric, j3_pair, tol=1e-10, solver="auto", block_size=None, disk_backed=False, workers=None,
+    *, memory_mb=32,
 ):
     """Whiten packed three-center factors in bounded pair blocks.
 
     Disk-backed output preserves the same RI metric and rank selection; it
     changes storage only. Temporary files are released with the arrays.
     """
-    def allocate(shape):
-        return _ri_storage(shape) if disk_backed else np.empty(shape, dtype=np.float64)
-
     metric = np.asarray(metric, dtype=np.float64)
     j3_pair = np.asarray(j3_pair, dtype=np.float64)
     naux, npair = j3_pair.shape
@@ -4165,12 +4184,22 @@ def _metric_factorize_ri(
         block_size = max(1, int(block_size))
 
     operator, info = _ri_metric_operator(metric, tol, solver)
-    factors = allocate((info["metric_rank"], npair))
-    for start in range(0, npair, block_size):
-        stop = min(start + block_size, npair)
-        block = np.array(j3_pair[:, start:stop], order="C", copy=True)
-        _whiten_ri_block(operator, block, info["metric_solver"],
-                         out=factors[:, start:stop], workers=workers)
+    shape = (info["metric_rank"], npair)
+    factors, scratch = _ri_panel_storage(shape, memory_mb if disk_backed else math.inf)
+    try:
+        for start in range(0, npair, block_size):
+            stop = min(start + block_size, npair)
+            block = np.array(j3_pair[:, start:stop], order="C", copy=True)
+            out = None if scratch is not None else factors[:, start:stop]
+            panel = _whiten_ri_block(operator, block, info["metric_solver"], out=out, workers=workers)
+            if scratch is not None:
+                _write_ri_panel(scratch, panel, start, npair)
+                del panel
+        if scratch is not None:
+            factors = np.memmap(scratch, mode="r+", dtype=np.float64, shape=shape)
+    finally:
+        if scratch is not None:
+            scratch.close()
     return factors, {**info, "block_size": int(block_size)}
 
 
@@ -4479,8 +4508,13 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
     ri_timings["auxbasis_setup"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     workers = _builtin_ri_worker_count(mol, len(basis_cart), len(aux_signatures))
-    pair_bounds = (_compute_pair_bounds(signatures, workers=workers) if ri_screen_tol > 0.0
-                   else np.zeros((len(signatures), len(signatures))))
+    # The primary Schwarz bounds are independent of the auxiliary interaction.
+    full = getattr(mol, '_ri_metric_data', {}).get(False)
+    if omega and full and full['primary'] == signatures and full['bounds'] is not None:
+        pair_bounds = full['bounds']
+    else:
+        pair_bounds = (_compute_pair_bounds(signatures, workers=workers) if ri_screen_tol > 0.0
+                       else np.zeros((len(signatures), len(signatures))))
     ri_timings["pair_bounds"] = time.perf_counter() - t0
 
     legacy_cache_key = _native_ri_cache_key(
@@ -4511,6 +4545,7 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
     tensors = None
     tensor_builder = None
     spherical_output = False
+    build_data = {}
     t0 = time.perf_counter()
     if tensor_backend in {"auto", "cpp"}:
         try:
@@ -4522,6 +4557,7 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
                 primary_transform if spherical else None,
                 aux_transform if spherical else None,
                 factor_options={"tol": tol, "solver": metric_solver,
+                                "build_data": build_data,
                                 "block_size": getattr(mol, "builtin_ri_block_size", None)},
                 workers=workers, omega=omega,
             )
@@ -4589,16 +4625,12 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
         )
         ri_timings["spherical_transform"] = time.perf_counter() - t0
         tensor_builder = f"{tensor_builder}-spherical-pair-blocked"
-    kernel_info = dict(_NATIVE_RI_LAST_KERNEL_INFO or {})
-    evals = np.linalg.eigvalsh(metric)
-    keep = evals > tol
-    if not np.any(keep):
-        raise ValueError(
-            f"Auxiliary Coulomb metric for {auxbasis!r} has no eigenvalues above ri_metric_tol={tol:g}."
-        )
-
+    # Never infer whether this fit was whitened from a previous kernel call.
+    kernel_info = build_data.pop("kernel_info", {})
+    if effective_tensor_backend == "cython":
+        kernel_info = dict(_NATIVE_RI_LAST_KERNEL_INFO or {})
     t0 = time.perf_counter()
-    if kernel_info.get("streamed"):
+    if effective_tensor_backend == "cpp" and kernel_info.get("streamed"):
         factors_pair, factor_info = j3_pair, kernel_info["factor_info"]
         ri_timings["metric_factorize"] = kernel_info["whitening_seconds"]
         ri_timings["tensor_build"] -= ri_timings["metric_factorize"]
@@ -4610,6 +4642,17 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
         )
         ri_timings["metric_factorize"] = time.perf_counter() - t0
     del j3_pair
+    # A diagonal element is a Rayleigh quotient. Only the ambiguous case
+    # needs an eigensolve to check the threshold after a successful Cholesky.
+    if factor_info["metric_solver"] == "cholesky" and not np.max(metric.diagonal()) > tol:
+        start = time.perf_counter()
+        evals = np.linalg.eigvalsh(metric)
+        ri_timings["metric_factorize"] += time.perf_counter() - start
+        if not evals[-1] > tol:
+            raise ValueError(
+                f"Auxiliary Coulomb metric for {auxbasis!r} has no eigenvalues above ri_metric_tol={tol:g}."
+            )
+        factor_info.update(metric_min_eig=float(evals[0]), metric_max_eig=float(evals[-1]))
     factors = PackedRIFactors(factors_pair, primary_nao) if storage == "packed" else _pair_factors_to_full(factors_pair, primary_nao)
     info = {
         "auxbasis": auxbasis,
@@ -4617,8 +4660,8 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
         "purpose": purpose,
         "naux": len(aux_signatures),
         "metric_rank": int(factor_info["metric_rank"]),
-        "metric_min_eig": float(np.min(evals)),
-        "metric_max_eig": float(np.max(evals)),
+        "metric_min_eig": factor_info.get("metric_min_eig"),
+        "metric_max_eig": factor_info.get("metric_max_eig"),
         "metric_solver": factor_info["metric_solver"],
         "block_size": factor_info["block_size"],
         "workers": int(workers),
@@ -4645,6 +4688,12 @@ def _build_native_ri_factors(mol, atoms, atcoords, basis_cart, *, omega=0.):
     t0 = time.perf_counter()
     _write_native_ri_factor_cache(mol, cache_key, factors_pair, info)
     info["timings"]["cache_write"] = float(time.perf_counter() - t0)
+    if "root" in build_data and effective_tensor_backend == "cpp":
+        # Keep at most one small Cholesky root per range on this molecule.
+        # Exclude numerical arrays from build metadata and the on-disk cache.
+        build_data.update(key=cache_key, primary=signatures, auxiliary=tuple(aux_signatures),
+                          bounds=pair_bounds if ri_screen_tol > 0. else None)
+        mol._ri_metric_data = {**getattr(mol, '_ri_metric_data', {}), bool(omega): build_data}
     return factors, info
 
 
@@ -4767,32 +4816,33 @@ def _pair_factors_to_full(pair_factors, nao):
     return full
 
 
-def _factor_exchange(factors, dm, block_size=None):
-    """Contract symmetric real auxiliary factors in bounded real BLAS blocks."""
+def _factor_exchange(factors, dm, block_size=None, *, right_factors=None):
+    """Contract symmetric real AO factors on either side of a general density."""
+    if right_factors is None:
+        right_factors = factors
     nao = dm.shape[0]
     if block_size is None:
         block_size = max(1, (16 * 1024 * 1024) // max(1, nao * nao * factors.dtype.itemsize))
     else:
         block_size = max(1, int(block_size))
-    result = np.zeros((nao, nao), dtype=np.result_type(factors, dm))
+    result = np.zeros((nao, nao), dtype=np.result_type(factors, right_factors, dm))
     components = [(np.ascontiguousarray(dm.real), 1)]
     if np.iscomplexobj(dm):
         components.append((np.ascontiguousarray(dm.imag), 1j))
     capacity = min(block_size, len(factors))
-    work = np.empty((nao * capacity, nao), dtype=np.result_type(factors, dm.real))
+    work = np.empty((nao * capacity, nao), dtype=np.result_type(factors, right_factors, dm.real))
     product = np.empty((nao, nao), dtype=work.dtype)
     for start in range(0, len(factors), block_size):
         block = factors[start:start + block_size]
         naux = len(block)
-        # (i,P,j) @ (j,k), then (i,Pk) @ (Pk,j): two large GEMMs.
-        # The first output already has the layout needed by the second;
-        # reuse its buffer for the real and imaginary density components.
-        left = block.transpose(1, 0, 2).reshape(nao * naux, nao)
-        right = block.reshape(naux * nao, nao)
+        # Symmetry of each left AO pair lets us sum over (P,j) with a
+        # transpose view, without rearranging a whole panel to (i,P,j).
+        left = block.reshape(nao * naux, nao).T
+        right = right_factors[start:start + naux]
         intermediate = work[:nao * naux]
         for density, weight in components:
-            np.matmul(left, density, out=intermediate)
-            np.matmul(intermediate.reshape(nao, naux * nao), right, out=product)
+            np.matmul(density, right, out=intermediate.reshape(naux, nao, nao))
+            np.matmul(left, intermediate, out=product)
             result += weight * product
     return result
 
@@ -4814,14 +4864,40 @@ def _pair_factor_blocks_to_vk(pair_factors, dm, nao, block_size=None):
     return vk
 
 
-def _ri_occ_block_size(nao, nocc, naux=None, target_bytes=16 * 1024 * 1024):
+def _ri_occ_block_size(nao, nocc, naux=None, target_bytes=4 * 1024 * 1024):
     bytes_per_factor = max(1, int(nao) * int(nao) * 8)
     bytes_per_bc = max(1, int(nao) * int(nocc) * 8)
     bytes_per_aux = bytes_per_factor + bytes_per_bc
     block_size = max(1, int(target_bytes) // bytes_per_aux)
     if naux is not None:
-        block_size = min(block_size, int(naux))
+        block_size = min(block_size, max(1, int(naux)))
     return block_size
+
+
+def _ri_auxiliary_count(pairs, nao, workers):
+    # Amortize launching a task over at least 2 MiB of packed input. Bound
+    # private J, K, packed J and the compiled 2 MiB transform per worker.
+    private = (2 << 20) + 8 * (2*nao*nao + pairs.shape[1])
+    return max(1, min(workers, pairs.nbytes // (2 << 20), (96 << 20) // private))
+
+
+def _occupied_auxiliary_jk(pairs, weighted, count):
+    """Reduce independent GIL-free BLAS panels in auxiliary order."""
+    blas = _ri_blas.__pyx_capi__
+    kernel = _integrals_cpp.contract_jk_ri_occupied
+
+    def contract(block):
+        return kernel(block, weighted, 1, blas['dgemm'], blas['dsyrk'])
+
+    if count == 1:
+        return contract(pairs)
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        parts = pool.map(contract, np.array_split(pairs, count))
+        j, k = next(parts)
+        for dj, dk in parts:
+            j += dj
+            k += dk
+    return j, k
 
 
 def _contract_jk_ri_occ_packed(pair_factors, mo_coeff, mo_occ, nao, block_size=None, workers=None):
@@ -4851,42 +4927,65 @@ def _contract_jk_ri_occ_packed(pair_factors, mo_coeff, mo_occ, nao, block_size=N
 
     c_occ = np.ascontiguousarray(mo_coeff[:, occ_idx], dtype=np.float64)
     occ = mo_occ[occ_idx]
-    if (block_size is None and nao >= 256 and np.all(occ >= 0)
+    # On small macOS systems a single Accelerate panel avoids both the
+    # expanded NumPy blocks and thread-team setup on each SCF iteration.
+    small_panel = sys.platform == "darwin" and 32 <= nao < 128 and len(pair_factors) >= nao
+    # The shared AO-row kernel has at most ceil(nao/128) tasks. Partition
+    # over auxiliaries when several complete transforms fit in one panel.
+    auxiliary = (sys.platform == "linux" and workers > 1 and nao >= 64 and len(pair_factors) >= nao
+                 and 2*nao*(nao + len(occ))*8 <= (2 << 20) and pair_factors.flags.c_contiguous)
+    use_shared_panels = small_panel or auxiliary or nao >= 256 or (
+        sys.platform == "darwin" and workers == 1 and nao >= 128
+        and len(pair_factors) >= nao
+    )
+    if (block_size is None and use_shared_panels and np.all(occ >= 0)
             and _integrals_cpp is not None
             and hasattr(_integrals_cpp, 'contract_jk_ri_occupied')):
         weighted = np.ascontiguousarray(c_occ*np.sqrt(occ)[None, :])
+        if sys.platform == "darwin":
+            return _integrals_cpp.contract_jk_ri_occupied(pair_factors, weighted, 1 if small_panel else workers)
+        if auxiliary:
+            return _occupied_auxiliary_jk(pair_factors, weighted,
+                                          _ri_auxiliary_count(pair_factors, nao, workers))
         return _integrals_cpp.contract_jk_ri_occupied(
             pair_factors, weighted, workers, _ri_blas.__pyx_capi__['dgemm'],
             _ri_blas.__pyx_capi__['dsyrk'])
-    c_weighted = np.ascontiguousarray(c_occ * occ[None, :], dtype=np.float64)
-    nocc = c_occ.shape[1]
+    return _contract_jk_ri_occ_blocks(pair_factors, c_occ, occ, block_size)
+
+
+def _contract_jk_ri_occ_blocks(source, c_occ, occ, block_size):
+    """Accumulate J in the input layout and K from one occupied panel at a time."""
+    nao, nocc = c_occ.shape
+    packed = source.ndim == 2
     if block_size is None:
-        block_size = _ri_occ_block_size(nao, nocc, pair_factors.shape[0])
+        block_size = _ri_occ_block_size(nao, nocc, len(source))
     else:
         block_size = max(1, int(block_size))
-
-    j_pairs = np.zeros(pair_factors.shape[1], dtype=np.float64)
+    c_weighted = (c_occ * occ).ravel()
+    sqrt_occ = np.sqrt(np.abs(occ))
+    negative = occ < 0
+    groups = ((1., ~negative), (-1., negative)) if negative.any() else ((1., slice(None)),)
+    vj = np.zeros(source.shape[1:], dtype=np.float64)
     vk = np.zeros((nao, nao), dtype=np.float64, order='F')
-    for start in range(0, pair_factors.shape[0], block_size):
-        stop = min(start + block_size, pair_factors.shape[0])
-        packed = pair_factors[start:stop]
-        factors = _pair_factors_to_full(packed, nao)
-        bc = np.einsum("pij,ja->pia", factors, c_occ, optimize=True)
-        coeff = np.einsum("ia,pia->p", c_weighted, bc, optimize=True)
-        j_pairs += coeff @ packed
-        # Release expanded factors before packing occupied columns for SYRK.
-        # The live panel remains within the existing auxiliary scratch budget.
-        del factors
-        bc *= np.sqrt(np.abs(occ))[None, None, :]
-        matrix = np.ascontiguousarray(bc.transpose(1, 0, 2)).reshape(nao, -1)
-        vk = dsyrk(1., matrix.T, trans=1, beta=1., c=vk, lower=1, overwrite_c=1)
-        del matrix, bc
-
+    for start in range(0, len(source), block_size):
+        block = np.ascontiguousarray(source[start:start+block_size])
+        factors = _pair_factors_to_full(block, nao) if packed else block
+        bc = factors.reshape(-1, nao) @ c_occ
+        coeff = bc.reshape(len(block), -1) @ c_weighted
+        vj += (coeff @ block.reshape(len(block), -1)).reshape(vj.shape)
+        del factors, block
+        bc *= sqrt_occ
+        columns = bc.reshape(-1, nao, nocc).transpose(1, 0, 2)
+        for sign, group in groups:
+            matrix = np.ascontiguousarray(columns[:, :, group])
+            if matrix.size:
+                vk = dsyrk(sign, matrix.reshape(nao, -1).T, trans=1, beta=1.,
+                           c=vk, lower=1, overwrite_c=1)
+            del matrix
+        del columns, bc
     for row in range(nao):
         vk[row, row+1:] = vk[row+1:, row]
-
-    vj = _pair_vector_to_symmetric_matrix(j_pairs, nao)
-    return vj, vk
+    return (_pair_vector_to_symmetric_matrix(vj, nao) if packed else vj), vk
 
 
 def _contract_jk_ri_occ_full(eri_factors, mo_coeff, mo_occ, nao, block_size=None):
@@ -4898,26 +4997,7 @@ def _contract_jk_ri_occ_full(eri_factors, mo_coeff, mo_occ, nao, block_size=None
         return np.zeros((nao, nao), dtype=np.float64), np.zeros((nao, nao), dtype=np.float64)
 
     c_occ = np.ascontiguousarray(mo_coeff[:, occ_idx], dtype=np.float64)
-    occ = mo_occ[occ_idx]
-    c_weighted = np.ascontiguousarray(c_occ * occ[None, :], dtype=np.float64)
-    nocc = c_occ.shape[1]
-    if block_size is None:
-        block_size = _ri_occ_block_size(nao, nocc, eri_factors.shape[0])
-    else:
-        block_size = max(1, int(block_size))
-
-    vj = np.zeros((nao, nao), dtype=np.float64)
-    vk = np.zeros((nao, nao), dtype=np.float64)
-    sqrt_occ = np.sqrt(np.abs(occ))
-    for start in range(0, eri_factors.shape[0], block_size):
-        stop = min(start + block_size, eri_factors.shape[0])
-        factors = np.ascontiguousarray(eri_factors[start:stop], dtype=np.float64)
-        bc = np.einsum("pij,ja->pia", factors, c_occ, optimize=True)
-        coeff = np.einsum("ia,pia->p", c_weighted, bc, optimize=True)
-        vj += np.einsum("p,pij->ij", coeff, factors, optimize=True)
-        bc *= sqrt_occ[None, None, :]
-        vk += np.einsum("pia,pja->ij", bc, bc, optimize=True)
-    return vj, vk
+    return _contract_jk_ri_occ_blocks(eri_factors, c_occ, mo_occ[occ_idx], block_size)
 
 
 class PackedRIFactors:
@@ -4967,6 +5047,20 @@ class PackedRIFactors:
         """Expand only an auxiliary block, in the current AO or MO frame."""
         return _pair_factors_to_full(self.pair_factors[start:stop], self.nao)
 
+    def project_rows(self, rows, columns):
+        """Multiply symmetric factors by trial columns in bounded AO blocks."""
+        data = self.pair_factors[rows]
+        n, k = columns.shape
+        if n != self.nao:
+            raise ValueError("Orbital rows must match the packed factor dimension.")
+        result = np.empty((len(data), n, k), dtype=np.result_type(data, columns))
+        size = _ri_occ_block_size(n, k, len(data))
+        for start in range(0, len(data), size):
+            panel = slice(start, start + size)
+            block = _pair_factors_to_full(data[panel], n)
+            np.matmul(block, columns, out=result[panel])
+        return result
+
     def select(self, left, right, auxiliary=slice(None)):
         """Read an orbital-pair subblock without expanding spectator orbitals."""
         rows, cols = np.atleast_1d(np.arange(self.nao)[left]), np.atleast_1d(np.arange(self.nao)[right])
@@ -4984,7 +5078,15 @@ def _as_ri_pair_factors(eri_factors, nao):
             raise ValueError("RI pair-factor shape is inconsistent with nao.")
         return arr
     if arr.ndim == 3:
-        return np.asarray([_symmetric_matrix_to_pair_vector(block, nao) for block in arr], dtype=arr.dtype)
+        if arr.shape[1:] != (nao, nao):
+            raise ValueError("RI factor shape is inconsistent with nao.")
+        # Copy each contiguous lower row across the auxiliary index. This
+        # avoids regenerating pair indices and temporary vectors per factor.
+        out = np.empty((len(arr), nao*(nao+1)//2), dtype=arr.dtype)
+        for i in range(nao):
+            offset = i*(i+1)//2
+            out[:, offset:offset+i+1] = arr[:, i, :i+1]
+        return out
     raise ValueError("RI factors must have shape (naux, nao, nao) or (naux, npair).")
 
 
@@ -5000,8 +5102,7 @@ def pack_eri_s4(eri):
     if eri.ndim != 4 or len(set(eri.shape)) != 1:
         raise ValueError("pack_eri_s4 expects a square rank-4 ERI tensor.")
     nao = eri.shape[0]
-    pairs = _ao_unique_pairs(nao)
-    i,j=np.asarray(pairs,dtype=int).reshape(-1,2).T
+    i, j = _ao_pair_indices(nao)
     return eri[i[:,None],j[:,None],i[None,:],j[None,:]]
 
 
@@ -5135,6 +5236,46 @@ def pivoted_cholesky_eri_s8(eri_s8, nao, tol=1e-8, max_rank=None, return_pivots=
     return factors
 
 
+def _eri_pair_slabs(source, nao, target_bytes=16 << 20):
+    """Yield bounded contiguous runs of (i,j) rows, retaining packed columns."""
+    pairs = np.arange(nao*(nao+1)//2, dtype=np.int64)
+    # Allow for index arithmetic, packed rows and expanded exchange blocks.
+    row_bytes = 4*pairs.nbytes + 2*nao**2*source.itemsize
+    width = max(1, target_bytes // max(1, row_bytes))
+    for i in range(nao):
+        first = i*(i+1)//2
+        for j in range(0, i+1, width):
+            start, stop = first+j, first+min(i+1, j+width)
+            if source.ndim == 1:
+                yield i, j, source[_packed_pair_pair_indices(pairs[start:stop, None], pairs)]
+            else:
+                yield i, j, source[start:stop]
+
+
+def _contract_packed_jk(source, density, nao, *, exchange=True):
+    """Apply s4 or s8 ERIs to one density or a batch on the final axis."""
+    if density.ndim not in (2, 3) or density.shape[:2] != (nao, nao):
+        raise ValueError("dm shape is inconsistent with nao.")
+    single = density.ndim == 2
+    if single:
+        density = density[..., None]
+    packed = _density_to_pair_vector(density, nao)
+    j = np.empty(density.shape, dtype=np.result_type(source, density))
+    k = np.zeros_like(j)
+    for i, start, rows in _eri_pair_slabs(source, nao):
+        stop = start + len(rows)
+        off = min(i, stop)
+        j[i, start:stop] = rows @ packed
+        j[start:off, i] = j[i, start:off]
+        if exchange:
+            # Each off-diagonal pair contributes to both exchange rows.
+            block = _pair_factors_to_full(rows, nao)
+            k[i] += (block @ density[start:stop]).sum(axis=0)
+            k[start:off] += block[:off-start] @ density[i]
+            del block
+    return (j[..., 0], k[..., 0]) if single else (j, k)
+
+
 def contract_jk_s4(eri_s4, dm, nao):
     """
     Contract packed AO-pair ERIs with a symmetric density matrix.
@@ -5153,18 +5294,10 @@ def contract_jk_s4(eri_s4, dm, nao):
             np.ascontiguousarray(dm, dtype=np.float64),
             nao,
         )
-    pair_index = _ao_pair_index_matrix(nao)
-    pair_dm = _density_to_pair_vector(dm, nao)
-    j_pairs = eri_s4 @ pair_dm
-    vj = _pair_vector_to_symmetric_matrix(j_pairs, nao)
-
-    vk = np.zeros((nao, nao), dtype=np.result_type(eri_s4, dm))
-    for i in range(nao):
-        row_pairs = pair_index[i, :]
-        for j in range(nao):
-            block = eri_s4[np.ix_(row_pairs, pair_index[:, j])]
-            vk[i, j] = np.einsum("lk,lk->", dm, block, optimize=True)
-    return vj, vk
+    npair = nao*(nao+1)//2
+    if eri_s4.shape != (npair, npair):
+        raise ValueError("eri_s4 shape is inconsistent with nao.")
+    return _contract_packed_jk(eri_s4, dm, nao)
 
 
 def _hermitian_to_roundoff(dm, nao):
@@ -5244,25 +5377,10 @@ def contract_jk_s8(eri_s8, dm, nao, workers=None):
         ji, ki = _integrals_cpp.contract_jk_s8(
             eri, np.ascontiguousarray(dm.imag), nao, int(max(1, workers)))
         return jr + 1j * ji, kr + 1j * ki
-    pair_index = _ao_pair_index_matrix(nao)
     npair = nao * (nao + 1) // 2
     if eri_s8.shape != ((npair * (npair + 1)) // 2,):
         raise ValueError("eri_s8 shape is inconsistent with nao.")
-
-    pair_dm = _density_to_pair_vector(dm, nao)
-    pair_ids = np.arange(npair, dtype=np.int64)
-    j_pairs = np.zeros(npair, dtype=np.result_type(eri_s8, dm))
-    for ij in range(npair):
-        j_pairs[ij] = np.dot(eri_s8[_packed_pair_pair_indices(ij, pair_ids)], pair_dm)
-    vj = _pair_vector_to_symmetric_matrix(j_pairs, nao)
-
-    vk = np.zeros((nao, nao), dtype=np.result_type(eri_s8, dm))
-    for i in range(nao):
-        row_pairs = pair_index[i, :]
-        for j in range(nao):
-            indices = _packed_pair_pair_indices(row_pairs[:, None], pair_index[None, :, j])
-            vk[i, j] = np.einsum("lk,lk->", dm, eri_s8[indices], optimize=True)
-    return vj, vk
+    return _contract_packed_jk(eri_s8, dm, nao)
 
 
 def contract_k_s8(eri_s8, dm, nao, workers=None):
@@ -5412,11 +5530,17 @@ def contract_j_ri(eri_factors, dm, nao):
     dm = np.asarray(dm)
     if isinstance(eri_factors, PackedRIFactors) or np.asarray(eri_factors).ndim == 2:
         factors = _as_ri_pair_factors(eri_factors, nao)
-        charges = factors @ _density_to_pair_vector(dm, nao)
-        return _pair_vector_to_symmetric_matrix(charges @ factors, nao)
+        potential = _factor_coulomb(factors, _density_to_pair_vector(dm, nao))
+        return _pair_vector_to_symmetric_matrix(potential, nao)
     factors = np.asarray(eri_factors)
-    charges = np.einsum('pkl,lk->p', factors, dm, optimize=True)
-    return np.einsum('p,pij->ij', charges, factors, optimize=True)
+    if not (factors.flags.c_contiguous or factors.flags.f_contiguous):
+        # Contract arbitrary strides directly without copying the full tensor.
+        charges = np.einsum('pkl,lk->p', factors, dm)
+        return np.einsum('p,pij->ij', charges, factors)
+    order = 'F' if factors.flags.f_contiguous else 'C'
+    flat = factors.reshape(len(factors), nao*nao, order=order)
+    potential = _factor_coulomb(flat, dm.T.ravel(order=order))
+    return potential.reshape(nao, nao, order=order)
 
 
 def _factor_coulomb(factors, density):
@@ -5472,10 +5596,15 @@ def contract_jk_ri_mo(eri_factors, mo_coeff, mo_occ, nao, workers=None):
     Exchange is accumulated in place with symmetric rank-k BLAS updates;
     expanded panels are released before occupied columns are packed, keeping
     the same auxiliary scratch bound and avoiding the generic einsum loop.
+    On Linux, medium real systems with nonnegative occupations use independent
+    auxiliary panels and an ordered reduction within a 96 MiB scratch budget.
     For large real packed systems with nonnegative occupations, AO-row BLAS
     tasks use ``workers`` while sharing one factor and one occupied transform.
     Exchange tasks own disjoint lower-triangle tiles; no worker-local factor
-    or exchange matrices are allocated. Explicit ``block_size`` in the helper
+    or exchange matrices are allocated. On macOS the same occupied-panel
+    kernel uses Accelerate and also serves small contractions on a single
+    worker and medium one-worker contractions.
+    Explicit ``block_size`` in the helper
     selects the NumPy reference. The scalar integral-extension reference is
     opt-in (``PYQED_QCHEM_CPP_RI_JK=1``). All routes are exact contraction
     reorderings of the same RI approximation, with BLAS threads kept at one.
@@ -5504,6 +5633,15 @@ def contract_veff_ri_mo(eri_factors, mo_coeff, mo_occ, nao, workers=None):
     return vj - 0.5 * vk
 
 
+def _ri_pair_kernel(source, dtype):
+    """Select the optional half-transform once per fixed orbital frame."""
+    if (source.ndim == 2 and dtype == np.float64 and np.can_cast(source.dtype, dtype)
+            and _env_flag("PYQED_QCHEM_CPP_RI_AO2MO", True)):
+        from .ao2mo import _compiled_blas_kernel
+        return _compiled_blas_kernel("packed_half_transform", warn=False)
+    return None
+
+
 def mo_pair_factors(eri_factors, mo_left, mo_right=None, *, packed=False, out=None):
     """
     Transform RI factors to an orbital pair block.
@@ -5511,109 +5649,59 @@ def mo_pair_factors(eri_factors, mo_left, mo_right=None, *, packed=False, out=No
     With ``packed=True``, equal real coefficient matrices and symmetric real
     factors produce unscaled lower-triangular MO pairs in auxiliary blocks.
     This matrix symmetry does not require molecular point-group symmetry.
+    Packed AO factors use the same two matrix products as an s8 half
+    transformation. Real double-precision inputs use compiled BLAS when
+    available. The NumPy path also supports complex rectangular blocks.
     """
-    if mo_right is None:
-        mo_right = mo_left
+    from .ao2mo import _transform_pair_rows
+
+    source = (eri_factors.pair_factors if isinstance(eri_factors, PackedRIFactors)
+              else np.asarray(eri_factors))
     mo_left = np.asarray(mo_left)
-    mo_right = np.asarray(mo_right)
+    mo_right = mo_left if mo_right is None else np.asarray(mo_right)
+    nao, nmo = mo_left.shape
+    if mo_right.ndim != 2 or len(mo_right) != nao:
+        raise ValueError('MO coefficients must share the same AO dimension.')
+    if source.ndim == 2:
+        source = _as_ri_pair_factors(source, nao)
+    elif source.shape[1:] != (nao, nao):
+        raise ValueError('Factor dimensions do not match the coefficient matrix.')
+
     if packed:
-        source = (eri_factors.pair_factors if isinstance(eri_factors, PackedRIFactors)
-                  else np.asarray(eri_factors))
         if (np.iscomplexobj(source) or np.iscomplexobj(mo_left)
                 or np.iscomplexobj(mo_right) or not np.array_equal(mo_left, mo_right)):
             raise ValueError('Packed MO factors require equal real coefficient matrices.')
-        nao, nmo = mo_left.shape
-        if source.ndim == 2:
-            source = _as_ri_pair_factors(eri_factors, nao)
-        elif source.shape[1:] != (nao, nao):
-            raise ValueError('Factor dimensions do not match the coefficient matrix.')
-        rows, cols = np.tril_indices(nmo)
-        shape = (len(source), len(rows))
-        result = _ri_storage(shape) if out is None else out.pair_factors
-        if (result.shape != shape or result.dtype != np.float64 or
-                not result.flags.c_contiguous or not result.flags.writeable or
-                np.shares_memory(source, result)):
-            raise ValueError('Packed factor output must be writable, disjoint float64 storage of the required shape.')
-        block = max(1, (64 << 20)//max(1, 8*(3*nao**2+nao*nmo+nmo**2+len(rows))))
-        indices = _ao_pair_index_matrix(nao) if source.ndim == 2 else None
+        shape = (len(source), nmo*(nmo+1)//2)
+        dtype = np.dtype(float)
+    else:
+        if out is not None:
+            raise ValueError('Reusable factor output requires packed=True.')
+        shape = (len(source), nmo, mo_right.shape[1])
+        dtype = np.result_type(source, mo_left, mo_right)
+
+    result = _ri_storage(shape, dtype=dtype) if out is None else out.pair_factors
+    if out is not None and (result.shape != shape or result.dtype != dtype or
+                           not result.flags.c_contiguous or not result.flags.writeable or
+                           np.shares_memory(source, result)):
+        raise ValueError('Packed factor output must be writable, disjoint float64 storage of the required shape.')
+    kernel = _ri_pair_kernel(source, dtype)
+    left = np.ascontiguousarray(mo_left, dtype=dtype)
+    right = None if packed else np.ascontiguousarray(mo_right, dtype=dtype)
+    # Bound rectangular products, AO work matrices and any layout copies.
+    width = nmo if packed else mo_right.shape[1]
+    work = 3*nao**2 + nao*min(nmo, width) + nmo*width + math.prod(shape[1:])
+    block = max(1, (64 << 20)//max(1, dtype.itemsize*work))
+    if not nao or not nmo or not width:
+        result.fill(0)
+    else:
         for start in range(0, len(source), block):
             stop = min(start+block, len(source))
-            dense = source[start:stop, indices] if indices is not None else source[start:stop]
-            if indices is None and not np.allclose(dense, dense.transpose(0,2,1), rtol=1e-12, atol=1e-12):
-                raise ValueError('Packed MO factors require symmetric real input factors.')
-            work = dense @ mo_left
-            rotated = mo_left.T @ work
-            result[start:stop] = rotated[:, rows, cols]
-            del dense, work, rotated
-        return PackedRIFactors(result, nmo)
-    if out is not None:
-        raise ValueError('Reusable factor output requires packed=True.')
-    if isinstance(eri_factors, PackedRIFactors) or np.asarray(eri_factors).ndim == 2:
-        pair_factors = _as_ri_pair_factors(eri_factors, mo_left.shape[0])
-        transform_work = (
-            pair_factors.shape[0]
-            * mo_left.shape[0]
-            * mo_left.shape[1]
-            * mo_right.shape[1]
-        )
-        if transform_work >= 1_000_000:
-            nao = mo_left.shape[0]
-            dtype = np.result_type(pair_factors, mo_left, mo_right)
-            itemsize = np.dtype(dtype).itemsize
-            bytes_per_aux = itemsize * nao * (nao + mo_right.shape[1])
-            block_size = max(1, min(pair_factors.shape[0], (64 << 20) // bytes_per_aux))
-            rows, cols = np.tril_indices(nao)
-            out = _ri_storage(
-                (pair_factors.shape[0], mo_left.shape[1], mo_right.shape[1]),
-                dtype=dtype,
-            )
-            left = mo_left.conj().T[None, :, :]
-            for start in range(0, pair_factors.shape[0], block_size):
-                stop = min(start + block_size, pair_factors.shape[0])
-                dense = np.zeros((stop - start, nao, nao), dtype=dtype)
-                dense[:, rows, cols] = pair_factors[start:stop]
-                dense[:, cols, rows] = pair_factors[start:stop]
-                out[start:stop] = np.matmul(left, np.matmul(dense, mo_right))
-            return out
-        if (
-            _env_flag("PYQED_QCHEM_CPP_RI_AO2MO", default=True)
-            and _integrals_cpp is not None
-            and (
-                hasattr(_integrals_cpp, "mo_pair_factors")
-                or hasattr(_integrals_cpp, "transform_ri_factors_to_mo_pair")
-            )
-            and not np.iscomplexobj(pair_factors)
-            and not np.iscomplexobj(mo_left)
-            and not np.iscomplexobj(mo_right)
-        ):
-            try:
-                transform_cpp = getattr(_integrals_cpp, "mo_pair_factors", None)
-                if transform_cpp is None:
-                    transform_cpp = _integrals_cpp.transform_ri_factors_to_mo_pair
-                out_cpp = transform_cpp(
-                    np.ascontiguousarray(pair_factors, dtype=np.float64),
-                    np.ascontiguousarray(mo_left, dtype=np.float64),
-                    np.ascontiguousarray(mo_right, dtype=np.float64),
-                )
-                return np.asarray(out_cpp, dtype=np.float64)
-            except Exception:
-                pass
-        out = np.empty(
-            (pair_factors.shape[0], mo_left.shape[1], mo_right.shape[1]),
-            dtype=np.result_type(pair_factors, mo_left, mo_right),
-        )
-        left = mo_left.conj()
-        for p, packed in enumerate(pair_factors):
-            factor = _pair_vector_to_symmetric_matrix(packed, mo_left.shape[0])
-            out[p] = left.T @ factor @ mo_right
-        return out
-    return np.einsum(
-        'Pmn,mp,nq->Ppq',
-        np.asarray(eri_factors),
-        mo_left.conj(),
-        mo_right,
-        optimize=True,
-    )
+            if packed and source.ndim == 3:
+                dense = source[start:stop]
+                if not np.allclose(dense, dense.transpose(0,2,1), rtol=1e-12, atol=1e-12):
+                    raise ValueError('Packed MO factors require symmetric real input factors.')
+            result[start:stop] = _transform_pair_rows(source, left, right, start, stop, kernel)
+    return PackedRIFactors(result, nmo) if packed else result
 
 
 def transform_ri_factors_to_mo_pair(eri_factors, mo_left, mo_right=None):
@@ -5715,9 +5803,9 @@ def build_builtin(mol):
 
     screen_tol = direct_scf_tol if eri_representation == "direct" else eri_screen_tol
 
-    if eri_representation not in {"dense", "dense+factors", "factors", "ri", "dense+ri", "direct"}:
+    if eri_representation not in {"none", "dense", "dense+factors", "factors", "ri", "dense+ri", "direct"}:
         raise ValueError(
-            "builtin_eri_representation must be 'auto', 'dense', 'dense+factors', "
+            "builtin_eri_representation must be 'auto', 'none', 'dense', 'dense+factors', "
             "'factors', 'ri', 'dense+ri', or 'direct'. Use builtin_aosym for 's4'/'s8' storage."
         )
     if aosym not in {"s1", "s4", "s8"}:
@@ -5734,7 +5822,7 @@ def build_builtin(mol):
             signatures,
             operation="direct",
         )
-    elif eri_representation != "ri":
+    elif eri_representation not in {"ri", "none"}:
         eri_backend = _resolve_eri_backend(
             requested_eri_backend,
             signatures,
@@ -5938,7 +6026,7 @@ def build_builtin(mol):
             "total_skipped": 0,
         }
         dense_builder = direct_kernel
-    else:
+    elif eri_representation == "factors":
         t0 = time.perf_counter()
         pair_bounds = _compute_pair_bounds(signatures)
         timings["pair_bounds"] = time.perf_counter() - t0

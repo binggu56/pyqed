@@ -358,7 +358,8 @@ def molecular_reference():
 
 def test_real_tda_overlap_nac_is_nonzero_and_drives_fssh(molecular_reference):
     from pyqed.qchem.tddft import TDA
-    td = TDA(molecular_reference).run(nstates=1).nac('overlap_fd')
+    td = TDA(molecular_reference).run(nstates=1)
+    td.nac_method = 'overlap_fd'
     dyn = FewestSwitchesSurfaceHopping.from_method(td, seed=2)
     coords = td.mol.atom_coords().ravel()
     energies, grad, nac = dyn._evaluate(coords)
@@ -381,9 +382,9 @@ def test_real_full_tddft_pwa_fssh_and_configuration_guards(monkeypatch):
     td = DecoratedTDDFT(reference).run(nstates=2)
     assert td.response_method == 'tddft'
     with pytest.raises(NotImplementedError, match='requires TDA'):
-        td.nac('overlap_fd')
+        td.nac_method = 'overlap_fd'
     with pytest.raises(NotImplementedError, match='quadratic'):
-        td.nac('quadratic')
+        td.nac_method = 'quadratic'
     dyn = FewestSwitchesSurfaceHopping.from_method(td, seed=2)
     assert td._get_geometry_scanner().method == 'tddft'
     from pyscf import gto
@@ -398,14 +399,15 @@ def test_real_full_tddft_pwa_fssh_and_configuration_guards(monkeypatch):
                    initial_state=1).run(dt=.01, nt=2)
     assert dyn.success
     assert np.all(np.isfinite(dyn.energy_history))
-    td = td.PCM().nac('pwa')
+    td = td.PCM()
     with pytest.raises(NotImplementedError, match='PCM'):
         FewestSwitchesSurfaceHopping.from_method(td)
 
 
 def test_tddft_using_tda_keeps_tda_scanner(molecular_reference):
     from pyqed.qchem.tddft import TDDFT
-    td = TDDFT(molecular_reference).run(nstates=1, using_tda=True).nac('overlap_fd')
+    td = TDDFT(molecular_reference).run(nstates=1, using_tda=True)
+    td.nac_method = 'overlap_fd'
     assert td._get_geometry_scanner().method == 'tda'
 
 
@@ -454,7 +456,7 @@ def test_embedded_tda_scanner_retains_point_charges():
     td = TDA(embedded.mf).run(nstates=1)
     with pytest.raises(NotImplementedError, match='point-charge'):
         FewestSwitchesSurfaceHopping.from_method(td)
-    td.nac('overlap_fd')
+    td.nac_method = 'overlap_fd'
     dyn = FewestSwitchesSurfaceHopping.from_method(td)
     scanner = td._get_geometry_scanner()
     np.testing.assert_allclose(scanner.point_charge_coords, [[1., 0., 3.]])

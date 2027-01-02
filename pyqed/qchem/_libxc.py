@@ -38,9 +38,11 @@ _SUPPORTED_XC = {
     'pbe': {'libxc_names': ('GGA_X_PBE', 'GGA_C_PBE'), 'xctype': 'GGA', 'hyb': 0.},
     'blyp': {'libxc_names': ('GGA_X_B88', 'GGA_C_LYP'), 'xctype': 'GGA', 'hyb': 0.},
     'b3lyp': {'libxc_name': 'HYB_GGA_XC_B3LYP', 'xctype': 'GGA', 'hyb': 0.20},
+    'b3lyp5': {'libxc_name': 'HYB_GGA_XC_B3LYP5', 'xctype': 'GGA', 'hyb': 0.20},
 }
 
 _ALIASES = {
+    'b3-lyp': 'b3lyp', 'b3lypg': 'b3lyp',
     'gga_xc_pbe': 'pbe', 'gga_xc_blyp': 'blyp', 'pbe1pbe': 'pbe0', 'camb3lyp': 'cam-b3lyp',
     'm062x': 'm06-2x', 'ωb97x': 'wb97x', 'lc-ωpbe': 'lc-wpbe', 'lcwpbe': 'lc-wpbe',
     **{info['libxc_name'].lower(): name for name, info in _SUPPORTED_XC.items()
@@ -49,6 +51,10 @@ _ALIASES = {
 _SUPPORTED_XC.update({alias: _SUPPORTED_XC[name] for alias, name in _ALIASES.items()})
 
 LIBXC_NAMES = frozenset(_SUPPORTED_XC)
+B3LYP_NAMES = frozenset(name for name in LIBXC_NAMES
+                       if _ALIASES.get(name, name) in ('b3lyp', 'b3lyp5'))
+CAM_B3LYP_NAMES = frozenset(name for name in LIBXC_NAMES
+                           if _ALIASES.get(name, name) == 'cam-b3lyp')
 RANGE_PARAMETERS = {name: info['range'] for name, info in _SUPPORTED_XC.items() if 'range' in info}
 
 
@@ -69,10 +75,12 @@ def _find_libxc_backend():
 
 
 class _LibXC:
-    """Restricted densities through the public Libxc C API; no PySCF interface."""
+    """Exchange and correlation through the public Libxc C API."""
     def __init__(self):
         self._lib = cdll.LoadLibrary(str(_find_libxc_backend()))
         signatures = {
+            'xc_func_get_info': ([c_void_p], c_void_p),
+            'xc_func_info_get_flags': ([c_void_p], c_int),
             'xc_func_alloc': ([], c_void_p),
             'xc_func_init': ([c_void_p, c_int, c_int], c_int),
             'xc_func_end': ([c_void_p], None),
@@ -241,6 +249,10 @@ class RestrictedLibXCFunctional:
         """
         if self.xctype != 'GGA':
             raise NotImplementedError("Third derivatives require a GGA functional here.")
+        for handle in self.handle:
+            lib = self._libxc._lib
+            if not lib.xc_func_info_get_flags(lib.xc_func_get_info(handle)) & (1 << 3):
+                raise RuntimeError(f"Libxc lacks third derivatives (kxc) for {self.name}.")
         self._validate_pbe_derivatives(3)
         return self._libxc.eval_xc(self.handle, self.facs,
             np.vstack((rho, grad_rho)), nvar=4, deriv=3)

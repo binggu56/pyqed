@@ -1,5 +1,5 @@
 """Fused pointwise assembly for blocked numerical XC integration."""
-from numba import njit
+from .._jit import njit
 
 
 @njit(cache=True, nogil=True)

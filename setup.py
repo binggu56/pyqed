@@ -211,6 +211,7 @@ def _extensions_to_build():
         raise ValueError("PYQED_EXTENSION_GROUPS must not be empty.")
     groups.add("qchem")
     groups.add("gw")
+    groups.add("linalg")
 
     extensions = []
     try:
@@ -253,6 +254,17 @@ def _extensions_to_build():
         gw_openmp_requested = os.environ.get("PYQED_GW_OPENMP", "auto").strip().lower()
         gw_openmp_compile_args, gw_openmp_link_args = _mps_openmp_flags(gw_openmp_requested)
         import pybind11
+        if sys.platform == "darwin":
+            extensions.append(Extension(
+                "pyqed.linalg._matrix_product",
+                ["pyqed/linalg/matrix_product.cpp"],
+                depends=["pyqed/linalg/matrix_product.hpp"],
+                include_dirs=cpp_include_dirs + [pybind11.get_include()],
+                language="c++",
+                optional=True,
+                extra_compile_args=cpp_compile_args,
+                extra_link_args=accelerate_link_args,
+            ))
         extensions.append(
             Extension(
                 "pyqed.gw._dyson",
@@ -297,11 +309,22 @@ def _extensions_to_build():
         # development library is installed on the target machine.
         qchem_openmp_compile, qchem_openmp_link = _mps_openmp_flags(
             os.environ.get("PYQED_QCHEM_OPENMP", "auto"))
+        blas_link_args = list(accelerate_link_args)
+        blas_macros = []
+        if cblas := os.environ.get("PYQED_CBLAS_LIBRARY"):
+            if sys.platform == "darwin":
+                raise ValueError("macOS already uses Accelerate. Omit PYQED_CBLAS_LIBRARY.")
+            library = Path(cblas).expanduser().resolve(strict=True)
+            if not library.is_file():
+                raise ValueError("PYQED_CBLAS_LIBRARY must name an LP64 CBLAS shared library.")
+            blas_macros.append(("PYQED_USE_CBLAS", "1"))
+            blas_link_args.extend([str(library), "-Wl,-rpath," + str(library.parent)])
         extensions.append(Extension(
             "pyqed.qchem._ao2mo", ["pyqed/qchem/_ao2mo.cpp"],
             include_dirs=cpp_include_dirs, language="c++",
             extra_compile_args=cpp_compile_args,
-            extra_link_args=accelerate_link_args, optional=False))
+            define_macros=blas_macros,
+            extra_link_args=blas_link_args, optional=False))
         casscf_libraries = []
         casscf_macros = []
         extensions.append(
@@ -319,11 +342,14 @@ def _extensions_to_build():
             Extension(
                 "pyqed.qchem._integrals_cpp",
                 ["pyqed/qchem/_integrals.cpp"],
-                depends=["pyqed/qchem/_boys.hpp", "pyqed/qchem/ri_derivatives.hpp"],
+                depends=[
+                    "pyqed/qchem/_boys.hpp", "pyqed/qchem/_rys3_cheb.hpp",
+                    "pyqed/qchem/short_range_boys.h", "pyqed/qchem/ri_derivatives.hpp",
+                ],
                 include_dirs=cpp_include_dirs,
                 language="c++",
                 extra_compile_args=qchem_integral_compile_args + qchem_openmp_compile,
-                extra_link_args=qchem_integral_link_args + qchem_openmp_link,
+                extra_link_args=qchem_integral_link_args + qchem_openmp_link + accelerate_link_args,
                 optional=False,
             )
         )

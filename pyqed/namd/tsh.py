@@ -275,7 +275,7 @@ class FewestSwitchesSurfaceHopping:
 
         The method supplies its geometry scanner and Cartesian nuclear masses.
         An explicit mass overrides the masses inferred from the molecule.
-        For KS-TDA/TDDFT, select couplings with td.nac() before construction.
+        For KS-TDA/TDDFT, configure td.nac_method before construction.
         For GW/TDA, set tda.nac_method before construction. Scanner options
         include device and response_method.
         CPU response_method="adjoint" uses the PWA pullback adapted from
@@ -291,7 +291,8 @@ class FewestSwitchesSurfaceHopping:
         if callable(validate):
             validate()
         elif getattr(driver, "nac_method", None) not in {"overlap_fd", "analytic"}:
-            raise ValueError("TDDFT surface hopping requires td.nac('pwa') or TDA td.nac('overlap_fd').")
+            raise ValueError("TDDFT surface hopping requires td.nac_method = 'pwa' "
+                             "or, for TDA, 'overlap_fd'.")
         if not hasattr(driver, "mol") or not hasattr(driver, "nstates"):
             raise TypeError("The molecular driver must provide mol and nstates.")
         mol = driver.mol

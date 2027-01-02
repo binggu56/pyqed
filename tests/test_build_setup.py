@@ -163,6 +163,7 @@ def test_qchem_extensions_are_required_by_default(monkeypatch):
     extensions = namespace["_extensions_to_build"]()
 
     assert {extension.name for extension in extensions} == {
+        *(["pyqed.linalg._matrix_product"] if sys.platform == "darwin" else []),
         "pyqed.ldr._kernels_cpp",
         "pyqed.gw._dyson",
         "pyqed.gw._bse_contractions",
@@ -175,7 +176,7 @@ def test_qchem_extensions_are_required_by_default(monkeypatch):
         "pyqed.qchem._integrals_cpp",
         "pyqed.qchem._rys_cy",
     }
-    assert all(extension.optional == extension.name.startswith(("pyqed.gw.", "pyqed.ldr."))
+    assert all(extension.optional == extension.name.startswith(("pyqed.gw.", "pyqed.ldr.", "pyqed.linalg."))
                for extension in extensions)
 
 
@@ -193,6 +194,7 @@ def test_extra_extension_groups_keep_qchem_required(monkeypatch):
     extensions = namespace["_extensions_to_build"]()
 
     assert {extension.name for extension in extensions} == {
+        *(["pyqed.linalg._matrix_product"] if sys.platform == "darwin" else []),
         "pyqed.gw._dyson",
         "pyqed.gw._bse_contractions",
         "pyqed.gw._contour_contractions",

@@ -3,6 +3,9 @@
 
 #include <Python.h>
 #include <numpy/arrayobject.h>
+#ifdef __APPLE__
+#include <Accelerate/Accelerate.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -3476,13 +3479,15 @@ bool compute_directional_one_electron_derivatives_native(
     int order,
     int workers,
     double* out,
-    const double* density = nullptr
+    const double* density = nullptr,
+    const npy_bool* pair_support = nullptr
 ) {
     try {
         std::vector<std::pair<npy_intp, npy_intp>> pairs;
         pairs.reserve(static_cast<std::size_t>(nao * (nao + 1) / 2));
         for (npy_intp p = 0; p < nao; ++p) {
             for (npy_intp q = 0; q <= p; ++q) {
+                if (pair_support && !pair_support[p*(p+1)/2+q]) continue;
                 pairs.emplace_back(p, q);
             }
         }
@@ -5259,7 +5264,7 @@ public:
     void build(int max_a, int max_c, int max_m,
                const std::vector<std::vector<HrrExpansionTerm>>& high,
                const std::vector<std::vector<HrrExpansionTerm>>& low,
-               bool compact = false) {
+               bool compact = false, int zero_axes = 0) {
         steps.clear();
         targets.clear();
         std::vector<std::array<int, 3>> angular;
@@ -5287,9 +5292,15 @@ public:
             const int axis = os_axis_of_max3(raised[0], raised[1], raised[2]);
             const int power = --raised[axis];
             const int cross_power = other[axis];
-            const auto previous = index(a, c, m);
-            visit(previous);
-            visit(previous+1);
+            // When both displacement coefficients vanish, the previous
+            // pair has zero weight. Use the initialized Boys pair as a
+            // placeholder so the common evaluator stays branch-free.
+            std::size_t previous = 0;
+            if (!(zero_axes & (1 << axis))) {
+                previous = index(a, c, m);
+                visit(previous);
+                visit(previous+1);
+            }
             std::size_t lower = 0, cross = 0;
             if (power) {
                 --raised[axis];
@@ -5357,12 +5368,15 @@ public:
         }
     }
 
+    template<int channels = 1>
     void evaluate(double* table, int max_m, double p, double q, double z,
                   double T, double prefactor, const double* PA,
                   const double* QC, const double* PQ, double omega = 0.) const {
         double boys[2*OS_VRR_PAIR_MAX_L+3];
-        range_boys_values(max_m, T, p*q/z, omega, boys);
-        for (int m = 0; m <= max_m; ++m) table[m] = prefactor*boys[m];
+        for (int c = 0; c < channels; ++c) {
+            range_boys_values(max_m, T, p*q/z, channels == 2 && c == 0 ? 0. : omega, boys);
+            for (int m = 0; m <= max_m; ++m) table[m*channels+c] = prefactor*boys[m];
+        }
         const double ratio[2] = {q/z, p/z};
         const double inverse[2] = {.5/p, .5/q};
         const double cross_scale = .5/z;
@@ -5370,12 +5384,16 @@ public:
             const int k = step.ket;
             const double displacement = k ? QC[step.axis] : PA[step.axis];
             const double shift = (k ? 1. : -1.)*ratio[k]*PQ[step.axis];
-            double value = displacement*table[step.previous]+shift*table[step.previous+1];
-            if (step.power)
-                value += step.power*inverse[k]*(table[step.lower]-ratio[k]*table[step.lower+1]);
-            if (step.cross_power)
-                value += step.cross_power*cross_scale*table[step.cross];
-            table[step.output] = value;
+            for (int c = 0; c < channels; ++c) {
+                const double* values = table + c;
+                const auto prev = channels*step.previous, low = channels*step.lower;
+                double value = displacement*values[prev]+shift*values[prev+channels];
+                if (step.power)
+                    value += step.power*inverse[k]*(values[low]-ratio[k]*values[low+channels]);
+                if (step.cross_power)
+                    value += step.cross_power*cross_scale*values[channels*step.cross];
+                table[channels*step.output+c] = value;
+            }
         }
     }
 };
@@ -5450,7 +5468,6 @@ bool auxiliary_metric_shells(const std::int64_t* shells, const double* origins,
 struct RIHRRCache {
     std::map<std::array<std::uint64_t, 6>, OSHRRExpansionPlan> plans;
     std::map<std::array<int, 4>, DerivativeRecurrencePlan> recurrences;
-    std::map<std::array<std::uint64_t,6>,DerivativeRecurrencePlan> derivative_recurrences;
     std::size_t recurrence_bytes = 0;
     std::size_t bytes = 0;
 };
@@ -5465,8 +5482,16 @@ struct RIGradientContraction {
     RIHRRCache* recipes = nullptr;
     int order = 1;
     double* first_three = nullptr;
+    double* second_three = nullptr;
     int direction = -1;
     int first_count = 1;
+    bool center_components = false;
+    const npy_bool* auxiliary_centers = nullptr;
+    const npy_intp* component_row = nullptr;
+    npy_intp component_rows = 0;
+    int component_axes = 0;
+    int axis_mask = 7;
+    int axis_index[3] = {0, 1, 2};
     const double* occupied = nullptr;
     const double* fitted_density = nullptr;
     double* coulomb = nullptr;
@@ -5504,6 +5529,7 @@ std::vector<double> shell_component_scales(const std::vector<ShellBlock>& blocks
     return scales;
 }
 
+template<int ranges>
 bool compute_shell_triplet_vrr_hrr_into_j3(
     const std::int64_t* shells,
     const double* origins,
@@ -5625,7 +5651,7 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
     }
 
     const std::size_t vrr_table_size = os_vrr_table_size(max_a_l, max_c_l, max_m_l);
-    if (vrr_table == nullptr || vrr_table_size > vrr_table_cap) {
+    if (vrr_table == nullptr || ranges*vrr_table_size > vrr_table_cap) {
         return false;
     }
 
@@ -5648,6 +5674,18 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
     const double CD[3] = {0.0, 0.0, 0.0};
     const double QC[3] = {0.0, 0.0, 0.0};
 
+    // A reflection fixes this triplet only when all three centers are
+    // in its plane. Require exact zeros to preserve the primitive arithmetic.
+    int zero_axes = 0;
+    if (response && response->center_components) {
+        for (int k=0; k<3; ++k)
+            if (A[k]==0. && B[k]==0. && aux_origins[3*a0+k]==0.)
+                zero_axes |= 1 << k;
+    }
+    auto parity = [](int x, int y, int z) {
+        return (x&1) | ((y&1)<<1) | ((z&1)<<2);
+    };
+
     OSHRRExpansionPlan derivative_plan;
     const OSHRRExpansionPlan* active_plan = &derivative_plan;
     std::array<std::uint64_t, 6> recipe_key{};
@@ -5661,45 +5699,44 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
         if (found != response->recipes->plans.end()) active_plan = &found->second;
     }
     if (response != nullptr && active_plan == &derivative_plan) {
-        // HRR geometry and angular recipes do not depend on primitive exponents.
+        // Only the bra has an HRR transfer. Within one ket shell the
+        // components have identical coefficients and consecutive VRR rows.
         derivative_plan.offsets.push_back(0);
         for (int ia = 0; ia < np; ++ia) {
             for (int ib = 0; ib < nq; ++ib) {
-                for (int ic = 0; ic < na; ++ic) {
-                    int powers[2][3] = {{ax[ia], ay[ia], az[ia]}, {bx[ib], by[ib], bz[ib]}};
-                    if (response->order == 2) {
-                        for (int u = 0; u < 6; ++u) for (int v = u; v < 6; ++v)
-                            for (int su : {1,-1}) for (int sv : {1,-1}) {
-                                const int pu = powers[u/3][u%3];
-                                powers[u/3][u%3] += su;
-                                const int pv = powers[v/3][v%3];
-                                powers[v/3][v%3] += sv;
-                                if (pu+su >= 0 && pv+sv >= 0)
-                                    os_build_hrr_expansion(powers[0][0],powers[0][1],powers[0][2],
-                                        powers[1][0],powers[1][1],powers[1][2],
-                                        cx[ic],cy[ic],cz[ic],0,0,0,
-                                        max_a_l,max_c_l,max_m_l,AB,CD,derivative_plan.terms);
-                                derivative_plan.offsets.push_back(derivative_plan.terms.size());
-                                powers[v/3][v%3] -= sv;
-                                powers[u/3][u%3] -= su;
-                            }
-                        continue;
-                    }
-                    for (int center = 0; center < 2; ++center) {
-                        for (int axis = 0; axis < 3; ++axis) {
-                            const int power = powers[center][axis];
-                            for (int shift : {1, -1}) {
-                                powers[center][axis] = power+shift;
-                                if (power+shift >= 0) {
-                                    os_build_hrr_expansion(powers[0][0], powers[0][1], powers[0][2],
-                                        powers[1][0], powers[1][1], powers[1][2],
-                                        cx[ic], cy[ic], cz[ic], 0, 0, 0,
-                                        max_a_l, max_c_l, max_m_l, AB, CD, derivative_plan.terms);
-                                }
-                                derivative_plan.offsets.push_back(derivative_plan.terms.size());
-                            }
-                            powers[center][axis] = power;
+                int powers[2][3] = {{ax[ia], ay[ia], az[ia]}, {bx[ib], by[ib], bz[ib]}};
+                if (response->order == 2) {
+                    for (int u = 0; u < 6; ++u) for (int v = u; v < 6; ++v)
+                        for (int su : {1,-1}) for (int sv : {1,-1}) {
+                            const int pu = powers[u/3][u%3];
+                            powers[u/3][u%3] += su;
+                            const int pv = powers[v/3][v%3];
+                            powers[v/3][v%3] += sv;
+                            if (pu+su >= 0 && pv+sv >= 0)
+                                os_build_hrr_expansion(powers[0][0],powers[0][1],powers[0][2],
+                                    powers[1][0],powers[1][1],powers[1][2],
+                                    cx[0],cy[0],cz[0],0,0,0,
+                                    max_a_l,max_c_l,max_m_l,AB,CD,derivative_plan.terms);
+                            derivative_plan.offsets.push_back(derivative_plan.terms.size());
+                            powers[v/3][v%3] -= sv;
+                            powers[u/3][u%3] -= su;
                         }
+                    continue;
+                }
+                for (int center = 0; center < 2; ++center) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const int power = powers[center][axis];
+                        for (int shift : {1, -1}) {
+                            powers[center][axis] = power+shift;
+                            if (power+shift >= 0) {
+                                os_build_hrr_expansion(powers[0][0], powers[0][1], powers[0][2],
+                                    powers[1][0], powers[1][1], powers[1][2],
+                                    cx[0], cy[0], cz[0], 0, 0, 0,
+                                    max_a_l, max_c_l, max_m_l, AB, CD, derivative_plan.terms);
+                            }
+                            derivative_plan.offsets.push_back(derivative_plan.terms.size());
+                        }
+                        powers[center][axis] = power;
                     }
                 }
             }
@@ -5724,24 +5761,35 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
     const DerivativeRecurrencePlan* value_recurrence = &recurrence_plan;
     if (response) {
         auto& cache=*response->recipes;
-        const auto cached=cache.derivative_recurrences.find(recipe_key);
-        if (cached!=cache.derivative_recurrences.end()) {
+        // HRR can transfer zero through all B powers to A. On coincident
+        // centers every B power must transfer, preserving angular parity.
+        // Generate the shell targets once, independent of AB coefficients.
+        const bool coincident = AB[0] == 0. && AB[1] == 0. && AB[2] == 0.;
+        const std::array<int,4> key{lA + 16*derivative_order, lB, lC, 2*zero_axes + coincident};
+        const auto cached=cache.recurrences.find(key);
+        if (cached!=cache.recurrences.end()) {
             value_recurrence=&cached->second;
         } else {
             std::vector<std::vector<HrrExpansionTerm>> targets(1);
-            for (const auto& term : active_plan->terms)
-                targets[0].push_back({term.table_index,1.});
-            recurrence_plan.build(max_a_l,max_c_l,max_m_l,targets,{},true);
+            const int lowest = std::max(0, lA + (coincident ? lB : 0) - derivative_order);
+            for (int l=max_a_l; l>=lowest; l-=coincident ? 2 : 1)
+                for (int x=l; x>=0; --x) for (int y=l-x; y>=0; --y)
+                    for (int ic=0; ic<na; ++ic) {
+                        if (zero_axes & parity(x+cx[ic],y+cy[ic],l-x-y+cz[ic])) continue;
+                        targets[0].push_back({os_vrr_idx(x,y,l-x-y,cx[ic],cy[ic],cz[ic],
+                            0,max_a_l+1,max_c_l+1,max_m_l+1),1.});
+                    }
+            recurrence_plan.build(max_a_l,max_c_l,max_m_l,targets,{},true,zero_axes);
             const auto bytes=recurrence_plan.steps.capacity()*sizeof(DerivativeRecurrenceStep)
                 +(recurrence_plan.targets.capacity()+recurrence_plan.target_slots.capacity())*sizeof(std::size_t);
             if (cache.recurrence_bytes+bytes>8*1024*1024) {
-                cache.derivative_recurrences.clear();
+                cache.recurrences.clear();
                 cache.recurrence_bytes=0;
             }
-            value_recurrence=&cache.derivative_recurrences.emplace(recipe_key,std::move(recurrence_plan)).first->second;
+            value_recurrence=&cache.recurrences.emplace(key,std::move(recurrence_plan)).first->second;
             cache.recurrence_bytes+=bytes;
         }
-        batch_table->resize(value_recurrence->workspace_size);
+        batch_table->resize(ranges*value_recurrence->workspace_size);
     }
     if (!response && value_recipes) {
         recipe_key[0] = lA;
@@ -5817,9 +5865,17 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
     const bool derivative_contraction=response && npq*aux_nprim[a0]>1
         && std::isfinite(component_scales[p0]) && std::isfinite(component_scales[q0])
         && std::isfinite(aux_component_scales[a0])
-        && channels*vrr_table_size*sizeof(double)<=32*1024*1024;
-    std::vector<double> derivative_values;
-    if (derivative_contraction) derivative_values.assign(channels*vrr_table_size,0.);
+        && channels*ranges*vrr_table_size*sizeof(double)<=32*1024*1024;
+    if (derivative_contraction) {
+        // Only HRR targets are read. Reuse the shell workspace and clear
+        // those slots, avoiding a full VRR table fill per shell triplet.
+        if (contracted_values->size() < channels*ranges*vrr_table_size)
+            contracted_values->resize(channels*ranges*vrr_table_size);
+        for (int k=0; k<channels; ++k)
+            for (auto target : value_recurrence->targets)
+                for (int r=0;r<ranges;++r)
+                    (*contracted_values)[ranges*(k*vrr_table_size + target)+r] = 0.;
+    }
     std::vector<double> shell_curvature;
     if (response && response->order==2) shell_curvature.assign(response->nobservable*36,0.);
     if (early_contraction) contracted_values->assign(value_recurrence->targets.size(), 0.);
@@ -5885,11 +5941,13 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                 for (std::size_t t = 0; t < value_recurrence->targets.size(); ++t)
                     vrr_table[value_recurrence->targets[t]] = (*contracted_values)[t];
             } else if (response || value_recipes) {
-                value_recurrence->evaluate(batch_table->data(), max_m_l, pq_p[idx_pq], cexp,
+                value_recurrence->evaluate<ranges>(batch_table->data(), max_m_l, pq_p[idx_pq], cexp,
                     zeta, T, base_pref, PA, QC, PQ, omega);
                 if (!early_contraction && !derivative_contraction)
                     for (std::size_t t = 0; t < value_recurrence->targets.size(); ++t)
-                        vrr_table[value_recurrence->targets[t]] = (*batch_table)[value_recurrence->target_slots[t]];
+                        for (int r=0;r<ranges;++r)
+                            vrr_table[ranges*value_recurrence->targets[t]+r] =
+                                (*batch_table)[ranges*value_recurrence->target_slots[t]+r];
             } else {
                 std::fill(vrr_table, vrr_table + vrr_table_size, 0.0);
                 os_fill_vrr_table(
@@ -5914,8 +5972,9 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                 const double weight=weights[p0*max_prim+ip]*weights[q0*max_prim+iq]
                     *aux_weights[a0*aux_max_prim+iap];
                 for (int k=0;k<channels;++k) for (std::size_t t=0;t<value_recurrence->targets.size();++t)
-                    derivative_values[k*vrr_table_size+value_recurrence->targets[t]] +=
-                        weight*powers[k]*(*batch_table)[value_recurrence->target_slots[t]];
+                    for (int r=0;r<ranges;++r)
+                        (*contracted_values)[ranges*(k*vrr_table_size+value_recurrence->targets[t])+r] +=
+                            weight*powers[k]*(*batch_table)[ranges*value_recurrence->target_slots[t]+r];
                 if (response->profile) response->profile->seconds[2*(response->order-1)] += derivative_elapsed(recurrence_start);
                 if (idx_pq+1!=npq || iap+1!=aux_nprim[a0]) continue;
             }
@@ -5959,19 +6018,21 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                             int powers[2][3] = {{ax[ia], ay[ia], az[ia]},
                                                 {bx[ib], by[ib], bz[ib]}};
                             auto evaluate = [&](std::size_t recipe,int channel=0) {
-                                const double* table=derivative_contraction ? derivative_values.data()+channel*vrr_table_size : vrr_table;
-                                double value = 0.;
+                                const double* table=derivative_contraction ? contracted_values->data()+ranges*channel*vrr_table_size : vrr_table;
+                                table += ranges*ic*(max_m_l+1);
+                                std::array<double,ranges> value{};
                                 for (auto i = active_plan->offsets[recipe];
                                      i < active_plan->offsets[recipe+1]; ++i) {
                                     const auto& term = active_plan->terms[i];
-                                    value += term.coefficient*table[term.table_index];
+                                    for (int r=0;r<ranges;++r)
+                                        value[r] += term.coefficient*table[ranges*term.table_index+r];
                                 }
                                 return value;
                             };
                             if (response->order == 2) {
                                 const npy_intp atoms[2] = {atom_a,atom_b};
                                 const double exponents[2] = {pq_a[idx_pq],pq_b[idx_pq]};
-                                std::size_t recipe = ((ia*nq+ib)*na+ic)*84;
+                                std::size_t recipe = (ia*nq+ib)*84;
                                 for (int u = 0; u < 6; ++u) for (int v = u; v < 6; ++v) {
                                     if (atoms[u/3] == atom_c || atoms[v/3] == atom_c) {
                                         recipe += 4;
@@ -5986,7 +6047,7 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                                         if (su==1 && sv==1) channel=3+u/3+v/3;
                                         else if (su==1) channel=1+u/3;
                                         else if (sv==1) channel=1+v/3;
-                                        if (cu!=0. && cv!=0.) derivative += cu*cv*evaluate(recipe,channel);
+                                        if (cu!=0. && cv!=0.) derivative += cu*cv*evaluate(recipe,channel)[0];
                                         ++recipe;
                                     }
                                     for (npy_intp o = 0; o < response->nobservable; ++o) {
@@ -5997,31 +6058,55 @@ bool compute_shell_triplet_vrr_hrr_into_j3(
                                 }
                                 continue;
                             }
+                            // A first derivative flips parity along its own axis.
+                            const int odd = zero_axes & parity(ax[ia]+bx[ib]+cx[ic],
+                                ay[ia]+by[ib]+cy[ic], az[ia]+bz[ib]+cz[ic]);
+                            if (odd & ~response->axis_mask) continue;
                             for (int center = 0; center < 2; ++center) {
                                 const auto atom = center == 0 ? atom_a : atom_b;
                                 if (atom == atom_c) continue;
-                                if (response->first_three && atom!=response->direction/3 && atom_c!=response->direction/3) continue;
+                                if (response->first_three && !response->center_components &&
+                                    atom!=response->direction/3 && atom_c!=response->direction/3) continue;
                                 const double exponent = center == 0 ? pq_a[idx_pq] : pq_b[idx_pq];
                                 for (int axis = 0; axis < 3; ++axis) {
+                                    if (odd != (zero_axes & (1 << axis))) continue;
+                                    if (response->axis_index[axis] < 0) continue;
                                     if (response->first_three && response->first_count==1 && axis != response->direction%3) continue;
                                     const int power = powers[center][axis];
-                                    const auto recipe = (((ia*nq+ib)*na+ic)*6+center*3+axis)*2;
-                                    double derivative = (derivative_contraction ? 1. : 2*exponent)*evaluate(recipe,1+center);
-                                    if (power) derivative -= power*evaluate(recipe+1);
+                                    const auto recipe = ((ia*nq+ib)*6+center*3+axis)*2;
+                                    auto derivative = evaluate(recipe,1+center);
+                                    if (!derivative_contraction)
+                                        for (double& d : derivative) d *= 2*exponent;
+                                    if (power) {
+                                        const auto lower = evaluate(recipe+1);
+                                        for (int r=0;r<ranges;++r) derivative[r] -= power*lower[r];
+                                    }
+                                    for (double& d : derivative) d *= prefac;
                                     if (response->first_three) {
+                                        if (response->center_components) {
+                                            // The auxiliary derivative is minus the sum of both
+                                            // primary derivatives. Equal-center terms cancel.
+                                            if (response->component_row[aux_i] < 0) continue;
+                                            const int plane = center*response->component_axes + response->axis_index[axis];
+                                            const auto row = plane*response->component_rows + response->component_row[aux_i];
+                                            response->first_three[row*npair+pair] += derivative[0];
+                                            if constexpr (ranges == 2)
+                                                response->second_three[row*npair+pair] += derivative[1];
+                                            continue;
+                                        }
                                         const auto target = response->direction/3;
                                         if (response->occupied) {
-                                            occupied_shell[((axis*na+ic)*np+ia)*nq+ib] += prefac*derivative*
+                                            occupied_shell[((axis*na+ic)*np+ia)*nq+ib] += derivative[0]*
                                                 (int(atom==target)-int(atom_c==target));
                                             continue;
                                         }
                                         const auto offset=response->first_count==1 ? 0 : axis*naux*npair;
-                                        response->first_three[offset+aux_i*npair+pair] += prefac*derivative*
+                                        response->first_three[offset+aux_i*npair+pair] += derivative[0]*
                                             (int(atom==target)-int(atom_c==target));
                                         continue;
                                     }
                                     for (npy_intp o = 0; o < response->nobservable; ++o) {
-                                        const double value = prefac*derivative*
+                                        const double value = derivative[0]*
                                             response->three_weights[(o*naux+aux_i)*npair+pair];
                                         response->gradient[(o*response->natom+atom)*3+axis] += value;
                                         // Translational invariance includes the moving auxiliary center.
@@ -6202,19 +6287,33 @@ bool compute_ri_j3_shell_blocked(
     for (const auto& block : shell_blocks) primary_l = std::max(primary_l, block.l);
     for (const auto& block : aux_shell_blocks) auxiliary_l = std::max(auxiliary_l, block.l);
     const int order = response ? response->order : 0;
-    const bool reuse_workspace = !response && workers > 1;
-    const int max_a = (reuse_workspace ? std::min(2*primary_l, OS_VRR_PAIR_MAX_L)
-                                      : OS_VRR_PAIR_MAX_L) + order;
-    const int max_c = reuse_workspace ? std::min(auxiliary_l, OS_VRR_PAIR_MAX_L)
-                                     : OS_VRR_PAIR_MAX_L;
-    const std::size_t vrr_table_cap = os_vrr_table_size(max_a, max_c, max_a+max_c);
+    // A primary shell pair owns disjoint columns in every component plane.
+    // Only contracted gradient sums require thread-local output and reduction.
+    const bool parallel_response = response && workers > 1 && order == 1
+        && (!response->first_three || response->center_components);
+    const bool parallel_gradient = parallel_response && !response->first_three;
+    const bool reuse_workspace = workers > 1 && (!response || parallel_response);
+    const int max_a = std::min(2*primary_l, OS_VRR_PAIR_MAX_L) + order;
+    const int max_c = std::min(auxiliary_l, OS_VRR_PAIR_MAX_L);
+    // The paired derivative uses adjacent Coulomb and erfc lanes with the
+    // same shell plan, primitive products and horizontal transfers.
+    const bool paired = response && response->second_three;
+    const auto triplet = paired ? compute_shell_triplet_vrr_hrr_into_j3<2>
+                                : compute_shell_triplet_vrr_hrr_into_j3<1>;
+    const std::size_t vrr_table_cap = (paired ? 2 : 1)*os_vrr_table_size(max_a, max_c, max_a+max_c);
     struct Workspace {
         RIHRRCache recipes;
         std::vector<double> vrr_table, shell_values, contracted_values, batch_table;
+        std::vector<double> gradient;
+        DerivativeProfile profile;
     };
     // Recipes and scratch belong to this build, never to a geometry-global cache.
     std::vector<Workspace> workspaces(
-        reuse_workspace ? std::min<npy_intp>(workers, nshell*(nshell+1)/2) : 0);
+        reuse_workspace ? std::min<npy_intp>(workers, nshell*(nshell+1)/2) : 1);
+    if (parallel_gradient) {
+        for (auto& workspace : workspaces)
+            workspace.gradient.resize(response->nobservable * response->natom * 3);
+    }
     const npy_intp npair = nao * (nao + 1) / 2;
 
     // Sparse rows retain the established AO ordering and normalization.
@@ -6268,6 +6367,19 @@ bool compute_ri_j3_shell_blocked(
         }
     }
     const npy_intp spherical_pairs = nsph * (nsph + 1) / 2;
+    // Reject only shells whose every component fails the existing Schwarz test.
+    // The gradient path has its own center and weight selection rules.
+    const bool screen_shells = !response && screen_tol > 0.;
+    std::vector<double> aux_bounds;
+    double max_aux = 0.;
+    if (screen_shells) {
+        aux_bounds.resize(naux);
+        for (const auto& a : aux_shell_blocks) {
+            const double bound = *std::max_element(aux_diag+a.start, aux_diag+a.stop);
+            aux_bounds[a.start] = bound;
+            max_aux = std::max(max_aux, bound);
+        }
+    }
     std::vector<npy_intp> row_ends(nshell);
     if (sink) {
         npy_intp end = 0;
@@ -6304,7 +6416,7 @@ bool compute_ri_j3_shell_blocked(
             if (!output_block) return false;
             j3 = static_cast<double*>(PyArray_DATA(output_block.obj));
         }
-        const npy_intp row_stop = reuse_workspace && sink ? shell_stop : ish+1;
+        const npy_intp row_stop = parallel_response ? nshell : (reuse_workspace && sink ? shell_stop : ish+1);
         struct PairTask { npy_intp row, column; double cost; };
         std::vector<PairTask> tasks;
         if (reuse_workspace) {
@@ -6325,8 +6437,14 @@ bool compute_ri_j3_shell_blocked(
         std::atomic<npy_intp> next{0};
         std::atomic<bool> success{true};
         auto evaluate = [&](int worker) {
-            Workspace serial_workspace;
-            auto& workspace = reuse_workspace ? workspaces[worker] : serial_workspace;
+            auto& workspace = workspaces[worker];
+            RIGradientContraction local_response{};
+            if (parallel_response) {
+                local_response = *response;
+                local_response.recipes = &workspace.recipes;
+                if (parallel_gradient) local_response.gradient = workspace.gradient.data();
+                local_response.profile = response->profile ? &workspace.profile : nullptr;
+            }
             auto& recipes = workspace.recipes;
             auto& vrr_table = workspace.vrr_table;
             auto& shell_values = workspace.shell_values;
@@ -6334,8 +6452,12 @@ bool compute_ri_j3_shell_blocked(
             auto& batch_table = workspace.batch_table;
             if (vrr_table.empty()) vrr_table.resize(vrr_table_cap);
             const npy_intp count = reuse_workspace ? tasks.size() : ish+1;
-            for (npy_intp cursor = reuse_workspace ? next.fetch_add(1) : 0; cursor < count;
-                 cursor = reuse_workspace ? next.fetch_add(1) : cursor+1) {
+            // Fix the summation order of each partial force across repeated trajectories.
+            auto next_task = [&](npy_intp previous) -> npy_intp {
+                if (parallel_gradient) return previous < 0 ? worker : previous+nthread;
+                return reuse_workspace ? next.fetch_add(1) : previous+1;
+            };
+            for (npy_intp cursor = next_task(-1); cursor < count; cursor = next_task(cursor)) {
                 const npy_intp row = reuse_workspace ? tasks[cursor].row : ish;
                 const npy_intp jsh = reuse_workspace ? tasks[cursor].column : cursor;
                 const ShellBlock& p_block = shell_blocks[row];
@@ -6351,13 +6473,25 @@ bool compute_ri_j3_shell_blocked(
                 const std::size_t off = static_cast<std::size_t>(idx) * static_cast<std::size_t>(pair_cap);
                 const auto np = p_block.stop - p_block.start;
                 const auto nq = q_block.stop - q_block.start;
+                double max_pair = 0.;
+                if (screen_shells) {
+                    for (auto i = p_block.start; i < p_block.stop; ++i)
+                        for (auto j = q_block.start; j < q_block.stop; ++j)
+                            max_pair = std::max(max_pair, pair_bounds[i*nao+j]);
+                    if (max_pair*max_aux < screen_tol) continue;
+                }
                 for (const ShellBlock& aux_block : aux_shell_blocks) {
+                    if (screen_shells && max_pair*aux_bounds[aux_block.start] < screen_tol)
+                        continue;
                     const auto na = aux_block.stop - aux_block.start;
                     if (response && response->first_three) {
+                        const auto p = response->primary_atoms[p_block.start];
+                        const auto q = response->primary_atoms[q_block.start];
+                        const auto a = response->auxiliary_atoms[aux_block.start];
+                        if (p == a && q == a) continue;
+                        if (response->auxiliary_centers && !response->auxiliary_centers[a]) continue;
                         const int target=response->direction/3;
-                        if (response->primary_atoms[p_block.start]!=target &&
-                            response->primary_atoms[q_block.start]!=target &&
-                            response->auxiliary_atoms[aux_block.start]!=target) continue;
+                        if (!response->center_components && p!=target && q!=target && a!=target) continue;
                     } else if (response) {
                         bool needed = false;
                         for (npy_intp a = aux_block.start; a < aux_block.stop && !needed; ++a)
@@ -6371,7 +6505,7 @@ bool compute_ri_j3_shell_blocked(
                         if (!needed) continue;
                     }
                     if (projected_output) shell_values.assign(na * np * nq, 0.0);
-                    const bool ok = compute_shell_triplet_vrr_hrr_into_j3(
+                    const bool ok = triplet(
                         shells,
                         origins,
                         weights,
@@ -6406,7 +6540,7 @@ bool compute_ri_j3_shell_blocked(
                         pair_geom.n[static_cast<std::size_t>(idx)],
                         vrr_table.data(),
                         vrr_table.size(),
-                        response,
+                        parallel_response ? &local_response : response,
                         projected_output ? shell_values.data() : nullptr,
                         response ? nullptr : &recipes,
                         component_scales.data(),
@@ -6438,9 +6572,9 @@ bool compute_ri_j3_shell_blocked(
         try {
 #ifdef _OPENMP
             if (use_openmp && nthread > 1) {
-#pragma omp parallel num_threads(nthread)
-                {
-                    try { evaluate(omp_get_thread_num()); }
+#pragma omp parallel for schedule(static, 1) num_threads(nthread)
+                for (int worker = 0; worker < nthread; ++worker) {
+                    try { evaluate(worker); }
                     catch (...) {
 #pragma omp critical(ri_scheduler_error)
                         { if (!error) error = std::current_exception(); }
@@ -6460,6 +6594,15 @@ bool compute_ri_j3_shell_blocked(
             Py_DECREF(result);
         }
         ish = row_stop-1;
+    }
+    if (parallel_response) {
+        for (const auto& workspace : workspaces) {
+            for (std::size_t i=0; i<workspace.gradient.size(); ++i)
+                response->gradient[i] += workspace.gradient[i];
+            if (response->profile)
+                for (std::size_t i=0; i<workspace.profile.seconds.size(); ++i)
+                    response->profile->seconds[i] += workspace.profile.seconds[i];
+        }
     }
     return true;
 }
@@ -10990,7 +11133,8 @@ bool compute_directional_shell_quartet_derivatives(
     std::atomic<std::size_t>* screened = nullptr,
     npy_intp derivative_pair = -1,
     const std::vector<npy_intp>* derivative_pairs = nullptr,
-    std::size_t* workspace_peak = nullptr
+    std::size_t* workspace_peak = nullptr,
+    double omega = 0.
 ) {
     const int max_a_l = pblk.l + qblk.l + order;
     const int max_c_l = rblk.l + sblk.l + order;
@@ -11605,7 +11749,7 @@ bool compute_directional_shell_quartet_derivatives(
             if (batched) {
                 const int i = batch.size++;
                 double boys[2*OS_VRR_PAIR_MAX_L+1];
-                fill_boys_values(max_m_l, alpha*(pqx*pqx+pqy*pqy+pqz*pqz), boys);
+                range_boys_values(max_m_l, alpha*(pqx*pqx+pqy*pqy+pqz*pqz), alpha, omega, boys);
                 for (int m = 0; m <= max_m_l; ++m) batch_table[m*batch_width+i] = base_pref*boys[m];
                 batch.ratio[0][i] = rs_p[idx_rs]/zeta;
                 batch.ratio[1][i] = pq_p[idx_pq]/zeta;
@@ -11629,7 +11773,7 @@ bool compute_directional_shell_quartet_derivatives(
             }
             if (recurrence) {
                 recurrence->evaluate(vrr_table.data(), max_m_l, pq_p[idx_pq], rs_p[idx_rs], zeta,
-                    alpha*(pqx*pqx+pqy*pqy+pqz*pqz), base_pref, PA, QC, PQ);
+                    alpha*(pqx*pqx+pqy*pqy+pqz*pqz), base_pref, PA, QC, PQ, omega);
             } else if (use_vrr && !use_rys) {
                 os_fill_vrr_table(
                     vrr_table.data(),
@@ -11643,7 +11787,7 @@ bool compute_directional_shell_quartet_derivatives(
                     base_pref,
                     PA,
                     QC,
-                    PQ
+                    PQ, omega
                 );
             }
             const double exponents[4] = {
@@ -11940,6 +12084,7 @@ struct PairColumnProjection {
     bool early_contraction = true;
     int derivative_kernel = 0;
     double screen_tol = 0.;
+    double omega = 0.;
     std::atomic<std::size_t>* screened = nullptr;
     std::size_t* task_count = nullptr;
     std::atomic<std::size_t>* plan_hits = nullptr;
@@ -12217,7 +12362,7 @@ bool compute_directional_eri_derivatives_blocked(
                             screen_budget, projection ? projection->screened : nullptr,
                             projection ? projection->derivative_pair : -1,
                             projection ? projection->derivative_pairs : nullptr,
-                            &workspace_peak
+                            &workspace_peak, projection ? projection->omega : 0.
                         )) {
                         failed.store(true, std::memory_order_relaxed);
                         break;
@@ -13716,11 +13861,15 @@ PyObject* compute_eri_derivative_columns(PyObject*, PyObject* args) {
     PyObject* pairs_obj = Py_None;
     int workers = 1;
     int early_contraction = 1, derivative_kernel = 0;
-    double screen_tol = 0.;
+    double screen_tol = 0., omega = 0.;
     int report = 0, order = 1, derivative_pair = -1;
-    if (!PyArg_ParseTuple(args, "OOOOOOOOO|iOpidpiiO", &s, &o, &e, &w, &n, &a, &d, &t, &p, &workers, &sensitivity_obj,
-                         &early_contraction, &derivative_kernel, &screen_tol, &report, &order, &derivative_pair, &pairs_obj))
+    if (!PyArg_ParseTuple(args, "OOOOOOOOO|iOpidpiiOd", &s, &o, &e, &w, &n, &a, &d, &t, &p, &workers, &sensitivity_obj,
+                         &early_contraction, &derivative_kernel, &screen_tol, &report, &order, &derivative_pair, &pairs_obj, &omega))
         return nullptr;
+    if (!std::isfinite(omega) || omega < 0. || (omega && (derivative_kernel != 0 || screen_tol != 0.))) {
+        PyErr_SetString(PyExc_ValueError, "Short-range derivative columns require unscreened VRR.");
+        return nullptr;
+    }
     if ((order != 1 && order != 2) || (order == 2 && screen_tol != 0.)
         || workers < 1 || derivative_kernel < 0 || derivative_kernel > 1 || !std::isfinite(screen_tol) || screen_tol < 0.
         || (screen_tol > 0. && (!early_contraction || sensitivity_obj == Py_None))) {
@@ -13820,6 +13969,12 @@ PyObject* compute_eri_derivative_columns(PyObject*, PyObject* args) {
             selected_derivatives.push_back(values[2*i]*nmodes+values[2*i+1]);
         }
     }
+    for (const auto& block : blocks) {
+        if (omega && 2*block.l+order > OS_VRR_PAIR_MAX_L) {
+            PyErr_SetString(PyExc_NotImplementedError, "Short-range derivative shell exceeds VRR angular capacity.");
+            return nullptr;
+        }
+    }
     npy_intp dims[4] = {derivative_pair < 0 ? nmodes : 1,
                        derivative_pair < 0 ? nmodes : 1, ncolumn, npair};
     if (!selected_derivatives.empty()) { dims[0]=selected_derivatives.size(); dims[1]=1; }
@@ -13843,6 +13998,7 @@ PyObject* compute_eri_derivative_columns(PyObject*, PyObject* args) {
         projection.early_contraction = early_contraction;
         projection.derivative_kernel = derivative_kernel;
         projection.screen_tol = screen_tol;
+        projection.omega = omega;
         projection.screened = &screened;
         projection.task_count = &task_count;
         projection.plan_hits = &plan_hits;
@@ -14205,6 +14361,7 @@ PyObject* compute_directional_eri_derivative_scalar(PyObject*, PyObject* args) {
 
 PyObject* compute_directional_one_electron_derivatives(PyObject*, PyObject* args) {
     PyObject* density_obj = Py_None;
+    PyObject* support_obj = Py_None;
     PyObject* shells_obj = nullptr;
     PyObject* origins_obj = nullptr;
     PyObject* exps_obj = nullptr;
@@ -14219,7 +14376,7 @@ PyObject* compute_directional_one_electron_derivatives(PyObject*, PyObject* args
     int workers = 1;
     if (!PyArg_ParseTuple(
             args,
-            "OOOOOOOOOiii|O",
+            "OOOOOOOOOiii|OO",
             &shells_obj,
             &origins_obj,
             &exps_obj,
@@ -14232,7 +14389,8 @@ PyObject* compute_directional_one_electron_derivatives(PyObject*, PyObject* args
             &kernel,
             &order,
             &workers,
-            &density_obj
+            &density_obj,
+            &support_obj
         )) {
         return nullptr;
     }
@@ -14300,6 +14458,15 @@ PyObject* compute_directional_one_electron_derivatives(PyObject*, PyObject* args
             return nullptr;
         }
     }
+    ArrayRef support;
+    if (support_obj != Py_None) {
+        support.obj = reinterpret_cast<PyArrayObject*>(PyArray_FROM_OTF(support_obj, NPY_BOOL, NPY_ARRAY_IN_ARRAY));
+        if (!support) return nullptr;
+        if (order!=1 || PyArray_NDIM(support.obj)!=1 || PyArray_DIM(support.obj,0)!=nao*(nao+1)/2) {
+            PyErr_SetString(PyExc_ValueError,"First derivatives require one support flag per packed AO pair.");
+            return nullptr;
+        }
+    }
     npy_intp dims1[3] = {nmodes, nao, nao};
     npy_intp dims2[4] = {nmodes, nmodes, nao, nao};
     PyObject* out_obj = PyArray_ZEROS(
@@ -14332,7 +14499,8 @@ PyObject* compute_directional_one_electron_derivatives(PyObject*, PyObject* args
         order,
         std::max(1, workers),
         static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(out_obj))),
-        density ? static_cast<const double*>(PyArray_DATA(density.obj)) : nullptr
+        density ? static_cast<const double*>(PyArray_DATA(density.obj)) : nullptr,
+        support ? static_cast<const npy_bool*>(PyArray_DATA(support.obj)) : nullptr
     );
     Py_END_ALLOW_THREADS
     if (!ok) {
@@ -16007,9 +16175,9 @@ PyObject* contract_veff_s8_occ(PyObject*, PyObject* args) {
 }
 
 PyObject* contract_jk_ri_occupied(PyObject*, PyObject* args) {
-    PyObject *pairs_obj, *coeff_obj, *gemm_capsule, *syrk_capsule;
+    PyObject *pairs_obj, *coeff_obj, *gemm_capsule = nullptr, *syrk_capsule = nullptr;
     int workers;
-    if (!PyArg_ParseTuple(args, "OOiOO", &pairs_obj, &coeff_obj, &workers,
+    if (!PyArg_ParseTuple(args, "OOi|OO", &pairs_obj, &coeff_obj, &workers,
                           &gemm_capsule, &syrk_capsule)) return nullptr;
     ArrayRef pairs(pairs_obj, NPY_DOUBLE, NPY_ARRAY_CARRAY_RO);
     ArrayRef coeff(coeff_obj, NPY_DOUBLE, NPY_ARRAY_CARRAY_RO);
@@ -16029,14 +16197,26 @@ PyObject* contract_jk_ri_occupied(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "Inconsistent occupied RI dimensions.");
         return nullptr;
     }
-    void* gemm_ptr = PyCapsule_GetPointer(gemm_capsule, PyCapsule_GetName(gemm_capsule));
-    if (!gemm_ptr) return nullptr;
-    void* syrk_ptr = PyCapsule_GetPointer(syrk_capsule, PyCapsule_GetName(syrk_capsule));
-    if (!syrk_ptr) return nullptr;
     using Gemm = void (*)(char*, char*, int*, int*, int*, double*, double*, int*, double*, int*, double*, double*, int*);
     using Syrk = void (*)(char*, char*, int*, int*, double*, double*, int*, double*, double*, int*);
-    const auto gemm = reinterpret_cast<Gemm>(gemm_ptr);
-    const auto syrk = reinterpret_cast<Syrk>(syrk_ptr);
+    Gemm gemm = nullptr;
+    Syrk syrk = nullptr;
+    if (gemm_capsule && syrk_capsule) {
+        gemm = reinterpret_cast<Gemm>(PyCapsule_GetPointer(gemm_capsule, PyCapsule_GetName(gemm_capsule)));
+        if (!gemm) return nullptr;
+        syrk = reinterpret_cast<Syrk>(PyCapsule_GetPointer(syrk_capsule, PyCapsule_GetName(syrk_capsule)));
+        if (!syrk) return nullptr;
+    }
+#ifdef __APPLE__
+    else if (!gemm_capsule && !syrk_capsule) {
+        gemm = [](auto... arguments) { dgemm_(arguments...); };
+        syrk = [](auto... arguments) { dsyrk_(arguments...); };
+    }
+#endif
+    else {
+        PyErr_SetString(PyExc_TypeError, "Supply both BLAS functions for the occupied RI contraction.");
+        return nullptr;
+    }
     npy_intp dims[2] = {n, n};
     auto* j_obj = reinterpret_cast<PyArrayObject*>(PyArray_ZEROS(2, dims, NPY_DOUBLE, 0));
     auto* k_obj = reinterpret_cast<PyArrayObject*>(PyArray_ZEROS(2, dims, NPY_DOUBLE, 0));
@@ -16046,10 +16226,13 @@ PyObject* contract_jk_ri_occupied(PyObject*, PyObject* args) {
     auto* k = static_cast<double*>(PyArray_DATA(k_obj));
     auto* c = static_cast<double*>(PyArray_DATA(coeff.obj));
     auto* source = static_cast<double*>(PyArray_DATA(pairs.obj));
+    const npy_intp panel = workers == 1
+        ? std::max<npy_intp>(1, std::min<npy_intp>(p, (2*1024*1024/sizeof(double))/(n*(n+o))))
+        : 1;
     std::vector<double> dense, bc, jp;
     try {
-        dense.resize(static_cast<std::size_t>(n*n));
-        bc.resize(static_cast<std::size_t>(n*o));
+        dense.resize(static_cast<std::size_t>(panel*n*n));
+        bc.resize(static_cast<std::size_t>(panel*n*o));
         jp.resize(static_cast<std::size_t>(npair));
     } catch (const std::bad_alloc&) {
         Py_DECREF(j_obj); Py_DECREF(k_obj); return PyErr_NoMemory();
@@ -16061,7 +16244,40 @@ PyObject* contract_jk_ri_occupied(PyObject*, PyObject* args) {
     int ni = static_cast<int>(n), oi = static_cast<int>(o);
     PyThreadState* state = PyEval_SaveThread();
     try {
-        for (npy_intp aux = 0; aux < p; ++aux) {
+        if (panel > 1) {
+            // Store each AO row as (auxiliary, orbital). One GEMM transforms
+            // all factors in the panel, and one SYRK accumulates their exchange.
+            char normal = 'N', transpose = 'T', upper = 'U';
+            double one = 1., zero = 0.;
+            for (npy_intp first = 0; first < p; first += panel) {
+                const int block = static_cast<int>(std::min(panel, p-first));
+                int rows = ni*block, width = oi*block;
+                for (int a = 0; a < block; ++a) {
+                    const double* packed = source+(first+a)*npair;
+                    for (npy_intp i = 0; i < n; ++i) {
+                        double* row = dense.data()+(i*block+a)*n;
+                        const double* lower = packed+i*(i+1)/2;
+                        std::copy_n(lower, i+1, row);
+                        for (npy_intp q = 0; q < i; ++q)
+                            dense[(q*block+a)*n+i] = lower[q];
+                    }
+                }
+                gemm(&normal,&normal,&oi,&rows,&ni,&one,c,&oi,dense.data(),&ni,
+                     &zero,bc.data(),&oi);
+                syrk(&upper,&transpose,&ni,&width,&one,bc.data(),&width,&one,k,&ni);
+                for (int a = 0; a < block; ++a) {
+                    double charge = 0.;
+                    for (npy_intp i = 0; i < n; ++i) {
+                        const double* row = bc.data()+(i*block+a)*o;
+                        for (npy_intp m = 0; m < o; ++m) charge += c[i*o+m]*row[m];
+                    }
+                    const double* packed = source+(first+a)*npair;
+                    for (npy_intp pair = 0; pair < npair; ++pair)
+                        jp[pair] += charge*packed[pair];
+                }
+            }
+        }
+        else for (npy_intp aux = 0; aux < p; ++aux) {
             const double* packed = source+aux*npair;
             native_integral_worker_pool().run(count, [&](int worker) {
                 for (npy_intp start = worker*tile; start < n; start += count*tile) {
@@ -16860,7 +17076,8 @@ PyObject* compute_ri_tensors_packed(PyObject*, PyObject* args) {
 
     long long computed = 0;
     long long skipped = 0;
-    if (compute_ri_j3_shell_blocked(
+    // Cholesky response only needs the metric when the AO factors are available.
+    if (nao == 0 || compute_ri_j3_shell_blocked(
             shells_data,
             origins_data,
             exps_data,
@@ -16897,17 +17114,17 @@ PyObject* compute_ri_tensors_packed(PyObject*, PyObject* args) {
                         for (npy_intp a = 0; a < naux; ++a)
                             j3[a*npair+p*(p+1)/2+q] = 0.;
         }
-        for (npy_intp a = 0; a < naux; ++a) {
-            for (npy_intp p = 0; p < nao; ++p) {
+        // Count rejected components without a second traversal of all triplets.
+        if (screen_tol > 0.) {
+            std::sort(aux_diag.begin(), aux_diag.end());
+            for (npy_intp p = 0; p < nao; ++p)
                 for (npy_intp q = 0; q <= p; ++q) {
-                    if (screen_tol > 0.0 && bounds_data[p * nao + q] * aux_diag[a] < screen_tol) {
-                        ++skipped;
-                    } else {
-                        ++computed;
-                    }
+                    const double bound = bounds_data[p*nao+q];
+                    skipped += std::partition_point(aux_diag.begin(), aux_diag.end(),
+                        [&](double d) { return bound*d < screen_tol; }) - aux_diag.begin();
                 }
-            }
         }
+        computed = static_cast<long long>(npair)*naux - skipped;
         const double triplet_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - triplet_start).count();
         return Py_BuildValue("NNLLidd", metric_obj, j3_obj, computed, skipped, 1,
@@ -17071,8 +17288,9 @@ PyMethodDef methods[] = {
     {"compute_ri_tensors_packed", compute_ri_tensors_packed, METH_VARARGS, "Compute packed RI three-center tensors and the auxiliary Coulomb metric."},
     {"contract_ri_derivatives", contract_ri_derivatives, METH_VARARGS, "Contract RI three-center and metric derivatives into atomic gradients."},
     {"ri_derivative_columns", ri_derivative_columns, METH_VARARGS, "Evaluate one Cartesian RI derivative in packed AO pairs."},
-    {"contract_hermitian_s8", contract_hermitian_s8, METH_VARARGS, "K and optional J from real s8 ERIs and a Hermitian AO density."},
+    {"ri_center_panels", ri_center_panels, METH_VARARGS, "Gather moving RI rows and packed pairs with destination screening."},
     {"contract_jk_s8", contract_jk_s8, METH_VARARGS, "Contract eight-fold packed ERIs with a density matrix."},
+    {"contract_hermitian_s8", contract_hermitian_s8, METH_VARARGS, "K and optional J from real s8 ERIs and a Hermitian AO density."},
     {"contract_veff_s8", contract_veff_s8, METH_VARARGS, "Contract eight-fold packed ERIs with a density matrix and return J - 0.5 K."},
     {"contract_veff_s8_occ", contract_veff_s8_occ, METH_VARARGS, "Contract eight-fold packed ERIs for an occupied RHF MO density and return J - 0.5 K."},
     {"contract_jk_ri_occ_packed", contract_jk_ri_occ_packed, METH_VARARGS, "Contract packed RI factors for occupied MO density."},

@@ -106,16 +106,25 @@ def test_cholesky_response_reuses_fitted_factors(monkeypatch):
                            'ri_metric_solver': 'cholesky', 'ri_storage': 'packed'})
     tensors = eri_response._ri_tensors
     calls = []
-    def metric_only(primary, auxiliary):
+    def metric_only(primary, auxiliary, *, omega):
         assert len(primary) == 0
+        assert omega == 0.
         calls.append(True)
         return tensors(primary, auxiliary)
     monkeypatch.setattr(eri_response, '_ri_tensors', metric_only)
     response = CoulombIntegrals(mol)
     response._prepare_ri()
-    assert calls == [True]
+    assert calls == []
     assert response._ri[4] is None
-    np.testing.assert_array_equal(response._ri[6], np.asarray(mol.eri_factors))
+    assert response._expanded_factors is None
+    np.testing.assert_array_equal(response.ri_response_factors, np.asarray(mol.eri_factors))
+    # A disk-loaded fit lacks the build-time data. Rebuild the metric only.
+    monkeypatch.delattr(mol, '_ri_metric_data')
+    rebuilt = CoulombIntegrals(mol)
+    rebuilt._prepare_ri()
+    assert calls == [True]
+    np.testing.assert_array_equal(rebuilt._ri[5], response._ri[5])
+    np.testing.assert_array_equal(rebuilt._ri_pair_mask, response._ri_pair_mask)
 
 
 @pytest.mark.parametrize('proportional', [False, True])

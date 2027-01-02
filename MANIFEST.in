@@ -17,6 +17,9 @@ recursive-include pyqed/qchem/basis_set *.gbs *.txt
 recursive-include pyqed/qchem/H2 *.in
 
 include pyqed/_dop853.hpp
+include pyqed/qchem/_boys.hpp
+include pyqed/qchem/_rys3_cheb.hpp
+include pyqed/qchem/short_range_boys.h
 include pyqed/qchem/ri_derivatives.hpp
 include pyqed/heom/_heom_cpp.cpp
 include pyqed/letta/_conditional_gauge_cpp.cpp
@@ -44,6 +47,8 @@ include pyqed/qchem/_basis_cy.pyx
 include pyqed/qchem/_casscf_cpp.cpp
 include pyqed/qchem/_gdf_cpp.cpp
 include pyqed/qchem/_integrals.cpp
+include pyqed/qchem/_ao2mo.cpp
+include pyqed/qchem/gaussian_grid.cpp
 include pyqed/qchem/_rys_cy.c
 include pyqed/qchem/_rys_cy.pyx
 
@@ -64,5 +69,7 @@ include pyqed/gw/bse_contractions.cpp
 include pyqed/gw/contour_contractions.cpp
 include pyqed/gw/dyson.cpp
 include pyqed/linalg/row_product.hpp
+include pyqed/linalg/matrix_product.hpp
+include pyqed/linalg/matrix_product.cpp
 
 include pyqed/qchem/mcscf/schur_gpu.cu

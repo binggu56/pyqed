@@ -41,9 +41,9 @@ def test_native_tddft_excited_state_gradients_match_pyscf():
     tda = TDA(mf).run(nstates=1)
     tddft = TDDFT(mf).run(nstates=1)
 
-    g0 = tddft.nuc_grad_method().kernel(state=0)
-    g_tda = tda.nuc_grad_method().kernel(state=1)
-    g_tddft = tddft.nuc_grad_method().kernel(state=1)
+    g0 = tddft.grad(state=0)
+    g_tda = tda.grad(state=1)
+    g_tddft = tddft.grad(state=1)
 
     pmol = mol.topyscf()
     pmf = pyscf_dft.RKS(pmol)
@@ -76,8 +76,8 @@ def test_native_tddft_native_gradient_backend_is_default():
     mf = RKS(mol, xc='lda').run()
     tddft = TDDFT(mf).run(nstates=1)
 
-    np.testing.assert_allclose(tddft.nuc_grad(backend='native').run(state=1),
-                               tddft.nuc_grad().run(state=1))
+    np.testing.assert_allclose(tddft.grad(state=1, backend='native'),
+                               tddft.grad())
 
 
 def _align_transition_rows(reference, values):

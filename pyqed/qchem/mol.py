@@ -1431,8 +1431,10 @@ class Molecule:
             ``eri_representation``, ``aosym``, ``low_rank_tol``,
             ``eri_screen_tol``, ``direct_scf_tol``, ``workers``,
             ``rys_cache_mib``, and ``rys_spherical_cache_mib``.
-        eri : {'auto', 'dense', 's4', 's8', 'direct', 'factors', 'cd', 'ri'}, optional
-            Short alias for the native ``eri_representation`` option.
+        eri : {'auto', 'none', 'dense', 's4', 's8', 'direct', 'factors', 'cd', 'ri'}, optional
+            Short alias for the native ``eri_representation`` option. Use
+            ``eri='none'`` to build the AO basis and one-electron integrals
+            for cross-geometry projections without computing ERIs.
         workers : int, optional
             Integral worker count; one selects serial execution.
         aosym : {'s1', 's4', 's8'}, optional
@@ -1488,6 +1490,7 @@ class Molecule:
         self._builtin_build_info = None
         self._native_build_info = None
         self._short_range_exchange = None
+        self._ri_metric_data = {}
         self.symmetry_info = None
         self.groupname = None
         self.irrep_names = None
@@ -1954,6 +1957,8 @@ class Molecule:
 
         # Invalidate AO integral data; low-rank history is preserved separately
         # and keyed by geometry/build settings.
+        self._ri_metric_data = {}
+        self._short_range_exchange = None
         self.overlap = None
         self.hcore = None
         self.eri = None
@@ -2234,8 +2239,11 @@ class Molecule:
     def UHF(self):
         return UHF(self)
 
-    def RKS(self):
-        pass
+    def RKS(self, xc='lda_x', *, grid=None, init_guess='hcore'):
+        """Create a restricted Kohn–Sham driver on this built molecule."""
+        from .dft import RKS
+
+        return RKS(self, xc=xc, grid=grid, init_guess=init_guess)
 
     def UKS(self):
         pass
@@ -2265,6 +2273,18 @@ def energy_nuc(atcoords, atnums):
     at_charges = np.triu(atnums[:, None] * atnums)[np.where(rab > 0)]
     nn_e = np.sum(at_charges / rab[rab > 0])
     return nn_e
+
+def _gradient_atom_indices(mol, atmlst):
+    """Normalize an ordered atom selection for Cartesian gradient rows."""
+    from numbers import Integral
+    if atmlst is None:
+        return list(range(mol.natom))
+    atoms = list(atmlst)
+    if any(isinstance(a, bool) or not isinstance(a, Integral) or not 0 <= a < mol.natom
+           for a in atoms):
+        raise ValueError('atmlst contains an invalid atom index.')
+    return atoms
+
 
 def grad_nuc(mol, atmlst=None):
     '''

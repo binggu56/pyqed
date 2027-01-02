@@ -2,8 +2,8 @@
 
 This is an adaptation of the PWA and quadratic-response (QRA) equations in
 X. Zhang and J. M. Herbert, J. Chem. Phys. 142, 064109 (2015),
-doi:10.1063/1.4907376. Native pure-LDA PWA contracts Eq. (33) with analytic
-orbital adjoints and direct state-pair contractions from the same
+doi:10.1063/1.4907376. Native PWA contracts Eq. (33) using pure-LDA
+orbital adjoints or B3LYP/B3LYP5/CAM-B3LYP forward orbital response from the same
 PyQED calculation as the forces, including orbital connections. No mirrored
 SCF/TDDFT is used. A PySCF-owned TD object retains the pairwise gradient
 polarization implementation. The lower-level QRA equations retain private dense-tensor
@@ -12,6 +12,7 @@ helpers for method development.  GPU4PySCF is only an optional validator.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 import numpy as np
 
 
@@ -92,8 +93,8 @@ def _xy(x, y, nocc, nvir):
     x = _array(x).reshape(nocc, nvir).T
     y = np.zeros_like(x) if y is None or np.ndim(y) == 0 else _array(y).reshape(nocc, nvir).T
     norm = np.vdot(x, x).real - np.vdot(y, y).real
-    if norm <= 0:
-        raise ValueError("TDDFT amplitudes have non-positive RPA norm.")
+    if not np.isfinite(norm) or norm <= 0:
+        raise ValueError("TDDFT amplitudes have non-positive RPA norm or nonfinite entries.")
     return x / np.sqrt(norm), y / np.sqrt(norm)
 
 
@@ -105,7 +106,7 @@ class _TDDFTDerivativeData:
     have shape ``(ncoord,nov,nov)``.  QRA additionally needs the first and
     second density derivatives of the Fock matrix, with shapes ``(nmo,)*4``
     and ``(nmo,)*6``.  This is an equation-level interchange structure; users
-    configure NACs with ``td.nac(...)`` and never need to construct it.
+    call ``td.nac()`` without constructing it.
     """
     orbital_connection: np.ndarray
     da: np.ndarray
@@ -190,6 +191,29 @@ def ground_excited_derivative_coupling(x, y, orbital_connection):
     return np.sqrt(2.0)*np.einsum("ai,Ria->R", x-y, c[:,:no,no:])
 
 
+def _excited_connection(xi, yi, xj, yj, kappa):
+    """Orbital part of Eq. (33) with amplitudes in (virtual, occupied) order."""
+    no = xi.shape[1]
+    oo = -(xj.T @ xi + yi.T @ yj)
+    vv = xi @ xj.T + yj @ yi.T
+    return np.sum(oo * kappa[:no, :no]) + np.sum(vv * kappa[no:, no:])
+
+
+def _pwa_direction(x, y, energies, derivative, connection):
+    """Combine projected A/B derivatives and MO motion for one coordinate."""
+    n = len(x)
+    out = np.zeros((n + 1, n + 1))
+    for j in range(n):
+        out[0, j+1] = ground_excited_derivative_coupling(
+            x[j].T, y[j].T, connection[None])[0]
+        for i in range(j):
+            out[i+1, j+1] = (
+                derivative[i, j] / (energies[j] - energies[i])
+                + _excited_connection(x[i].T, y[i].T, x[j].T, y[j].T, connection)
+            )
+    return out - out.T
+
+
 def response_derivative_coupling(xi, yi, xj, yj, omega_i, omega_j,
                                  da, db, orbital_connection,
                                  *, quadratic_amplitudes=None):
@@ -209,10 +233,7 @@ def response_derivative_coupling(xi, yi, xj, yj, omega_i, omega_j,
         raise ValueError("Derivative coupling is singular for a zero state gap.")
     out = np.zeros(len(da))
     for R, kappa in enumerate(c):
-        out[R] -= np.einsum("ai,aj,ij",xj,xi,kappa[:no,:no])
-        out[R] -= np.einsum("ai,aj,ij",yi,yj,kappa[:no,:no])
-        out[R] += np.einsum("bi,ai,ab",xj,xi,kappa[no:,no:])
-        out[R] += np.einsum("bi,ai,ab",yi,yj,kappa[no:,no:])
+        out[R] = _excited_connection(xi, yi, xj, yj, kappa)
         out[R] += (xi.ravel()@da[R]@xj.ravel()+yi.ravel()@da[R]@yj.ravel()
                    +xi.ravel()@db[R]@yj.ravel()+yi.ravel()@db[R]@xj.ravel())/gap
         if quadratic_amplitudes is not None:
@@ -306,8 +327,8 @@ def _build_derivative_data(td, mf, approximation):
             return data
     raise NotImplementedError(
         "This electronic-structure backend does not yet provide the analytic "
-        "TDDFT NAC derivative tensors required by td.nac(%r). Use "
-        "td.nac('overlap_fd') for the explicitly numerical alternative."
+        "TDDFT NAC derivative tensors required by %r. For TDA numerical "
+        "overlaps, set td.nac_method = 'overlap_fd'."
         % approximation
     )
 
@@ -390,28 +411,114 @@ def _pyscf_pwa_nac(td, nstates=None):
     return out.reshape(nstates, nstates, 3 * natm)
 
 
-def analytic_tddft_nac(td, *, mf=None, nstates=None, approximation="pwa"):
-    """Evaluate analytic TDDFT/TDA NACs in inverse Bohr.
+def _shared_gradient(td, state, atoms):
+    """Use a joint solve for full excited gradients, or slice an existing one."""
+    from .dft.xc import xc_type
+    from .excited_derivatives import _DegenerateRoots
+
+    cached = _cached_response(td, state + 1)
+    if cached is not None:
+        return cached[0][state, atoms]
+    if state == 0 or atoms != list(range(td.mol.natom)):
+        return None
+    if _hybrid_pwa(td):
+        if np.any(td.e < 1e-7):
+            return None
+    elif not hasattr(td._scf, 'xc') or xc_type(td._scf.xc) != 'LDA':
+        return None
+    try:
+        gradients, _ = _solve_response(td, len(td.e) + 1)
+    except _DegenerateRoots as error:
+        if state - 1 in error.roots:
+            raise
+        # An unrelated root can be degenerate. Check just the requested state.
+        return None
+    return gradients[state, atoms]
+
+
+def _cached_response(td, count):
+    """Reuse the largest computed state prefix on this solved TD object."""
+    from .response import _derivative_key
+    cache = getattr(td, '_derivative_cache', None)
+    if cache is not None and len(cache[1]) >= count and cache[0] == _derivative_key(td._scf, td):
+        return cache[1:]
+
+
+def _solve_response(td, count):
+    from .response import _derivative_key
+    # LDA adjoints already cover all roots, even for a truncated NAC request.
+    hybrid = _hybrid_pwa(td)
+    gradients, couplings = _pwa_response(td, count if hybrid else len(td.e) + 1)
+    if not hybrid:
+        # LDA also exposes these arrays on td.response. Keep the cache private.
+        gradients, couplings = gradients.copy(), couplings.copy()
+    td._derivative_cache = _derivative_key(td._scf, td), gradients, couplings
+    return gradients, couplings
+
+
+def _hybrid_pwa(td):
+    from ._libxc import B3LYP_NAMES, CAM_B3LYP_NAMES
+    xc = getattr(td._scf, 'xc', '').lower()
+    return xc in B3LYP_NAMES or xc in CAM_B3LYP_NAMES
+
+
+def _pwa_response(td, count):
+    """Share the analytic total gradients and PWA couplings at one geometry."""
+    from .tddft_grad import _lda_response
+
+    if _hybrid_pwa(td):
+        from .dft.hybrid_response import hybrid_response
+
+        roots = list(range(count - 1))
+        return hybrid_response(td, list(range(td.mol.natom)), roots, with_nac=True)
+    gradients, couplings = _lda_response(td, with_nac=True)
+    return gradients[:count], couplings[:count, :count]
+
+
+def nac(td, *, mf=None, nstates=None, approximation="pwa"):
+    """Evaluate current-geometry TDDFT/TDA couplings in inverse bohr.
+
+    Native objects use their nac_method setting, defaulting to analytic PWA.
 
     Native PWA adapts Zhang--Herbert Eq. (33), JCP 142, 064109 (2015),
-    doi:10.1063/1.4907376, with forward CPKS and uniform-translation removal.
-    It omits quadratic transition-density response; it is not QRA or a full
-    ETF implementation. Native support is real closed-shell pure LDA with
+    doi:10.1063/1.4907376. Hybrid response uses forward CPKS and Libxc
+    third derivatives. Both response blocks include 20% exact exchange
+    for B3LYP/B3LYP5. CAM-B3LYP (Yanai, Tew and Handy, Chem. Phys. Lett.
+    393, 51, doi:10.1016/j.cplett.2004.06.011) differentiates 65% full
+    exchange minus 46% erfc exchange at fixed omega = 0.33 bohr^-1.
+    Short-range exchange defaults to exact. With full-range RI, the
+    optional erfc RI-K approximation (Weigend, doi:10.1039/B204199P)
+    differentiates its own three-center integrals and moving metric at
+    fixed rank and screening mask. Auxiliary basis error remains.
+    Pure LDA uses orbital adjoints. The implementation removes
+    uniform translation and omits full electronic translation factors and
+    quadratic transition-density response. Requires real closed shells,
     exact or CD/RI ERIs and isolated roots, without solvent/embedding. CD/RI
     factor response is local to fixed pivots/rank; see ``eri_response``.
-    Integral
-    derivatives use PyQED's Gaussian engine with no libcint derivative
-    calls, external SCF, or external TDDFT.
+    The result has shape (nstates, nstates, 3*natom), including the ground
+    state at index zero, with atom-major Cartesian coordinates.
     """
+    if getattr(td, 'e', None) is None or getattr(td, 'xy', None) is None:
+        raise ValueError("Run TDA/TDDFT before requesting nonadiabatic couplings.")
+    available = len(td.e) + 1
+    count = available if nstates is None else nstates
+    if isinstance(count, bool) or not isinstance(count, Integral) or not 1 <= count <= available:
+        raise ValueError(f"nstates must be an integer between 1 and {available}, including the ground state.")
     if mf is None:
         mf = getattr(td, "_scf", None)
     if approximation == "pwa":
-        count = len(td.e) + 1 if nstates is None else int(nstates)
-        if not 1 <= count <= len(td.e) + 1:
-            raise ValueError('nstates exceeds the available states.')
         if hasattr(getattr(mf, 'mol', None), 'topyscf'):
-            from .tddft_grad import _lda_response
-            return _lda_response(td, with_nac=True)[1][:count, :count]
+            method = td.nac_method
+            if method is None or count == 1:
+                return np.zeros((count, count, 3 * td.mol.natom))
+            if method == 'overlap_fd':
+                # Displace a fresh scanner, keeping the solved central amplitudes
+                # and any existing trajectory history untouched.
+                scanner = td.as_scanner(with_nac=True)
+                result = scanner._overlap_nac(td.mol.atom_coords(), mf, td)
+                return result[:count, :count]
+            _, couplings = _cached_response(td, count) or _solve_response(td, count)
+            return couplings[:count, :count].copy()
         if hasattr(getattr(mf, 'mol', None), 'intor'):
             return _pyscf_pwa_nac(td, nstates=count)
         raise NotImplementedError('PWA requires a native PyQED or PySCF response object.')
@@ -443,4 +550,4 @@ def gpu4pyscf_tda_nac(td, *, nstates=None, electronic_translation=True):
     return out
 
 
-__all__ = ["analytic_tddft_nac", "gpu4pyscf_tda_nac"]
+__all__ = ["nac", "gpu4pyscf_tda_nac"]

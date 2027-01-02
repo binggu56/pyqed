@@ -253,6 +253,8 @@ def run_rks(mol, grid, dm0=None, init_guess='hcore', xc='lda_x',
     DIIS and does not guarantee convergence. Set ``diis=False`` for damping
     throughout. DIIS history is local to this run, never shared by geometries.
     """
+    if mol.nelec % 2 or getattr(mol, 'spin', 0) != 0:
+        raise ValueError("RKS requires a closed shell with an even electron count and spin=0.")
     if grid.nao != mol.nao:
         raise ValueError("grid.nao must match mol.nao.")
     conv_tol_grad = conv_tol if conv_tol_grad is None else conv_tol_grad
@@ -287,6 +289,7 @@ def run_rks(mol, grid, dm0=None, init_guess='hcore', xc='lda_x',
         raise ValueError("Only init_guess='hcore' is currently supported.")
 
     converged = False
+    density_orbitals = None
     e_last = None
 
     if verbose:
@@ -338,6 +341,9 @@ def run_rks(mol, grid, dm0=None, init_guess='hcore', xc='lda_x',
             dm = dm_new
             j, k, rho, exc, vxc_mat = j_new, k_new, rho_new, exc_new, vxc_mat_new
             fock = physical_fock
+            # Preserve the occupied factor of dm_new before canonicalization.
+            # Its final orbitals can differ at the SCF residual tolerance.
+            density_orbitals = mo_coeff[:, mo_occ > 0]
             # Response uses physical canonical orbital energies, not DIIS
             # eigenvalues (which can be stale even for a stationary density).
             mo_energy, mo_coeff = diagonalize(fock, overlap)
@@ -361,6 +367,7 @@ def run_rks(mol, grid, dm0=None, init_guess='hcore', xc='lda_x',
         'mo_coeff': mo_coeff,
         'mo_occ': mo_occ,
         'dm': dm,
+        '_density_orbitals': density_orbitals,
         'hcore': hcore,
         'j': j,
         'k': k,

@@ -68,7 +68,7 @@ def _forward_lda_response(td, *, with_nac=False):
     if len(td.e) > 1 and np.min(abs(np.diff(np.sort(td.e)))) < 1e-8:
         raise ValueError('Degenerate excited-state gradients require a subspace treatment.')
 
-    ground = mf.nuc_grad_method()
+    ground = mf._gradient_driver()
     ground._ensure_ao_grad()
     grid = mf.grid
     phi, weights = np.asarray(grid.ao), np.asarray(grid.weights)

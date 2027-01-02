@@ -8,17 +8,17 @@
 #include <vector>
 
 namespace {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(PYQED_USE_CBLAS)
 extern "C" void cblas_dgemm(int, int, int, int, int, int, double,
                             const double*, int, const double*, int,
                             double, double*, int);
 #endif
 
 void multiply(const double* a, const double* b, double* out,
-              int m, int n, int k, bool transpose_a = false) {
-#ifdef __APPLE__
-    cblas_dgemm(101, transpose_a ? 112 : 111, 111, m, n, k,
-                1.0, a, transpose_a ? m : k, b, n, 0.0, out, n);
+              int m, int n, int k, bool transpose_a = false, bool transpose_b = false) {
+#if defined(__APPLE__) || defined(PYQED_USE_CBLAS)
+    cblas_dgemm(101, transpose_a ? 112 : 111, transpose_b ? 112 : 111, m, n, k,
+                1.0, a, transpose_a ? m : k, b, transpose_b ? k : n, 0.0, out, n);
 #else
     std::fill(out, out + static_cast<size_t>(m) * n, 0.0);
     for (int i = 0; i < m; ++i)
@@ -26,7 +26,8 @@ void multiply(const double* a, const double* b, double* out,
             const double value = transpose_a ? a[static_cast<size_t>(p) * m + i]
                                              : a[static_cast<size_t>(i) * k + p];
             for (int j = 0; j < n; ++j)
-                out[static_cast<size_t>(i) * n + j] += value * b[static_cast<size_t>(p) * n + j];
+                out[static_cast<size_t>(i) * n + j] += value *
+                    (transpose_b ? b[static_cast<size_t>(j) * k + p] : b[static_cast<size_t>(p) * n + j]);
         }
 #endif
 }
@@ -166,10 +167,94 @@ PyObject* packed_half_transform(PyObject*, PyObject* args) {
     return reinterpret_cast<PyObject*>(result);
 }
 
+// D_i = O X_i^T + Y_i O^T. Evaluate D_i Q D_j^T + D_i^T Q D_j
+// in the columns S_i = [O, X_i, Y_i], then fold the two AO triangles.
+// One auxiliary row is live at a time, including the Coulomb adjoint.
+PyObject* transition_pair_weights(PyObject*, PyObject* args) {
+    PyArrayObject *q, *s, *folded = nullptr, *charges = nullptr;
+    double exchange;
+    if (!PyArg_ParseTuple(args, "O!O!d|O!O!", &PyArray_Type, &q, &PyArray_Type, &s, &exchange,
+                          &PyArray_Type, &folded, &PyArray_Type, &charges)) return nullptr;
+    auto array = [](PyArrayObject* a, int rank) {
+        return a && PyArray_NDIM(a) == rank && PyArray_TYPE(a) == NPY_DOUBLE &&
+               PyArray_ISCARRAY_RO(a) && PyArray_ISNOTSWAPPED(a);
+    };
+    if (!array(q, 3) || !array(s, 3)) {
+        PyErr_SetString(PyExc_ValueError, "Expected contiguous real factors and transition columns.");
+        return nullptr;
+    }
+    const npy_intp nr = PyArray_DIM(q, 0), n = PyArray_DIM(q, 1),
+                   ns = PyArray_DIM(s, 0), w = PyArray_DIM(s, 2), no = w/3;
+    if (!n || n >= INT_MAX || !w || w > n || w%3 || !ns || ns >= INT_MAX ||
+        PyArray_DIM(q, 2) != n || PyArray_DIM(s, 1) != n) {
+        PyErr_SetString(PyExc_ValueError, "Invalid AO factor or transition dimensions.");
+        return nullptr;
+    }
+    const npy_intp np = n*(n+1)/2;
+    if (folded && (!array(folded, 2) || !array(charges, 2) ||
+                   PyArray_DIM(folded, 0) != ns || PyArray_DIM(folded, 1) != np ||
+                   PyArray_DIM(charges, 0) != ns || PyArray_DIM(charges, 1) != nr)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid packed Coulomb adjoints.");
+        return nullptr;
+    }
+    npy_intp shape[] = {ns*(ns+1)/2, nr, np};
+    auto* result = reinterpret_cast<PyArrayObject*>(PyArray_SimpleNew(3, shape, NPY_DOUBLE));
+    if (!result || !nr) return reinterpret_cast<PyObject*>(result);
+    const auto* factors = static_cast<const double*>(PyArray_DATA(q));
+    const auto* columns = static_cast<const double*>(PyArray_DATA(s));
+    const auto* d = folded ? static_cast<const double*>(PyArray_DATA(folded)) : nullptr;
+    const auto* c = charges ? static_cast<const double*>(PyArray_DATA(charges)) : nullptr;
+    auto* output = static_cast<double*>(PyArray_DATA(result));
+    bool failed = false;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+        std::vector<double> right(n*w), m(w*w), t(w*w), tmp(n*w), bar(n*n);
+        for (npy_intp p = 0; p < nr; ++p) {
+            for (npy_intp j = 0; j < ns; ++j) {
+                const double* sj = columns + j*n*w;
+                multiply(factors + p*n*n, sj, right.data(), n, w, n);
+                for (npy_intp i = j; i < ns; ++i) {
+                    const double* si = columns + i*n*w;
+                    multiply(si, right.data(), m.data(), w, w, n, true);
+                    // M = S_i^T Q S_j. Both exchanges share its OO block.
+                    const npy_intp x = no*w, y = 2*x;
+                    for (npy_intp a = 0; a < no; ++a) {
+                        for (npy_intp b = 0; b < no; ++b) {
+                            const npy_intp k = a*w+b;
+                            t[k] = m[k+x+no] + m[k+y+2*no];
+                            t[k+x+no] = t[k+y+2*no] = m[k];
+                            t[k+no] = m[k+y];
+                            t[k+2*no] = m[k+x];
+                            t[k+x] = m[k+2*no];
+                            t[k+y] = m[k+no];
+                        }
+                    }
+                    multiply(si, t.data(), tmp.data(), n, w, w);
+                    multiply(tmp.data(), sj, bar.data(), n, n, w, false, true);
+                    double* out = output + ((i*(i+1)/2+j)*nr+p)*np;
+                    npy_intp k = 0;
+                    for (npy_intp a = 0; a < n; ++a) {
+                        for (npy_intp b = 0; b <= a; ++b, ++k) {
+                            out[k] = exchange * (bar[a*n+b] + bar[b*n+a]);
+                            if (d) out[k] += c[i*nr+p] * d[j*np+k] + c[j*nr+p] * d[i*np+k];
+                        }
+                        out[k-1] *= .5;
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) { failed = true; }
+    Py_END_ALLOW_THREADS
+    if (failed) { Py_DECREF(result); return PyErr_NoMemory(); }
+    return reinterpret_cast<PyObject*>(result);
+}
+
 PyMethodDef methods[] = {{"dense_pair_transform", dense_pair_transform, METH_VARARGS,
                          "Transform real eightfold-symmetric dense AO ERIs using independent orbital pairs."},
                         {"packed_half_transform", packed_half_transform, METH_VARARGS,
                          "Transform a bounded set of packed AO-pair rows using two matrix products."},
+                        {"transition_pair_weights", transition_pair_weights, METH_VARARGS,
+                         "Packed RI-factor derivatives of transition-pair J and K energies."},
                         {nullptr, nullptr, 0, nullptr}};
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_ao2mo", nullptr, -1, methods};
 }
@@ -178,7 +263,7 @@ PyMODINIT_FUNC PyInit__ao2mo() {
     import_array();
     PyObject* result = PyModule_Create(&module);
     if (!result) return nullptr;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(PYQED_USE_CBLAS)
     const int has_blas = 1;
 #else
     const int has_blas = 0;

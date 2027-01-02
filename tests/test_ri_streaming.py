@@ -40,7 +40,8 @@ def test_streamed_factors(spherical, solver, block_size, screen):
 def test_metric_rank_fallback():
     metric = np.diag([1., 2., 0.])
     operator, info = basis._ri_metric_operator(metric, 1e-10, "auto")
-    assert info == {"metric_solver": "eigh", "metric_rank": 2}
+    assert info == {"metric_solver": "eigh", "metric_rank": 2,
+                    "metric_min_eig": 0., "metric_max_eig": 2.}
     np.testing.assert_allclose(operator @ metric @ operator.T, np.eye(2))
 
 

@@ -55,7 +55,7 @@ def test_rks_svwn_frozen_grid_gradient_matches_finite_difference():
     step = 1e-3
 
     mf = _build_h2_frozen_grid(bond, xc='svwn')
-    grad = mf.nuc_grad_method().run()
+    grad = mf.grad()
 
     mf_plus = _build_h2_frozen_grid(bond + step, xc='svwn')
     mf_minus = _build_h2_frozen_grid(bond - step, xc='svwn')
@@ -75,7 +75,7 @@ def test_rks_svwn_atom_centered_gradient_matches_finite_difference():
     step = 1e-3
 
     mf = _build_h2_atom_centered_grid(bond, xc='svwn')
-    grad = mf.nuc_grad_method().run()
+    grad = mf.grad()
 
     mf_plus = _build_h2_atom_centered_grid(bond + step, xc='svwn')
     mf_minus = _build_h2_atom_centered_grid(bond - step, xc='svwn')
@@ -94,7 +94,7 @@ def test_rks_svwn_atom_centered_matches_pyscf():
 
     bond = 1.3983973321781458  # 0.74 angstrom in bohr
     mf = _build_h2_atom_centered_grid(bond, xc='svwn', n_radial=50, n_angular=110)
-    grad = mf.nuc_grad_method().run()
+    grad = mf.grad()
 
     pmf = dft.RKS(mf.mol.topyscf())
     pmf.xc = 'svwn'
@@ -117,7 +117,7 @@ def test_rks_pbe_frozen_grid_gradient_matches_finite_difference():
     step = 1e-3
 
     mf = _build_h2_frozen_grid(bond, xc='pbe')
-    grad = mf.nuc_grad_method().run()
+    grad = mf.grad()
 
     mf_plus = _build_h2_frozen_grid(bond + step, xc='pbe')
     mf_minus = _build_h2_frozen_grid(bond - step, xc='pbe')
@@ -138,7 +138,7 @@ def test_rks_pbe_atom_centered_gradient_matches_finite_difference():
     step = 1e-3
 
     mf = _build_h2_atom_centered_grid(bond, xc='pbe')
-    grad = mf.nuc_grad_method().run()
+    grad = mf.grad()
 
     mf_plus = _build_h2_atom_centered_grid(bond + step, xc='pbe')
     mf_minus = _build_h2_atom_centered_grid(bond - step, xc='pbe')

@@ -1,6 +1,7 @@
 #ifndef PYQED_QCHEM_BOYS_HPP
 #define PYQED_QCHEM_BOYS_HPP
 
+#include "short_range_boys.h"
 #include <cmath>
 #include <algorithm>
 #include <limits>
@@ -85,52 +86,7 @@ inline double boys0(double value) {
 }
 
 inline void short_range_boys(int max_order, double value, double width, double* out) {
-    // Positive moments integral_{1-width}^1 t^(2m) exp(-value*t*t) dt.
-    // Retaining width separately avoids losing a very narrow interval to rounding.
-    constexpr double nodes[8] = {
-        .095012509837637440, .28160355077925891, .45801677765722737,
-        .61787624440264377, .75540440835500303, .86563120238783176,
-        .94457502307323258, .98940093499164994};
-    constexpr double weights[8] = {
-        .18945061045506850, .18260341504492359, .16915651939500265,
-        .14959598881657673, .12462897125553399, .09515851168249272,
-        .06225352393864782, .02715245941175390};
-    std::fill(out, out + max_order + 1, 0.0);
-    const double lower = 1.0 - width;
-    if (max_order == 0 && value > 1.0 && width * std::sqrt(value) > 0.1) {
-        const double root = std::sqrt(value);
-        out[0] = 0.5 * std::sqrt(kBoysPi / value)
-            * (std::erfc(lower * root) - std::erfc(root));
-        return;
-    }
-    double length = width;
-    if (value > 0.0) {
-        // The omitted positive gamma tail is far below double precision for
-        // the supported angular orders, even relative to the retained tail.
-        const double end_argument = std::max(value * lower * lower,
-                                             static_cast<double>(max_order))
-            + 80.0 + 4.0 * max_order;
-        if (value > end_argument) {
-            length = std::sqrt(end_argument / value) - lower;
-        }
-    }
-    const int panels = std::max(1, static_cast<int>(std::ceil(
-        value * length * (2.0 * lower + length) / 8.0)));
-    const double half = length / (2.0 * panels);
-    for (int panel = 0; panel < panels; ++panel) {
-        const double center = lower + (2.0 * panel + 1.0) * half;
-        for (int node = 0; node < 8; ++node) {
-            for (int sign : {-1, 1}) {
-                const double t = center + sign * half * nodes[node];
-                const double t2 = t * t;
-                double term = half * weights[node] * std::exp(-value * t2);
-                for (int m = 0; m <= max_order; ++m) {
-                    out[m] += term;
-                    term *= t2;
-                }
-            }
-        }
-    }
+    pyqed_short_range_boys(max_order, value, width, out);
 }
 
 }  // namespace pyqed::qchem

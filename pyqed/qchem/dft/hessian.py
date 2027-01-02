@@ -31,7 +31,7 @@ def _displaced_gradient(spec, coords):
     for name, value in spec['scf'].items():
         setattr(mf, name, value)
     mf.run(dm0=spec['dm'])
-    return np.asarray(mf.nuc_grad_method().run(), dtype=float)
+    return np.asarray(mf.grad(), dtype=float)
 
 
 def _n_zero_modes(coords, masses_au, zero_tol=1e-7):

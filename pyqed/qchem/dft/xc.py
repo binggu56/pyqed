@@ -237,7 +237,7 @@ def eval_xc(rho, xc='lda_x', grad_rho=None, *, tau=None):
     raise NotImplementedError(f"XC functional '{xc}' is not implemented.")
 
 
-def xc_kernel(rho, grad, xc):
+def xc_kernel(rho, grad, xc, *, derivatives=None):
     """Energy density and its first two derivatives in Cartesian density variables."""
     n = len(rho)
     potential = np.zeros((4, n))
@@ -246,10 +246,34 @@ def xc_kernel(rho, grad, xc):
         eps, potential[0] = eval_xc(rho, xc=xc)
         kernel[0, 0] = eval_fxc(rho, xc=xc)
     else:
-        eps, vr, vs, frr, frs, fss = get_restricted_functional(xc).eval_second(rho, grad)
+        if derivatives is None:
+            derivatives = get_restricted_functional(xc).eval_second(rho, grad)
+        eps, vr, vs, frr, frs, fss = derivatives[:6]
         potential[0] = vr
         potential[1:] = 2 * vs * grad
         kernel[0, 0] = frr
         kernel[0, 1:] = kernel[1:, 0] = 2 * frs * grad
         kernel[1:, 1:] = 4 * fss * grad[:, None] * grad[None, :] + 2 * vs * np.eye(3)[:, :, None]
     return rho * eps, potential, kernel
+
+
+def mixed_gga_kernel(z, a, i, j, xc):
+    """Bilinear GGA third derivative in Cartesian density variables.
+
+    For each pair of variations a[i], a[j], return the variation of the
+    potential. Include the mixed sigma term from the gradient dot product.
+    """
+    _, _, _, _, frs, fss, trrr, trrs, trss, tsss = xc
+    rho, grad = a[:, 0], a[:, 1:]
+    sigma1 = 2 * np.einsum('kg,xkg->xg', z[1:], grad)
+    vs1 = frs * rho + fss * sigma1
+    out = np.empty((len(i), 4, a.shape[-1]))
+    for row, (p, q) in enumerate(zip(i, j)):
+        rr = rho[p] * rho[q]
+        rs = rho[p] * sigma1[q] + rho[q] * sigma1[p]
+        ss = sigma1[p] * sigma1[q]
+        sigma2 = 2 * np.einsum('kg,kg->g', grad[p], grad[q])
+        out[row, 0] = trrr * rr + trrs * rs + trss * ss + frs * sigma2
+        vs2 = trrs * rr + trss * rs + tsss * ss + fss * sigma2
+        out[row, 1:] = 2 * (z[1:] * vs2 + grad[p] * vs1[q] + grad[q] * vs1[p])
+    return out

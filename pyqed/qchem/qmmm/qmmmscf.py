@@ -367,32 +367,15 @@ def embedded_rks_gradient(mf, coords, charges):
     """Analytic QM nuclear gradient for native RKS with point-charge embedding."""
     coords = _as_coords(coords)
     charges = _as_charges(charges, len(coords))
-    grad = mf.nuc_grad_method()
+    grad = mf._gradient_driver()
     base_hcore_generator = grad.hcore_generator
 
     def hcore_generator():
         base = base_hcore_generator()
-        cbas = grad._build_cbasis()
-        external_terms = [
-            float(charge)
-            * grad._move_comp_axis_first(
-                cbas.int1e(
-                    "int1e_iprinv",
-                    components=(3,),
-                    inv_origin=coord,
-                    hermi=False,
-                )
-            )
-            for coord, charge in zip(coords, charges)
-        ]
+        external = point_charge_hcore_derivatives(mf.mol, coords, charges)
 
         def hcore_deriv(atom_id):
-            out = np.array(base(atom_id), copy=True)
-            p0, p1 = cbas.ao_slice_by_atom(atom_id)
-            ext = np.zeros_like(out)
-            for term in external_terms:
-                ext[:, p0:p1, :] += term[:, p0:p1, :]
-            return out + ext + ext.transpose(0, 2, 1)
+            return base(atom_id) + external[atom_id]
 
         return hcore_deriv
 
@@ -520,7 +503,7 @@ def _supports_embedded_rhf_gradient(mf):
 
 
 def _supports_embedded_rks_gradient(mf):
-    return mf.__class__.__name__ == "RKS" and hasattr(mf, "nuc_grad_method")
+    return mf.__class__.__name__ == "RKS" and hasattr(mf, "_gradient_driver")
 
 
 def _supports_native_point_charge_forces(mol):

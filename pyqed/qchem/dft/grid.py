@@ -15,6 +15,7 @@ from periodictable import elements
 from scipy.integrate._lebedev import get_lebedev_sphere
 
 from pyqed.qchem.basis import ContractedGaussian
+from pyqed.linalg import matmul
 from pyqed.units import au2angstrom
 from pyqed.parallel import resolve_workers
 
@@ -35,11 +36,75 @@ _HESS_ORDERS = (
 )
 
 
-def _grid_partials(contract, points, block_size, workers, bytes_per_point, result_bytes):
+def _grid_image(grid, tree, centered, origin, rot, perm, workers, tol=1e-8):
+    """Return a bijective quadrature image, including moving point ownership."""
+    dist, idx = tree.query(centered @ rot.T + origin, workers=workers,
+                           distance_upper_bound=np.nextafter(tol, np.inf))
+    if (dist.max() > tol or not np.bincount(idx, minlength=len(idx)).all()
+            or not np.allclose(grid.weights[idx], grid.weights, atol=1e-12, rtol=1e-9)
+            or (grid.moves_with_atoms and not np.array_equal(
+                grid.owners[idx], perm[grid.owners]))):
+        return None
+    return idx
+
+
+def _grid_sign_images(mol, grid, dm, *, reflections=False):
+    """Verify Cartesian sign changes of the geometry, density and moving quadrature."""
+    from scipy.spatial import cKDTree
+    from ..symmetry import _matrix_signs
+
+    info = mol.symmetry_info
+    if (info is None or info.group.linear or info.group.continuous or not grid.moves_with_atoms
+            or grid.owners is None or grid.local_weights is None or grid.coords is None):
+        return
+    coords = mol.atom_coords() - info.origin
+    points = grid.coords - info.origin
+    tree = cKDTree(grid.coords)
+    for name, rot in zip(info.group.operation_names, info.group.operation_matrices):
+        try:
+            xyz = np.array(_matrix_signs(rot))
+        except NotImplementedError:
+            continue
+        if reflections and np.count_nonzero(xyz < 0) != 1:
+            continue
+        perm, ao = info.atom_permutations[name], info.ao_representations[name]
+        if (np.all(xyz == 1) or not np.allclose(coords * xyz, coords[perm], atol=1e-12, rtol=0)
+                or not np.allclose(ao @ dm @ ao.T, dm, atol=1e-10, rtol=0)):
+            continue
+        idx = _grid_image(grid, tree, points, info.origin, rot, perm, mol.workers, tol=1e-11)
+        if idx is None or not np.allclose(grid.local_weights[idx], grid.local_weights, atol=1e-13, rtol=1e-12):
+            continue
+        yield perm, xyz, ao, idx
+
+
+def _owner_panels(owners):
+    """Share one stable point ordering across all grid workers."""
+    if owners is None:
+        return lambda slices: ((sl, -1) for sl in slices)
+    permutation = None
+    if np.any(owners[1:] < owners[:-1]):
+        permutation = np.argsort(owners, kind='stable')
+
+    def split(slices):
+        for sl in slices:
+            idx = sl if permutation is None else permutation[sl]
+            sites = owners[idx]
+            start = 0
+            for stop in np.append(np.flatnonzero(sites[1:] != sites[:-1]) + 1, len(sites)):
+                part = slice(sl.start + start, sl.start + stop)
+                yield part if permutation is None else permutation[part], sites[start]
+                start = stop
+    return split
+
+
+def _grid_partials(contract, points, block_size, workers, bytes_per_point, result_bytes,
+                   *, target_points=256, budget=64 * 1024**2):
     """Reduce contiguous grid ranges in order, sharing the scratch budget across workers."""
-    budget = 64 * 1024**2
-    # Small grids run faster serially. Reserve space for each private reduction.
-    workers = max(1, min(workers, points // 2048, budget // (result_bytes + bytes_per_point)))
+    budget = int(budget)
+    # Amortize shell setup and small matrix products before adding workers.
+    # A single worker can use the whole budget since its output is the result.
+    panel_bytes = min(target_points, block_size) * bytes_per_point
+    workers = max(1, min(workers, points // 2048, budget // (result_bytes + panel_bytes)))
     scratch = budget if workers == 1 else budget // workers - result_bytes
     block_size = min(block_size, max(1, scratch // bytes_per_point))
 
@@ -128,8 +193,13 @@ def _evaluate_native_basis_derivatives(basis, coords, orders_list, threads=None)
     Large point batches use OpenMP with the central worker budget (or explicit
     ``threads``); each point retains its serial primitive accumulation order.
     """
+    evaluate = _prepare_basis_derivatives(basis, orders_list, threads=threads)
+    return evaluate(coords)
+
+
+def _prepare_basis_derivatives(basis, orders_list, *, threads=None, transform=None):
+    """Pack radial shells and the AO projection once across grid panels."""
     threads = resolve_workers(threads)
-    coords = np.asarray(coords, dtype=float)
     orders_list = [tuple(int(order) for order in orders) for orders in orders_list]
     for orders in orders_list:
         if len(orders) != 3 or any(order < 0 for order in orders):
@@ -137,27 +207,41 @@ def _evaluate_native_basis_derivatives(basis, coords, orders_list, threads=None)
         if sum(orders) > 3:
             raise NotImplementedError("Native AO grid derivatives are implemented up to third order.")
 
-    outputs = [
-        np.empty((len(basis), coords.shape[0]), dtype=float)
-        for _orders in orders_list
-    ]
     groups = {}
     for idx, fn in enumerate(basis):
         key = (tuple(fn.origin), tuple(fn.exps))
         groups.setdefault(key, []).append((idx, fn))
+    projection = _ao_projection(transform)
+    orders = np.asarray(orders_list, dtype=np.int64)
+    shells = []
+    if _gaussian_grid is not None and orders_list:
+        for (origin, exps), functions in groups.items():
+            indices = np.array([idx for idx, fn in functions])
+            if indices[-1] - indices[0] + 1 == len(indices):
+                indices = slice(indices[0], indices[-1] + 1)
+            shells.append((indices, np.asarray(origin), np.asarray(exps),
+                           np.array([fn.prim_weights for idx, fn in functions]),
+                           np.array([fn.shell for idx, fn in functions], dtype=np.int64)))
+
+    def evaluate(coords):
+        coords = np.asarray(coords, dtype=float)
+        outputs = np.empty((len(orders), len(basis), len(coords)))
+        if shells:
+            for indices, origin, exps, weights, powers in shells:
+                for start in range(0, len(coords), 8192):
+                    sl = slice(start, start+8192)
+                    outputs[:, indices, sl] = _gaussian_grid.derivatives(
+                        coords[sl], origin, exps, weights, powers, orders, threads)
+        else:
+            _fill_basis_derivatives(outputs, groups, coords, orders_list)
+        return list(outputs) if projection is None else [projection @ v for v in outputs]
+
+    return evaluate
+
+
+def _fill_basis_derivatives(outputs, groups, coords, orders_list):
     for (origin, exps), functions in groups.items():
         exponents = np.asarray(exps, dtype=float)
-        if _gaussian_grid is not None and orders_list:
-            indices=np.array([idx for idx,fn in functions])
-            shells=np.array([fn.shell for idx,fn in functions],dtype=np.int64)
-            weights=np.array([fn.prim_weights for idx,fn in functions])
-            for start in range(0,len(coords),8192):
-                stop=min(start+8192,len(coords))
-                values=_gaussian_grid.derivatives(coords[start:stop],origin,exponents,
-                    weights,shells,np.asarray(orders_list,dtype=np.int64),threads)
-                for out,value in zip(outputs,values):
-                    out[indices,start:stop]=value
-            continue
         for start in range(0, len(coords), 2048):
             stop = min(start+2048, len(coords))
             rel = coords[start:stop] - np.asarray(origin)
@@ -177,13 +261,19 @@ def _evaluate_native_basis_derivatives(basis, coords, orders_list, threads=None)
                     for axis in range(3):
                         primitive_values *= axis_poly[axis, shell[axis], orders[axis]]
                     out[idx, start:stop] = weights @ primitive_values
-    return outputs
+
+
+def _ao_projection(transform):
+    if transform is not None and len(transform) >= 64 and np.count_nonzero(transform) < transform.size // 8:
+        from scipy.sparse import csr_matrix
+        return csr_matrix(transform.T)
+    return None if transform is None else np.asarray(transform, dtype=float).T
 
 
 def _transform_native_ao(values, transform):
     if transform is None:
         return np.asarray(values, dtype=float)
-    return np.asarray(transform, dtype=float).T @ np.asarray(values, dtype=float)
+    return _ao_projection(transform) @ np.asarray(values, dtype=float)
 
 
 def _evaluate_ao(mol, coords, screen_basis=True, tol_screen=1e-8):
@@ -206,14 +296,13 @@ def _evaluate_ao_derivative(mol, coords, orders, screen_basis=True, tol_screen=1
     )[0]
 
 
-def _evaluate_ao_derivatives(mol, coords, orders_list, screen_basis=True, tol_screen=1e-8):
+def _evaluate_ao_derivatives(mol, coords, orders_list, screen_basis=True, tol_screen=1e-8, *, threads=None):
     basis, transform = _basis_and_transform(mol)
     if _is_native_basis(basis):
-        return [
-            _transform_native_ao(values, transform).T
-            for values in _evaluate_native_basis_derivatives(
-                basis, coords, orders_list, threads=getattr(mol, 'workers', None))
-        ]
+        evaluate = _prepare_basis_derivatives(
+            basis, orders_list, transform=transform,
+            threads=getattr(mol, 'workers', None) if threads is None else threads)
+        return [values.T for values in evaluate(coords)]
 
     raise ValueError("AO-grid evaluation requires a built molecule.")
 
@@ -417,6 +506,11 @@ class AOGrid:
             ),
             axis=0,
         ))
+        if self.moves_with_atoms:
+            # Lazy GGA gradients must not trigger regeneration of a valid rotated grid.
+            context = _moving_grid_context(mol, self.settings, True)
+            previous = getattr(self, '_build_context', None)
+            self._build_context = context if previous and previous[:-1] == context[:-1] else None
         return self
 
     def attach_hessians(self, mol, screen_basis=True, tol_screen=1e-8):
@@ -474,9 +568,31 @@ def occupied_density_on_grid(coefficients, ao, ao_grad=None):
 
 def density_variables(dm, ao, ao_grad):
     """Density and three gradient components for a real symmetric AO density."""
-    weighted = ao @ dm
-    return np.vstack((np.einsum('gi,gi->g', ao, weighted),
-                      2 * np.einsum('kgi,gi->kg', ao_grad, weighted)))
+    return _density_variables(ao, ao_grad, matmul(ao, dm))
+
+
+def _density_variables(ao, ao_grad, weighted):
+    rho = np.einsum('gi,gi->g', ao, weighted)
+    if ao_grad is None:
+        return rho[None]
+    return np.vstack((rho, 2 * np.einsum('kgi,gi->kg', ao_grad, weighted)))
+
+
+def _geometry_density_response(grad, hess, weighted, grad_dm, owners, atoms, natom):
+    """Fixed-density nuclear response (3*natom, 1 or 4, npoints) of grid variables."""
+    if hess is not None and _gaussian_grid is not None:
+        return _gaussian_grid.geometry_density_response(
+            grad, hess, weighted, grad_dm, owners, atoms, natom)
+    out = np.empty((natom, 3, 1 if hess is None else 4, len(owners)))
+    for atom in range(natom):
+        # A fixed point has owner -1. Co-moving grid and AO terms cancel.
+        mask = (owners == atom)[:, None].astype(float) - (atoms == atom)[None, :]
+        dp = mask * grad
+        out[atom, :, 0] = 2 * np.einsum('xgi,gi->xg', dp, weighted)
+        if hess is not None:
+            out[atom, :, 1:] = 2 * (np.einsum('kxgi,gi->xkg', hess, mask * weighted)
+                                    + np.einsum('kgi,xgi->xkg', grad_dm, dp))
+    return out.reshape(3 * natom, *out.shape[2:])
 
 
 def _weighted_gradient(weights, gradients):
@@ -489,34 +605,57 @@ def _weighted_gradient(weights, gradients):
     return out
 
 
+def _gga_basis_motion(ao, grad, hess, va):
+    """GGA potential motion on its ket AO index, before symmetrization."""
+    weighted_hessian = _weighted_gradient(va[1:], hess.swapaxes(0, 1))
+    basis = va[0, :, None] * ao + _weighted_gradient(va[1:], grad)
+    cross = np.empty((3, ao.shape[1], ao.shape[1]))
+    for k in range(3):
+        matmul(basis.T, grad[k], out=cross[k])
+        cross[k] += matmul(ao.T, weighted_hessian[k])
+    return cross, weighted_hessian
+
+
+def _projected_potential(tile, basis_panel, orbitals):
+    """Apply Cartesian XC potentials to occupied columns on one grid block.
+
+    The value plane includes the gradient on the ket. The other three
+    planes put the gradient on the bra. Each perturbation has four weights.
+    """
+    weights = tile.transpose(1, 2, 0)
+    panel = weights[..., None] * orbitals[0, :, None, :]
+    panel[0] += _weighted_gradient(tile[:, 1:], orbitals[1:]).transpose(1, 0, 2)
+    update = basis_panel.T @ panel.reshape(len(basis_panel), -1)
+    return update.reshape(basis_panel.shape[1], len(tile), orbitals.shape[2]).transpose(1, 0, 2)
+
+
 def potential(v, ao, ao_grad):
     """AO matrix of a quadrature-weighted potential in Cartesian density variables."""
     weighted = 0.5 * v[0, :, None] * ao + _weighted_gradient(v[1:], ao_grad)
-    matrix = ao.T @ weighted
+    matrix = matmul(ao.T, weighted)
     return matrix + matrix.T
 
 
 def density_and_gradient_on_grid(dm, ao, ao_grad=None):
-    """Real density and optional gradient, sharing one AO-density product.
+    """Contract a real density and its gradient with one AO-density product.
 
-    Real AO functions make the antisymmetric/imaginary density components
-    cancel exactly. Symmetrizing here also handles non-Hermitian inputs.
+    The Hermitian part of the density gives the real expectation value and
+    gradient even for nonsymmetric trial matrices. Real AOs use its real part.
     """
-    if not np.isrealobj(ao) or (ao_grad is not None and not np.isrealobj(ao_grad)):
-        rho = density_on_grid(dm, ao)
-        grad = None if ao_grad is None else density_gradient_on_grid(dm, ao, ao_grad)
-        return rho, grad
     dm = np.asarray(dm)
-    symmetric_dm = np.ascontiguousarray(0.5 * (dm.real + dm.real.T))
+    real_ao = np.isrealobj(ao) and (ao_grad is None or np.isrealobj(ao_grad))
+    if real_ao:
+        dm = dm.real
+    hermitian = np.ascontiguousarray(.5 * (dm + dm.conj().T))
     rho = np.empty(ao.shape[0])
     grad = None if ao_grad is None else np.empty((3, ao.shape[0]))
     for start in range(0, ao.shape[0], 2048):
         stop = min(start + 2048, ao.shape[0])
         values = ao[start:stop]
-        weighted = values @ symmetric_dm
-        rho[start:stop] = np.einsum('gu,gu->g', values, weighted)
+        weighted = (values @ hermitian).conj()
+        rho[start:stop] = np.einsum('gu,gu->g', values, weighted).real
         if grad is not None:
-            grad[:, start:stop] = 2 * np.einsum('kgu,gu->kg', ao_grad[:, start:stop], weighted)
+            grad[:, start:stop] = 2 * np.einsum('kgu,gu->kg', ao_grad[:, start:stop], weighted).real
     return rho, grad
 
 
@@ -548,10 +687,14 @@ def density_hessian_on_grid(dm, ao, ao_grad, ao_hess):
 
 
 def build_local_potential_matrix(values, weights, ao):
-    """
-    Build AO matrix for a local potential V(r).
-    """
-    return np.einsum('g,gu,gv->uv', weights * values, ao.conj(), ao, optimize=True)
+    """Build the AO matrix of a local potential using bounded grid blocks."""
+    scale = np.multiply(weights, values)
+    mat = np.zeros((ao.shape[1], ao.shape[1]), dtype=np.result_type(ao, scale))
+    for start in range(0, len(ao), 2048):
+        block = slice(start, start + 2048)
+        panel = ao[block]
+        mat += panel.conj().T @ (scale[block, None] * panel)
+    return mat
 
 
 def build_gga_potential_matrix(vrho, vsigma, rho_grad, weights, ao, ao_grad):

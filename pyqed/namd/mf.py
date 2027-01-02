@@ -350,17 +350,19 @@ class _TDDFTScanner:
         nac_validation_backend=None,
         point_charge_coords=None,
         point_charges=None,
-        reference=None,
+        reference_td=None,
     ):
         """
         Private repeated-geometry engine used by native TDA/TDDFT objects.
 
-        Native LDA forces analytically differentiate native total state energies
+        Native LDA, B3LYP and CAM-B3LYP forces differentiate total state energies
         using CPKS and moving-grid response. Embedded and TDHF paths retain
         central differences (``fd_step=1e-3`` Bohr) with overlap-matched roots.
         Exact degeneracies are unsupported.
         Native sampling uses the ground-state RKS Hessian. PWA forces and
-        couplings share the native adjoint response and its documented restrictions.
+        couplings share orbital adjoints for LDA or forward CPKS for
+        B3LYP, B3LYP5 and CAM-B3LYP. The scanner preserves the choice
+        of exact or RI-fitted CAM-B3LYP short-range exchange.
 
         Public responsibilities are:
         - ``evaluate(coords)`` / ``single_point(coords)``
@@ -382,7 +384,7 @@ class _TDDFTScanner:
         scores; these scores are not full-TDDFT wavefunction overlaps.
         """
         self.mol = mol
-        self.reference = reference
+        self.reference = None if reference_td is None else reference_td._scf
         self.frame = None
         self.timings = {}
         self.xc = xc
@@ -420,8 +422,8 @@ class _TDDFTScanner:
                 "Analytic TDA NACs with fixed point-charge embedding are not supported."
             )
         self.backend = None
-        self.ks = None
-        self.td = None
+        self.ks = self.reference
+        self.td = reference_td
 
         self._initialize_backend()
 
@@ -435,7 +437,8 @@ class _TDDFTScanner:
             self.backend = 'pyqed'
             if getattr(self.mol, 'nao', None) is None or getattr(self.mol, '_bas', None) is None:
                 self.mol.build()
-            self.ks, self.td = self._build_pyqed_point(self.mol)
+            if self.td is None:
+                self.ks, self.td = self._build_pyqed_point(self.mol)
             return
 
         raise TypeError("The TDDFT scanner expects a PySCF or pyqed molecule.")
@@ -490,7 +493,7 @@ class _TDDFTScanner:
             td = None
         return ks, td
 
-    def _build_pyqed_point(self, mol, previous=None):
+    def _build_pyqed_point(self, mol, previous=None, *, derivatives=False):
         from pyqed.qchem.dft import RKS
 
         started = perf_counter()
@@ -527,9 +530,13 @@ class _TDDFTScanner:
         if not ks.converged:
             raise RuntimeError('SCF did not converge at the trajectory geometry.')
         if self.nexc > 0:
-            from pyqed.qchem.tddft import TDA, TDDFT
+            from pyqed.qchem.tddft import TDA, TDDFT, _uses_hybrid_gradient
             started = perf_counter()
-            td = (TDA(ks) if self.method == 'tda' else TDDFT(ks)).run(nstates=self.nexc)
+            td = TDA(ks) if self.method == 'tda' else TDDFT(ks)
+            if derivatives and self.point_charge_coords is None and _uses_hybrid_gradient(ks):
+                td._run_for_derivatives(self.nexc)
+            else:
+                td.run(nstates=self.nexc)
             self.timings['tddft'] = perf_counter()-started
         else:
             td = None
@@ -552,7 +559,7 @@ class _TDDFTScanner:
                 if hasattr(self.reference, name):
                     setattr(ks, name, getattr(self.reference, name))
 
-    def _build_state_point(self, coords, previous=None):
+    def _build_state_point(self, coords, previous=None, *, derivatives=False):
         coords = self._reshape_coords(coords)
         started = perf_counter()
         mol = self._copy_with_coords(coords)
@@ -561,7 +568,7 @@ class _TDDFTScanner:
         if self.backend in {'pyscf', 'gpu4pyscf'}:
             ks, td = self._build_pyscf_point(mol)
         else:
-            ks, td = self._build_pyqed_point(mol, previous=previous)
+            ks, td = self._build_pyqed_point(mol, previous=previous, derivatives=derivatives)
 
         self.ks = ks
         self.td = td
@@ -692,10 +699,10 @@ class _TDDFTScanner:
         if self.nac_method == 'overlap_fd':
             nac = self._overlap_nac(coords, ks, td)
         elif self.nac_method == 'analytic':
-            from pyqed.qchem.tddft_nac import analytic_tddft_nac
+            from pyqed.qchem import tddft_nac
 
-            nac = analytic_tddft_nac(td, mf=ks, nstates=self.nstates,
-                                     approximation=self.nac_approximation)
+            nac = tddft_nac.nac(td, mf=ks, nstates=self.nstates,
+                               approximation=self.nac_approximation)
             if self.nac_validation_backend == 'gpu4pyscf':
                 raise ValueError(
                     "GPU validation needs an explicitly constructed GPU4PySCF "
@@ -709,16 +716,15 @@ class _TDDFTScanner:
 
     def _evaluate_pyqed(self, coords, previous=None):
         coords = self._reshape_coords(coords)
-        _, ks, td = self._build_state_point(coords, previous=previous)
+        _, ks, td = self._build_state_point(coords, previous=previous, derivatives=True)
         energies = self._state_energies(ks, td)
         if self.nac_method == 'analytic':
-            from pyqed.qchem.tddft_grad import _lda_response
+            from pyqed.qchem.tddft_nac import _pwa_response
 
             if self.nac_approximation != 'pwa':
                 raise NotImplementedError('Native molecular analytic NACs support PWA only.')
-            grads, nac = _lda_response(td, with_nac=True)
-            grads = grads[:self.nstates].reshape(self.nstates, -1)
-            nac = nac[:self.nstates, :self.nstates]
+            grads, nac = _pwa_response(td, self.nstates)
+            grads = grads.reshape(self.nstates, -1)
         else:
             grads = self._pyqed_gradients(coords, ks, td)
             nac = (self._overlap_nac(coords, ks, td) if self.nac_method == 'overlap_fd'
@@ -743,10 +749,15 @@ class _TDDFTScanner:
         if self.point_charge_coords is not None or not hasattr(ks, 'xc'):
             return self._finite_difference_gradients(coords)
         if td is None:
-            return np.asarray(ks.nuc_grad_method().run()).reshape(1, -1)
-        gradients = td.nuc_grad()
-        return np.asarray([gradients.run(state=state)
-                           for state in range(self.nstates)]).reshape(self.nstates, -1)
+            return ks.grad().reshape(1, -1)
+        from pyqed.qchem.tddft import _uses_hybrid_gradient
+        if _uses_hybrid_gradient(ks):
+            from pyqed.qchem.dft.hybrid_response import hybrid_response
+
+            grads, _ = hybrid_response(td, list(range(ks.mol.natom)), list(range(self.nexc)))
+            return grads.reshape(self.nstates, -1)
+        from pyqed.qchem.tddft_grad import excited_state_gradients
+        return excited_state_gradients(td).reshape(self.nstates, -1)
 
     def evaluate(self, coords):
         """
@@ -796,7 +807,7 @@ class _TDDFTScanner:
         Return the backend state objects and adiabatic data at one geometry.
         """
         coords = self._reshape_coords(coords)
-        _, ks, td = self._build_state_point(coords)
+        _, ks, td = self._build_state_point(coords, derivatives=True)
         energies = self._state_energies(ks, td)
         if self.backend in {'pyscf', 'gpu4pyscf'}:
             grads = self._pyscf_gradients(ks, td)
