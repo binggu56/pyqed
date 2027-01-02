@@ -4,7 +4,7 @@
 Native Hessian utilities for AO-based RKS.
 """
 
-from copy import copy, deepcopy
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 import pickle

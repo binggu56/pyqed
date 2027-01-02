@@ -7,7 +7,7 @@ This module intentionally exposes only the small subset of functionality
 needed by pyqed's native AO-based DFT layer.
 """
 
-from ctypes import c_char_p, c_double, c_int, c_void_p, c_size_t, cdll
+from ctypes import c_char_p, c_int, c_void_p, c_size_t, cdll
 from functools import lru_cache
 from ctypes.util import find_library
 import os

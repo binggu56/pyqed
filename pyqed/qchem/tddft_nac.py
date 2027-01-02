@@ -3,7 +3,7 @@
 This is an adaptation of the PWA and quadratic-response (QRA) equations in
 X. Zhang and J. M. Herbert, J. Chem. Phys. 142, 064109 (2015),
 doi:10.1063/1.4907376. Native PWA contracts Eq. (33) using pure-LDA
-orbital adjoints or B3LYP/B3LYP5/CAM-B3LYP forward orbital response from the same
+orbital adjoints or B3LYP/B3LYP5/CAM-B3LYP CPKS response from the same
 PyQED calculation as the forces, including orbital connections. No mirrored
 SCF/TDDFT is used. A PySCF-owned TD object retains the pairwise gradient
 polarization implementation. The lower-level QRA equations retain private dense-tensor
@@ -481,8 +481,10 @@ def nac(td, *, mf=None, nstates=None, approximation="pwa"):
     Native objects use their nac_method setting, defaulting to analytic PWA.
 
     Native PWA adapts Zhang--Herbert Eq. (33), JCP 142, 064109 (2015),
-    doi:10.1063/1.4907376. Hybrid response uses forward CPKS and Libxc
-    third derivatives. Both response blocks include 20% exact exchange
+    doi:10.1063/1.4907376. Hybrids share CPKS with the gradient, including
+    Libxc third derivatives. For a few full TDDFT roots with two RI fits
+    the driver can use one adjoint per independent state pair. Otherwise
+    it uses forward CPKS. Both response blocks include 20% exact exchange
     for B3LYP/B3LYP5. CAM-B3LYP (Yanai, Tew and Handy, Chem. Phys. Lett.
     393, 51, doi:10.1016/j.cplett.2004.06.011) differentiates 65% full
     exchange minus 46% erfc exchange at fixed omega = 0.33 bohr^-1.

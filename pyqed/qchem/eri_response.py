@@ -43,7 +43,8 @@ includes retained/discarded eigenspace response. Integral screening switches
 are not differentiated; converge screening along with CD/metric thresholds.
 """
 
-from functools import cached_property
+from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property, partial
 from typing import NamedTuple
 
 import numpy as np
@@ -62,6 +63,22 @@ from .basis_derivatives import (
 
 
 _RI_COLUMN_BYTES = 1 << 30
+
+
+def _ri_center_tasks(contract, indices, fits, budget):
+    """Process independent centers from read-only derivative planes."""
+    # Reserve room for both raw and transformed panels plus exchange strips.
+    # The single-axis cache is mutable, so callers pass no fits for that path.
+    workers = 1
+    if fits:
+        scratch = 3 * sum(fit._center_workspace() for fit in fits)
+        workers = min(fits[0].mol.workers, len(indices), budget // max(1, scratch))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(contract, indices))
+    else:
+        for index in indices:
+            contract(index)
 
 
 class _RIComponents(NamedTuple):
@@ -525,16 +542,18 @@ class CoulombIntegrals:
         return weights.reshape(len(weights), -1)
 
     def _accumulate_ri_transitions(self, out, coordinates, densities, coulomb, exchange,
-                                   columns, block):
+                                   columns, block, budget):
         """Project one fit in bounded auxiliary panels, using cached center derivatives."""
         rank = len(self._ri_coefficients[0])
+
+        def project(weights, start, coord):
+            derivative = _RICenterDerivative(self, coord)
+            out[coord] += derivative._project_ri_derivative(weights, start)
+
         for start in range(0, rank, block):
             weights = self._ri_transition_weights(densities, coulomb, exchange, columns,
                                                   auxiliary=slice(start, start + block))
-            for coord in coordinates:
-                derivative = _RICenterDerivative(self, coord)
-                out[coord] += derivative._project_ri_derivative(weights, start)
-                del derivative
+            _ri_center_tasks(partial(project, weights, start), coordinates, (self,), budget)
             del weights
 
     def _project_ri_derivative(self, weights):
@@ -957,7 +976,7 @@ class CoulombIntegrals:
         self._ri_metric_products = {}
 
     def _prepare_ri_directions(self, natoms, occupied, density, density_orbitals=None,
-                               *, active=None, short_range=None):
+                               *, active=None, short_range=None, defer_planes=False):
         """Share metric solves and shell recurrences across a sequence of atoms."""
         fits = (self,) if short_range is None else (self, short_range)
         for fit in fits:
@@ -968,6 +987,11 @@ class CoulombIntegrals:
             if fit._ri is None:
                 fit._prepare_ri()
             fit._prepare_ri_coefficients(occupied, density, density_orbitals)
+        if not defer_planes:
+            self._prepare_ri_planes(natoms, active, short_range)
+
+    def _prepare_ri_planes(self, natoms, active, short_range):
+        """Allocate center derivatives only when the orbital solve releases its grid."""
         if natoms < 3:
             return
         # Only the raw shell pass is common. Each interaction retains its
@@ -976,8 +1000,9 @@ class CoulombIntegrals:
                 and short_range._omega > 0 and self._ri[:2] == short_range._ri[:2]):
             self._prepare_ri_components(active, short_range)
         else:
-            for fit in fits:
-                fit._prepare_ri_components(active)
+            self._prepare_ri_components(active)
+            if short_range is not None:
+                short_range._prepare_ri_components(active)
 
     def _prepare_ri_coefficients(self, occupied, density, density_orbitals):
         root, factors, spectral = self._ri[5:8]
@@ -1191,6 +1216,13 @@ class CoulombIntegrals:
         return (self._ri_components is not None and self._ri[2] is not None
                 and self._ri_spherical_maps is not None
                 and all(i % 3 in self._ri_components.axes for i in coordinates))
+
+    def _center_workspace(self):
+        """Size the moving auxiliary rows and moving primary columns of one fit."""
+        _, _, p, q, aux = self._ri_components.maps
+        rows = np.bincount(aux).max()
+        cols = sum(np.bincount(index, minlength=self.mol.natom) for index in (p, q)).max()
+        return 8 * (rows * (len(p) + len(aux)) + cols * len(aux))
 
     def _ri_project_center(self, coord):
         """Project only the moving AO pairs and auxiliary rows for one coordinate."""

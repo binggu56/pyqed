@@ -94,7 +94,7 @@ def _coulomb_exchange_matrix(mol, co, cv, hyb, minus=None):
     """
     factors = getattr(mol, 'eri_factors', None)
     if factors is not None:
-        return _fitted_orbital_matrix(factors, co, cv, hyb, minus=minus)
+        return _fitted_orbital_matrix(factors, co, cv, hyb, minus=minus, workers=mol.workers)
     source = getattr(mol, 'eri_s8', None)
     if source is None:
         source = getattr(mol, 'eri_s4', None)
@@ -195,7 +195,8 @@ def _orbital_jk_matrix(mol, co, cv, gap, hyb, sr, beta, minus):
     matrix = _coulomb_exchange_matrix(mol, co, cv, hyb, minus)
     if sr is not None and matrix is not None and sr.factors is not None:
         # The erfc fit contributes exchange only, with the opposite sign.
-        matrix += _fitted_orbital_matrix(sr.factors, co, cv, -beta, coulomb=False, minus=minus)
+        matrix += _fitted_orbital_matrix(sr.factors, co, cv, -beta, coulomb=False,
+                                         minus=minus, workers=mol.workers)
     elif sr is not None and matrix is not None:
         t = sr.transform
         exchange = _packed_orbital_matrix(
@@ -402,8 +403,9 @@ def _add_orbital_xc(matrix, mol, co, cv, grid, kernel, block_size, *, blocks=Non
         matrix[start*no:(start+width)*no] += restored.reshape(-1, size)
 
 
-def _add_occupied_xc(out, mol, co, grid, kernel, block_size, changes, batch=None):
-    """Accumulate the semilocal response from orbital changes or AO densities."""
+def _add_occupied_xc(out, mol, co, grid, kernel, block_size, changes, batch=None,
+                     *, projections=None):
+    """Accumulate the semilocal response in AO or cached virtual columns."""
     from .grid import _gaussian_grid
 
     count, nao, no = out.shape
@@ -425,8 +427,17 @@ def _add_occupied_xc(out, mol, co, grid, kernel, block_size, changes, batch=None
         for sl in slices:
             ao = grid.ao[sl]
             ag = grid.ao_grad[:, sl]
-            basis = np.concatenate((ao[None], ag), axis=0).reshape(-1, nao)
-            occupied = (basis @ co).reshape(4, len(ao), no)
+            if projections is None:
+                basis = np.concatenate((ao[None], ag), axis=0).reshape(-1, nao)
+                occupied = (basis @ co).reshape(4, len(ao), no)
+            else:
+                cv, cache = projections
+                key = (sl.start, sl.stop)
+                if key not in cache:
+                    ao_panel = np.concatenate((ao[None], ag)).reshape(-1, len(co))
+                    cache[key] = (matmul(ao_panel, cv),
+                                  matmul(ao_panel, co).reshape(4, len(ao), no))
+                basis, occupied = cache[key]
             o, og = occupied[0], occupied[1:]
             for first in range(0, count, 8):
                 tile = partial[first:first + 8]
@@ -461,8 +472,9 @@ def _add_occupied_xc(out, mol, co, grid, kernel, block_size, changes, batch=None
                 tile += basis.T @ weighted.reshape(len(dv), -1, no)
         return partial
 
-    tile_size = min(count, 8)
-    workspace = out.nbytes
+    # Keep worker boundaries and cache keys independent of the trial count.
+    tile_size = 8 if projections is not None else min(count, 8)
+    workspace = 8 * nao * no * 8 if projections is not None else out.nbytes
     if fused:
         workspace += 2 * tile_size * nao * no * 8
         bytes_per_point = 8 * (4 * (nao + no) + 16 + 8 * tile_size * no)
@@ -473,7 +485,11 @@ def _add_occupied_xc(out, mol, co, grid, kernel, block_size, changes, batch=None
         out += partial
 
 
-def _solve_batched_response(action, rhs, gap, max_space=128, *, initial=None):
+class _CPKSConvergenceError(RuntimeError):
+    """The Krylov space did not resolve every right-hand side."""
+
+
+def _solve_batched_response(action, rhs, gap, max_space=128, *, initial=None, cycles=100):
     """Restarted block minimal-residual solve with symmetric gap scaling.
 
     Block Arnoldi adaptation of Saad and Schultz, SIAM J. Sci. Stat. Comput.
@@ -488,12 +504,14 @@ def _solve_batched_response(action, rhs, gap, max_space=128, *, initial=None):
     residual = b.copy()
     if initial is not None:
         solution[:] = initial.reshape(b.shape)
-        residual -= action(solution)
+        seeded = np.flatnonzero(np.any(solution, axis=1))
+        if len(seeded):
+            residual[seeded] -= action(solution[seeded])
     tolerance = np.maximum(1e-13, 1e-11 * np.linalg.norm(b, axis=1))
     size = b.shape[1]
     # Q and A Q dominate the retained subspace, bounded independently of size².
     limit = min(size, max_space, max(1, 64 * 1024**2 // (32 * size)))
-    for restart in range(100):
+    for restart in range(cycles):
         # Symmetry representatives may be converged even when the rotated
         # images need correction. Freeze only independently checked rows.
         active = np.flatnonzero(~(np.linalg.norm(residual, axis=1) <= tolerance))
@@ -524,13 +542,13 @@ def _solve_batched_response(action, rhs, gap, max_space=128, *, initial=None):
                 break
             candidates = applied.copy()
         else:
-            raise RuntimeError('CPKS block response exhausted its subspace.')
+            raise _CPKSConvergenceError('CPKS block response exhausted its subspace.')
         if not len(q):
-            raise RuntimeError('CPKS block response stagnated.')
+            raise _CPKSConvergenceError('CPKS block response stagnated.')
         solution[active] += correction
         # Restart from the actual operator residual, not the projected estimate.
         residual[active] = b[active] - action(solution[active])
-    raise RuntimeError('CPKS block response failed to converge.')
+    raise _CPKSConvergenceError('CPKS block response failed to converge.')
 
 
 def _check_cpks_residuals(applied, rhs):

@@ -4,7 +4,7 @@ import numpy as np
 from numba import njit
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def weight_response(coords, atoms, owners, weights, values, contracted):
     """Exact three-stage Becke (JCP 88, 2547, 1988) product pullback.
 
@@ -23,7 +23,7 @@ def weight_response(coords, atoms, owners, weights, values, contracted):
     for a in range(natom):
         for b in range(a+1, natom):
             delta = atoms[a]-atoms[b]
-            distance = np.sqrt(np.dot(delta, delta))
+            distance = np.sqrt(delta[0]**2 + delta[1]**2 + delta[2]**2)
             if distance < 1e-14:
                 continue
             pairs[count, 0], pairs[count, 1] = a, b
@@ -38,10 +38,14 @@ def weight_response(coords, atoms, owners, weights, values, contracted):
     for point in range(npoint):
         owner = owners[point]
         for a in range(natom):
-            delta = coords[point]-atoms[a]
-            dist[a] = np.sqrt(np.dot(delta, delta))
+            squared = 0.
             for axis in range(3):
-                unit[a, axis] = delta[axis]/dist[a] if dist[a] > 1e-14 else 0.
+                delta_axis = coords[point, axis] - atoms[a, axis]
+                unit[a, axis] = delta_axis
+                squared += delta_axis * delta_axis
+            dist[a] = np.sqrt(squared)
+            for axis in range(3):
+                unit[a, axis] = unit[a, axis]/dist[a] if dist[a] > 1e-14 else 0.
             product[a] = 1.
         for pair in range(count):
             a, b = pairs[pair]

@@ -430,6 +430,9 @@ PyObject* ri_center_panels(PyObject*, PyObject* args) {
     const auto* v = static_cast<const double*>(PyArray_DATA(y.obj));
     const auto* screened = keep ? static_cast<const npy_bool*>(PyArray_DATA(keep.obj)) : nullptr;
     auto* out = static_cast<double*>(PyArray_DATA(da.obj));
+    auto* primary = static_cast<double*>(PyArray_DATA(dp.obj));
+    // Each Cartesian worker gathers its own panels from shared read-only planes.
+    Py_BEGIN_ALLOW_THREADS
     for (npy_intp i=0;i<nr;++i) {
         const auto* src = aux+3*row[i];
         const auto* map = pair+3*src[1]*npair;
@@ -440,7 +443,6 @@ PyObject* ri_center_panels(PyObject*, PyObject* args) {
             *out++ = (!screened || screened[row[i]*npair+j]) ? value : 0.;
         }
     }
-    out = static_cast<double*>(PyArray_DATA(dp.obj));
     for (npy_intp i=0;i<naux;++i) {
         const auto* src = aux+3*i;
         const double* slot[] = {u+src[0]*npair, v+src[0]*npair};
@@ -450,8 +452,9 @@ PyObject* ri_center_panels(PyObject*, PyObject* args) {
             const auto* map = base+3*dest;
             const auto k = map[0];
             const double value = moving==2 ? slot[0][k]+slot[1][k] : slot[moving^map[1]][k];
-            *out++ = (!screened || screened[i*npair+dest]) ? value*src[2]*map[2] : 0.;
+            *primary++ = (!screened || screened[i*npair+dest]) ? value*src[2]*map[2] : 0.;
         }
     }
+    Py_END_ALLOW_THREADS
     return Py_BuildValue("OO", da.obj, dp.obj);
 }

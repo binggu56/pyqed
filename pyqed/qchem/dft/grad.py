@@ -77,7 +77,7 @@ class _Gradients:
     def _require_scf(self):
         self.base._require_current_scf()
 
-    def _unsupported_reasons(self):
+    def _validate_grid(self):
         reasons = []
         if xc_type(self.base.xc) not in ('LDA', 'GGA'):
             reasons.append(
@@ -94,7 +94,13 @@ class _Gradients:
                     "moving grids need local quadrature weights to evaluate Becke-weight response."
                 )
 
-        return reasons
+        if reasons:
+            raise NotImplementedError(" ".join(reasons))
+        if self.grid.coords is None:
+            if self.grid.moves_with_atoms:
+                raise ValueError("Grid coordinates are required for moving-grid response.")
+            if self.grid.ao_hess is None and xc_type(self.base.xc) == 'GGA':
+                raise ValueError("Grid coordinates are required to build AO Hessians.")
 
     def _ensure_ao_grad(self):
         if getattr(self.grid, 'ao_grad', None) is None:
@@ -282,12 +288,10 @@ class _Gradients:
         return basis_force, grid_force
 
     def grad_elec(self, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None,
-                  *, with_hartree=True, dw=None):
+                  *, with_hartree=True, dw=None, xc_gradient=None):
         """Electronic gradient; with_hartree=False omits both J and hybrid K response."""
         self._require_scf()
-        reasons = self._unsupported_reasons()
-        if reasons:
-            raise NotImplementedError(" ".join(reasons))
+        self._validate_grid()
 
         # Use the same converged density as the energy and joint TD response.
         # Re-diagonalizing the physical Fock can change it at the SCF tolerance.
@@ -295,7 +299,9 @@ class _Gradients:
         dme0 = self.make_rdm1e(mo_energy=mo_energy, mo_coeff=mo_coeff, mo_occ=mo_occ)
         hcore_deriv = self.hcore_generator()
         s1 = self.get_ovlp()
-        xc_gradient, grid_gradient = self._xc_gradient_blocks(dm0, dw)
+        if xc_gradient is None:
+            basis, moving = self._xc_gradient_blocks(dm0, dw)
+            xc_gradient = basis + moving
         if with_hartree:
             from ..eri_response import CoulombIntegrals
             coulomb = CoulombIntegrals(self.mol)
@@ -324,7 +330,6 @@ class _Gradients:
             ).real
             if with_hartree:
                 de[k] += hartree[ia].real
-        de += grid_gradient[list(atmlst)]
         return de
 
     def electronic(self, atmlst=None):

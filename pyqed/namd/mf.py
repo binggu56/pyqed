@@ -13,13 +13,11 @@ Ehrenfest dynamics for model Hamiltonians
 
 
 import numpy as np
-import numba
 import sys
 import math
-import tqdm
 from copy import deepcopy
 from time import perf_counter
-from pyqed import au2k, au2angstrom, au2wavenumber, ket2dm
+from pyqed import au2k, ket2dm
 from opt_einsum import contract
 from scipy.linalg import expm
 from pyqed import Molecule
@@ -360,7 +358,7 @@ class _TDDFTScanner:
         central differences (``fd_step=1e-3`` Bohr) with overlap-matched roots.
         Exact degeneracies are unsupported.
         Native sampling uses the ground-state RKS Hessian. PWA forces and
-        couplings share orbital adjoints for LDA or forward CPKS for
+        couplings share orbital adjoints for LDA or CPKS response for
         B3LYP, B3LYP5 and CAM-B3LYP. The scanner preserves the choice
         of exact or RI-fitted CAM-B3LYP short-range exchange.
 

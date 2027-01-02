@@ -25,7 +25,8 @@ def test_ri_metric_response_rejects_antisymmetric_roundoff():
                                -factors.T @ k @ factors, atol=1e-12, rtol=0)
 
 
-def test_tiled_fitted_response_both_ranges(monkeypatch):
+@pytest.mark.parametrize('width,workers', [(1, 1), (2, 2), (4, 2), (20, 1)])
+def test_tiled_fitted_response_both_ranges(monkeypatch, width, workers):
     from pyqed.qchem.hf import hessian
     from pyqed.qchem.basis import PackedRIFactors
 
@@ -36,20 +37,42 @@ def test_tiled_fitted_response_both_ranges(monkeypatch):
     co, cv = c[:, :no], c[:, no:]
     rows = rng.normal(size=(83, n*(n+1)//2))
     factors = PackedRIFactors(rows, n)
+    initial = rng.normal(size=(no*nv, no*nv))
     for coulomb, hybrid in ((True, .65), (False, -.46)):
         def build():
-            minus = np.ones((no*nv, no*nv))
+            minus = initial.copy()
             plus = hessian._fitted_orbital_matrix(factors, co, cv, hybrid,
-                                                   coulomb=coulomb, minus=minus)
+                                                   coulomb=coulomb, minus=minus, workers=workers)
             return plus, minus
 
         with monkeypatch.context() as guard:
-            guard.setattr(hessian, '_ORBITAL_TILE_BYTES', 1)
+            guard.setattr(hessian, '_ORBITAL_TILE_BYTES',
+                          8*(no**2*nv + len(rows)*nv)*width*workers)
             tiled = build()
         with monkeypatch.context() as guard:
             guard.setattr(hessian, '_MO_FACTOR_BYTES', 0)
             streamed = build()
         np.testing.assert_allclose(tiled, streamed, atol=1e-11, rtol=0)
+
+
+def test_projected_casida_finds_antisymmetric_root():
+    """A low antisymmetric combination is invisible to reciprocal gaps alone."""
+    from types import SimpleNamespace
+    from pyqed.qchem.excited_orbital_response import _GridResponse
+
+    n = 18
+    mf = SimpleNamespace(grid=SimpleNamespace(weights=np.ones(2)))
+    gap = np.ones((n, 1))
+    jk = np.diag(np.r_[1., 2., np.full(n-2, 4.)])
+    response = _GridResponse(mf, np.ones((n+1, 1)), np.eye(n+1, n), None, gap, jk)
+    v = np.zeros(n)
+    v[-2:] = [1., -1.]
+    response._xc = lambda x: -1.875 * np.outer(v, v @ x)
+    e, x, y, info = response.casida(np.eye(n), 2, 1.e-10, 100)
+    np.testing.assert_allclose(e, [.5, 1.], atol=1.e-11, rtol=0.)
+    np.testing.assert_allclose(response @ (x+y), (x-y)*e, atol=1.e-10, rtol=0.)
+    np.testing.assert_allclose(x-y, (x+y)*e, atol=1.e-10, rtol=0.)
+    assert response.casida(-np.eye(n), 2, 1.e-10, 100) is None
 
 
 def test_orbital_response_condition_guard():
@@ -184,8 +207,9 @@ def test_cam_projected_induced_response(symmetric_cam, tda, metric, monkeypatch)
     vx, vy = (resp.cv @ v.swapaxes(-1, -2) for v in (x, y))
     density = resp.co @ vx.swapaxes(-1, -2) + vy @ resp.co.T
     args = resp, density, x, y, vx, vy, 18
-    fields, project = hybrid_response._fitted_fields(*args)
-    assert project is not None
+    fields, differences = hybrid_response._fitted_fields(*args)
+    assert differences is not None
+    project = hybrid_response._fock_projection(resp, differences, len(x))
     ref = np.stack([2*j - k for j, k in map(resp.jk, density)])
     np.testing.assert_allclose(fields, ref, atol=1e-11, rtol=0)
     monkeypatch.setattr(hybrid_response, '_TRANSITION_BYTES', 0)
@@ -254,7 +278,8 @@ def test_cam_initial_ri_blocks(symmetric_cam, tda, monkeypatch):
     controls = dict(nstates=2, tolerance=1.e-10, using_tda=tda)
     td = mf.TDDFT().run(**controls)
     assert td.a is td.b is None and td._response_blocks is not None
-    _, plus, minus, guess = td._response_blocks
+    cached = td._response_blocks
+    plus, minus, guess = cached.plus, cached.minus, cached.guess
     assert guess.shape == ((1 if tda else 2)*td.nocc*td.nvir, 3)
     sizes = td.solver_info['response_block_sizes']
     assert len(sizes) > 1 and sum(sizes) == td.nocc*td.nvir
@@ -365,7 +390,7 @@ def test_cam_initial_blocks_invalidate(symmetric_cam, monkeypatch):
         guard.setattr(mf, 'mo_energy', mf.mo_energy + np.where(mf.mo_occ == 0, .01, 0.))
         updated = response.OrbitalTangents(mf, range(6), with_probe=True, cached=cached)
         assert updated.probe_guess is None
-        assert updated.probe_blocks[1].parts is not cached[1].parts
+        assert updated.probe_blocks[1].parts is not cached.plus.parts
     td.run(2, solver='dense')
     assert td._response_blocks is None and 'response_block_sizes' not in td.solver_info
 
@@ -846,11 +871,12 @@ def test_projected_derivative_matches_nonsymmetric_transition_fields(monkeypatch
 
 @pytest.mark.parametrize('tda', [False, True])
 def test_factored_transition_weights_and_fallback(tda, monkeypatch):
+    from importlib import import_module
     from types import SimpleNamespace
-    from pyqed.qchem import ao2mo
     from pyqed.qchem.eri_response import CoulombIntegrals
     from pyqed.qchem.dft.hybrid_response import _transition_weights
 
+    ao2mo = import_module('pyqed.qchem.ao2mo')
     rng = np.random.default_rng(83)
     nao, no, n = 17, 4, 3
     co = rng.normal(size=(nao, no))
@@ -995,6 +1021,205 @@ def asymmetric_cam():
     return RKS(mol, xc='cam-b3lyp', grid=grid)
 
 
+@pytest.fixture
+def cam_c1(monkeypatch):
+    from pyqed.qchem import excited_orbital_response as response
+
+    if not has_libxc_backend():
+        pytest.skip('Standalone Libxc required')
+    # Twelve independent directions make a two-root adjoint solve worthwhile.
+    mol = Molecule(atom='C 0 0 0; H 1.4 1.1 1.2; H -1.2 -1.2 1.3; '
+                        'H 1.2 -1.3 -1.4; H -1.15 1.15 -1.26',
+                   unit='bohr', basis='sto-3g', symmetry=True).build(
+        eri='ri', auxbasis='cc-pvdz-jkfit',
+        options={'short_range_exchange': 'ri', 'ri_cache': False})
+    assert mol.groupname == 'C1'
+    grid = AOGrid.atom_centered(mol, n_radial=24, n_angular=50, with_grad=True)
+    monkeypatch.setattr(response, '_ITERATIVE_MIN_VO', 0)
+    return RKS(mol, xc='cam-b3lyp', grid=grid).run(conv_tol=1.e-11, conv_tol_grad=2.e-12)
+
+
+@pytest.mark.parametrize('roots,first', [(1, 'grad'), (2, 'nac')])
+def test_cam_c1_adjoint_matches_forward(cam_c1, monkeypatch, roots, first):
+    from copy import copy
+    from pyqed.qchem import excited_orbital_response as response
+    from pyqed.qchem.dft import curvature
+
+    mf = cam_c1
+    td = mf.TDDFT().run(roots, tolerance=1.e-11)
+    dense = mf.TDDFT().run(roots+1, solver='dense')
+    np.testing.assert_allclose(np.r_[td.e, td._next_energy], dense.e, rtol=0., atol=1.e-10)
+    assert len(td.xy) == roots and td.nstates == roots + 1
+    info = td.solver_info
+    assert info['casida'] and info['locked_roots'] == roots
+    assert info['neighbor_residual'] <= 1.e-11
+    assert len(info['response_residuals']) == roots
+    assert max(info['response_residuals']) <= 1.e-11
+    assert td._response_blocks.factor is not None
+    ref = copy(td)
+    ref.solver_info = info.copy()
+
+    def gradients(model):
+        return np.stack([mf.grad()] + [model.grad(state=i+1) for i in range(roots)])
+
+    def repeated(*args, **kwargs):
+        pytest.fail('repeated Davidson, J/K or dense CPKS build')
+
+    with monkeypatch.context() as guard:
+        guard.setattr(curvature, '_orbital_jk_matrix', repeated)
+        guard.setattr(response, '_orbital_response_matrix', repeated)
+        guard.setattr(response, 'cho_factor', repeated)
+        guard.setattr(type(td), '_solve_davidson', repeated)
+        guard.setattr(response._GridResponse, 'casida', repeated)
+        getattr(td, first)()
+        result = info['derivatives']
+        assert result['cpks'] == 'adjoint' and result['directions'] == 12
+        assert result['max_cpks_residual'] <= 1.e-9
+        assert td._response_blocks is None and mf._gradient_cache is not None
+        guard.setattr(response._GridResponse, 'solve', repeated)
+        g, d = gradients(td), td.nac()
+
+    # Use identical orbitals, phases and amplitudes in both differentiations.
+    mf._gradient_cache = None
+    monkeypatch.setattr(response, '_ITERATIVE_MIN_VO', 1000)
+    np.testing.assert_allclose(d, ref.nac(), atol=1.e-9, rtol=0.)
+    np.testing.assert_allclose(g, gradients(ref), atol=1.e-10, rtol=0.)
+    assert ref.solver_info['derivatives']['cpks'] == 'forward'
+
+
+def test_cam_c1_larger_request_reuses_lr_operators(cam_c1, monkeypatch):
+    from pyqed.qchem import excited_orbital_response as response
+
+    td = cam_c1.TDDFT().run(2, tolerance=1.e-11)
+    blocks = td._response_blocks
+    prefix = td.nac(nstates=2)
+    assert td._response_blocks is blocks and blocks.factor is not None
+
+    def repeated(*args, **kwargs):
+        pytest.fail('larger request discarded the fitted operators')
+
+    monkeypatch.setattr(response, '_orbital_response_pair', repeated)
+    monkeypatch.setattr(response, 'cho_factor', repeated)
+    assert np.isfinite(td.grad(state=2)).all()
+    np.testing.assert_allclose(td.nac()[:2, :2], prefix, atol=1.e-10, rtol=0.)
+    assert td._response_blocks is None
+
+
+def test_cam_c1_gradient_only_uses_one_adjoint(cam_c1, monkeypatch):
+    from pyqed.qchem import excited_orbital_response as response
+
+    mf = cam_c1
+    expected = mf.TDDFT().run(2, tolerance=1.e-11).grad(state=2)
+    td = mf.TDDFT().run(2, tolerance=1.e-11)
+    td.nac_method = None
+    solve = response._GridResponse.solve
+    counts = []
+
+    def record(op, rhs, initial):
+        counts.append(len(rhs))
+        return solve(op, rhs, initial)
+
+    monkeypatch.setattr(response._GridResponse, 'solve', record)
+    np.testing.assert_allclose(td.grad(state=2), expected, rtol=0., atol=1.e-10)
+    assert counts == [1] and td.solver_info['derivatives']['cpks'] == 'adjoint'
+
+
+@pytest.mark.skipif(not has_libxc_backend(), reason='Standalone Libxc required')
+@pytest.mark.parametrize('atom', ['H 0 0 0; H .1 .2 1.4', 'O 0 0 0; H .2 1.4 1.1; H -.1 -1.4 1.2'])
+def test_deferred_planes_skip_short_direction_lists(atom, monkeypatch):
+    from pyqed.qchem import excited_orbital_response as response
+    from pyqed.qchem.eri_response import CoulombIntegrals
+
+    mol = Molecule(atom=atom, unit='bohr', basis='sto-3g').build(
+        eri='ri', auxbasis='cc-pvdz-jkfit',
+        options={'short_range_exchange': 'ri', 'ri_cache': False})
+    grid = AOGrid.atom_centered(mol, n_radial=24, n_angular=50, with_grad=True)
+    mf = mol.RKS('cam-b3lyp', grid=grid).run(conv_tol=1.e-11)
+
+    def gradient():
+        td = mf.TDDFT().run(1, tolerance=1.e-11)
+        td.nac_method = None
+        return td.grad()
+
+    expected = gradient()
+    monkeypatch.setattr(response, '_ITERATIVE_MIN_VO', 0)
+    monkeypatch.setattr(CoulombIntegrals, '_prepare_ri_components',
+                        lambda *args: pytest.fail('one or two centers need no derivative planes'))
+    np.testing.assert_allclose(gradient(), expected, rtol=0., atol=1.e-10)
+
+
+@pytest.mark.skipif(not has_libxc_backend(), reason='Standalone Libxc required')
+def test_cam_fixed_grid_requires_coordinates_or_hessians(asymmetric_cam, monkeypatch):
+    from copy import copy
+    from pyqed.qchem import excited_orbital_response as response
+
+    mol, grid = asymmetric_cam.mol, asymmetric_cam.grid
+    fixed = AOGrid(grid.ao, grid.weights, ao_grad=grid.ao_grad)
+    mf = mol.RKS('cam-b3lyp', grid=fixed).run(conv_tol=1.e-11)
+    monkeypatch.setattr(response, '_ITERATIVE_MIN_VO', 0)
+    td = mf.TDDFT().run(1, tolerance=1.e-11)
+    blocks = td._response_blocks
+    with pytest.raises(ValueError, match='coordinates.*Hessians'):
+        td.nac()
+    assert td._response_blocks is blocks and blocks is not None
+    assert td._derivative_cache is mf._gradient_cache is None
+    fixed.ao_hess = grid.attach_hessians(mol).ao_hess
+    ref = copy(td)
+    ref.solver_info = td.solver_info.copy()
+    actual = td.grad(), td.nac()
+    assert td.solver_info['derivatives']['cpks'] == 'adjoint'
+    monkeypatch.setattr(response, '_ITERATIVE_MIN_VO', 1000)
+    mf._gradient_cache = None
+    np.testing.assert_allclose(actual[0], ref.grad(), atol=1.e-10, rtol=0.)
+    np.testing.assert_allclose(actual[1], ref.nac(), atol=1.e-9, rtol=0.)
+
+
+def test_cam_c1_fallback_and_residual_guard(cam_c1, monkeypatch):
+    from pyqed.qchem import excited_orbital_response as response
+    from pyqed.qchem.dft import curvature
+
+    mf = cam_c1
+    with monkeypatch.context() as guard:
+        guard.setattr(response, '_PROJECTED_GRID_BYTES', 0)
+        td = mf.TDDFT().run(2, tolerance=1.e-11)
+        expected = td.nac()
+        assert td.solver_info['derivatives']['cpks'] == 'adjoint'
+    mf._gradient_cache = None
+    td.run(2, tolerance=1.e-11)
+    with monkeypatch.context() as guard:
+        guard.setattr(response._GridResponse, 'solve', lambda self, rhs, initial: initial)
+        with pytest.raises(RuntimeError, match='CPKS response failed'):
+            td.nac()
+        assert td._derivative_cache is mf._gradient_cache is None
+
+    def stagnate(*args):
+        raise curvature._CPKSConvergenceError('stagnated')
+
+    monkeypatch.setattr(response._GridResponse, 'solve', stagnate)
+    td.run(2, tolerance=1.e-11)
+    np.testing.assert_allclose(td.nac(), expected, rtol=0., atol=1.e-9)
+    assert td.solver_info['derivatives']['cpks'] == 'adjoint_lu'
+
+
+def test_cam_c1_solver_controls(cam_c1, monkeypatch):
+    from pyqed.qchem import excited_orbital_response as response
+
+    td = cam_c1.TDDFT()
+    for invalid in (np.nan, np.inf, 0., -1.):
+        with pytest.raises(ValueError, match='tolerance'):
+            td.run(2, tolerance=invalid)
+    for invalid in (True, 0, 1.5):
+        with pytest.raises(ValueError, match='iterations'):
+            td.run(2, iterations=invalid)
+    td._run_for_derivatives(2)
+    assert len(td.xy) == 2 and td._next_energy is not None
+    expected = td.e.copy()
+    monkeypatch.setattr(response._GridResponse, 'casida', lambda *args: None)
+    td.run(2)
+    assert td._next_energy is None and td._response_blocks.minus is not None
+    np.testing.assert_allclose(td.e, expected, atol=1.e-9, rtol=0.)
+
+
 @pytest.mark.skipif(not has_libxc_backend(), reason='Standalone Libxc required')
 def test_cam_ri_requires_orbitals(asymmetric_cam):
     for method in (asymmetric_cam.TDA, asymmetric_cam.TDDFT):
@@ -1016,6 +1241,8 @@ def test_fitted_cam_scf_tolerance(asymmetric_cam):
 
 @pytest.mark.skipif(not has_libxc_backend(), reason='Standalone Libxc required')
 def test_cam_ri_displacement_validation(tmp_path, monkeypatch):
+    import pstats
+    import sys
     from benchmarks import validate_cam_ri as validation
 
     # Reuse the C1 H4 geometry from test_analytic_excited_gradients.
@@ -1024,8 +1251,12 @@ def test_cam_ri_displacement_validation(tmp_path, monkeypatch):
     monkeypatch.setattr(validation, 'distorted', lambda: (symbols, r))
     monkeypatch.setattr(validation, 'molecule', lambda coords: Molecule(
         atom=list(zip(symbols, coords.tolist())), unit='bohr', basis='sto-3g', symmetry=True))
-    validation.center(tmp_path, (24, 50), False, 4.e-4)
+    monkeypatch.setattr(sys, 'argv', ['validate_cam_ri', str(tmp_path), 'center',
+                                      '--grid', '24', '50', '--nac-first', '--profile'])
+    validation.main()
+    assert pstats.Stats(str(tmp_path / 'center.prof')).total_calls > 0
     with np.load(tmp_path / 'center.npz') as center:
+        assert center['nac_first'] and np.all(center['derivative_times'] >= 0.)
         assert center['directions'].shape == (9, 12)
         indices = np.arange(9)
         validation.displace(tmp_path, center, indices)
@@ -1123,7 +1354,7 @@ def test_cam_ri_upper_neighbor_reuses_cpks(asymmetric_cam, method, monkeypatch):
     td = getattr(mf, method)().run(nstates=2, tolerance=1e-10)
     dense = getattr(mf, method)().run(nstates=2, solver='dense')
     np.testing.assert_allclose(td.e, dense.e, atol=1.e-10, rtol=0.)
-    cached = td._response_blocks[1]
+    cached = td._response_blocks.plus
     original_plus = cached.copy()
     assert td.solver_info['ri_response_bytes'] == 2 * cached.nbytes
     expected = getattr(mf, method)().run(nstates=3, tolerance=1e-10).e

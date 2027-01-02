@@ -1,9 +1,10 @@
 """Relaxed canonical RHF/RKS orbital and integral tangents in atomic units."""
 
 from copy import copy
-from functools import partial
+from dataclasses import dataclass
+from functools import cached_property, partial
 import numpy as np
-from scipy.linalg import cholesky, lu_factor, lu_solve
+from scipy.linalg import cho_factor, cho_solve, cholesky, lu_factor, lu_solve, solve_triangular
 from pyqed.linalg import matmul
 from ._libxc import get_restricted_functional
 from .basis import contract_jk_s8
@@ -215,8 +216,126 @@ def _orbital_response_pair(mf, co, cv, eo, ev, hyb, kernel, sr, beta, fits, prob
     return cp, minus
 
 
+_PROJECTED_GRID_BYTES = 2560 << 20
+_ITERATIVE_MIN_VO = 1200
+
+
+@dataclass
+class _ResponseBlocks:
+    """Keep at most two large operators between the LR and derivative calls."""
+    key: tuple
+    plus: object
+    minus: object = None
+    guess: np.ndarray | None = None
+    factor: tuple | None = None
+
+
+class _GridResponse:
+    """Apply A+B in VO order, sharing Davidson's fitted J/K and gap matrix."""
+
+    def __init__(self, mf, co, cv, kernel, gap, jk, factor=None):
+        from .dft.grid import _gaussian_grid
+        self.mf, self.f = mf, kernel
+        self.co, self.cv = co, cv
+        self.gap, self.jk = gap, jk
+        self.factor = factor
+        size = 4 * self.mf.grid.weights.nbytes * len(self.co)
+        self.projections = ((self.cv, {}) if _gaussian_grid is not None and
+                            size <= _PROJECTED_GRID_BYTES else None)
+
+    def _xc(self, vectors):
+        rotations = vectors.T.reshape(-1, *self.gap.shape)
+        if self.projections is not None and len(rotations) <= 8:
+            out = np.zeros_like(rotations, order='C')
+            curvature._add_occupied_xc(out, self.mf.mol, self.co, self.mf.grid,
+                                        self.f, 512, rotations, projections=self.projections)
+            return out.reshape(vectors.T.shape).T
+        changes = self.cv @ rotations
+        out = np.zeros_like(changes)
+        curvature._add_occupied_xc(out, self.mf.mol, self.co, self.mf.grid,
+                                    self.f, 512, changes)
+        return (self.cv.T @ out).reshape(vectors.T.shape).T
+
+    def __matmul__(self, vectors):
+        return matmul(self.jk, vectors) + self._xc(vectors)
+
+    def casida(self, minus, roots, tolerance, iterations):
+        """Hermitian Casida reduction for positive A-B, including fitted exchange.
+
+        With A-B = L L.T diagonalize L.T (A+B) L and recover X and Y.
+        The inverse of the corresponding J/K-only product preconditions
+        the corrections. The caller checks the full unsquared equations.
+        """
+        from pyqed.linalg import davidson
+        try:
+            lower = cholesky(minus, lower=True)
+            self.factor = cho_factor(self.jk)
+        except np.linalg.LinAlgError:
+            return None
+        matvecs = 0
+
+        def apply(vectors):
+            nonlocal matvecs
+            matvecs += vectors.shape[1]
+            return lower.T @ (self @ (lower @ vectors))
+
+        def transform(v, transpose=False):
+            return solve_triangular(lower, v, trans=int(transpose), lower=True, check_finite=False)
+
+        def precondition(r, *_):
+            return transform(cho_solve(self.factor, transform(r, True), check_finite=False))
+
+        gap = self.gap
+        diagonal = self.jk.diagonal() * minus.diagonal()
+        # Leave room for one low diagonal seed. A full set of exact
+        # coordinate eigenvectors could converge before Davidson explores
+        # antisymmetric combinations in the rest of the transition space.
+        guess = np.random.default_rng(0).standard_normal((gap.size, 2*roots - 1))
+        guess[:, 0] = 1.
+        guess = transform(guess / gap.reshape(-1, 1))
+        # Block inverse iteration biases the broad seeds toward the low
+        # spectrum without any extra grid passes or a second eigensolve.
+        for _ in range(3):
+            guess = np.linalg.qr(precondition(guess))[0]
+        w, u, info = davidson(
+            lambda v: apply(v[:, None])[:, 0], roots, matmat=apply, dtype=float,
+            diag=diagonal, guess=guess, precond=precondition,
+            iterations=iterations, space=min(80, gap.size), tolerance=.25*tolerance,
+            lindep=min(1.e-12, .01*tolerance), return_partial=True)
+        if not info['converged']:
+            return None
+        if np.any(w <= 0):
+            raise ValueError('Nonpositive squared TDDFT frequency: unstable reference.')
+        e = np.sqrt(w)
+        s, d = lower @ u, transform(u * e, True)
+        v = np.vstack([(p.reshape(*gap.shape, roots).swapaxes(0, 1)).reshape(-1, roots)
+                       for p in (s+d, s-d)])
+        signs = np.sign(v[np.argmax(abs(v), axis=0), np.arange(roots)])
+        v *= signs / np.linalg.norm(v, axis=0)
+        x, y = np.split(v, 2)
+        info.update(matvecs=matvecs, casida=True)
+        return e, x, y, info
+
+    def solve(self, rhs, initial):
+        # Precondition the block solve with the cached gap plus J/K. The
+        # final residual is tested with the full AO response in the caller.
+        try:
+            factor = self.factor if self.factor is not None else cho_factor(self.jk)
+        except np.linalg.LinAlgError:
+            return curvature._solve_batched_response(
+                lambda v: (self @ v.T).T, rhs, self.gap, initial=initial, cycles=2)
+
+        def apply(rows):
+            return rows + cho_solve(factor, self._xc(rows.T), check_finite=False).T
+
+        b = cho_solve(factor, rhs.reshape(len(rhs), -1).T).T.reshape(rhs.shape)
+        return curvature._solve_batched_response(apply, b, np.ones_like(self.gap),
+                                                 initial=initial, cycles=2)
+
+
 class OrbitalTangents:
-    def __init__(self, mf, atoms, *, ground=None, with_probe=False, cached=None):
+    def __init__(self, mf, atoms, *, ground=None, with_probe=False, cached=None,
+                 iterative=False):
         self.mf, self.atoms = mf, list(dict.fromkeys(atoms))
         mol = mf.mol
         if (
@@ -269,13 +388,6 @@ class OrbitalTangents:
             grid = mf.grid
             self._hessians = grid.ao_hess
             self.owners = _ao_atom_indices(mol)
-            self.dw = (
-                becke_weight_response(
-                    grid.coords, mol.atom_coords(), grid.owners, grid.local_weights
-                )
-                if grid.moves_with_atoms
-                else None
-            )
             self.ao_dm = grid.ao @ mf.dm
             self.z = _density_variables(grid.ao, grid.ao_grad, self.ao_dm)
             self.xc = get_restricted_functional(mf.xc).eval_third(self.z[0], self.z[1:])
@@ -287,6 +399,8 @@ class OrbitalTangents:
         gap = ev[:, None] - eo
         self.rhf = None
         self._cpks = None
+        self.grid_response = None
+        self.cpks_method = 'forward'
         if not self.rks:
             self.rhf = OrbitalResponse.rhf(mf)
             return
@@ -294,16 +408,19 @@ class OrbitalTangents:
         self.probe_guess = None
         fits = _parity_fits(mol, self.coulomb, self.sr_response) if len(self.atoms) >= 2 else None
         if (cached is not None and _PROBE_BYTES and self.sr_response is not None
-                and cached[0] == _response_key(mf, self.sr)):
-            minus = cached[2] if with_probe else None
-            if isinstance(cached[1], _OrbitalBlocks):
+                and cached.key == _response_key(mf, self.sr)):
+            minus = cached.minus if with_probe else None
+            if isinstance(cached.plus, _OrbitalBlocks):
                 # LU factors belong to this derivative call, even on a copied TD object.
-                cp = copy(cached[1])
+                cp = copy(cached.plus)
                 if with_probe:
-                    self.probe_guess = cached[3]
+                    self.probe_guess = cached.guess
+            elif iterative and np.all(gap > 0):
+                cp = self.grid_response = _GridResponse(
+                    mf, self.co, self.cv, self.f, gap, cached.plus, cached.factor)
             else:
                 cp = _orbital_response_matrix(mol, self.co, self.cv, gap, self.hyb,
-                                               mf.grid, self.f, 512, jk=cached[1])
+                                               mf.grid, self.f, 512, jk=cached.plus)
         else:
             cp, minus = _orbital_response_pair(*args, fits, with_probe)
         if isinstance(cp, _OrbitalBlocks) and not cp.factor():
@@ -312,6 +429,18 @@ class OrbitalTangents:
             cp, minus = _orbital_response_pair(*args, None, with_probe)
         self.probe_blocks = None if minus is None else (gap, cp, minus)
         self.max_cpks_residual = 0.
+        if self.grid_response is None:
+            self._factor(cp, minus)
+
+    @cached_property
+    def dw(self):
+        """Only forward CPKS needs all grid-weight derivatives at once."""
+        grid = self.mf.grid
+        if grid.moves_with_atoms:
+            return becke_weight_response(grid.coords, self.mf.mol.atom_coords(),
+                                         grid.owners, grid.local_weights)
+
+    def _factor(self, cp, minus=None):
         # Check the original operator, never its overwritten LU storage.
         parts = cp.parts if isinstance(cp, _OrbitalBlocks) else [cp]
         self._cpks = cp if sum(m.nbytes for m in parts) <= _PROBE_BYTES else None
@@ -326,13 +455,38 @@ class OrbitalTangents:
             overwrite = self._cpks is None and minus is None
             self._solve = partial(lu_solve, lu_factor(cp, overwrite_a=overwrite))
 
-    def _prepare_ri_directions(self, active=None):
+    def _dense_response(self):
+        """Switch to forward CPKS when the state-pair workspace doesn't fit."""
+        self.grid_response.projections = None
+        cp = _orbital_response_matrix(self.mf.mol, self.co, self.cv, self.grid_response.gap,
+                                      self.hyb, self.mf.grid, self.f, 512,
+                                      jk=self.grid_response.jk)
+        self.grid_response = None
+        self._factor(cp)
+
+    def solve_adjoints(self, rhs, initial):
+        """Fall back to a checked factorization if block iteration stalls."""
+        try:
+            z = self.grid_response.solve(rhs, initial)
+        except (curvature._CPKSConvergenceError, np.linalg.LinAlgError):
+            self._dense_response()
+            self.cpks_method = 'adjoint_lu'
+            z = self._solve(rhs.reshape(len(rhs), -1).T).T.reshape(rhs.shape)
+            # The independent AO check needs neither the matrix nor its LU.
+            self._solve = self._cpks = None
+            return z
+        self.cpks_method = 'adjoint'
+        self.grid_response = None
+        return z
+
+    def _prepare_ri_directions(self, active=None, *, defer_planes=False):
         """Allocate the RI planes after the root probe and direction reduction."""
         if self.sr_response is not None:
             density_orbitals = getattr(self.mf, '_density_orbitals', None)
             self.coulomb._prepare_ri_directions(len(self.atoms), self.co, self.mf.dm,
                                                 density_orbitals, active=active,
-                                                short_range=self.sr_response)
+                                                short_range=self.sr_response,
+                                                defer_planes=defer_planes)
             self._occupied_exchange = (self.coulomb._ri_occupied is not None
                                        and self.sr_response._ri_occupied is not None)
 
@@ -380,17 +534,9 @@ class OrbitalTangents:
             self._hessians = g.ao_hess
         return self._hessians
 
-    def direction(self, atom, axis, *, project=None):
-        """Return the MO tangent and either the full or state-projected Fock tangent."""
+    def _integral_direction(self, atom, axis):
+        """One set of differentiated integrals for the SCF and transition densities."""
         mf = self.mf
-        co, cv, c, eps = self.co, self.cv, mf.mo_coeff, mf.mo_energy
-        no = co.shape[1]
-        if self.overlap_bra is None:
-            ds = self.s[atom, axis]
-        else:
-            bra = self.overlap_bra[atom, axis]
-            ds = bra + bra.T
-        sm = c.T @ ds @ c
         if self.factorized:
             direction = np.zeros((mf.mol.natom, 3))
             direction[atom, axis] = 1
@@ -420,6 +566,20 @@ class OrbitalTangents:
         jk = j - 0.5 * k
         explicit = self.h[atom, axis] + jk
         ejk = 0.5 * np.sum(mf.dm * jk) if self._need_energy else None
+        return explicit, deri, djk, ejk, short_derivative
+
+    def direction(self, atom, axis, *, project=None):
+        """Return the MO tangent and either the full or state-projected Fock tangent."""
+        mf = self.mf
+        co, cv, c, eps = self.co, self.cv, mf.mo_coeff, mf.mo_energy
+        no = co.shape[1]
+        if self.overlap_bra is None:
+            ds = self.s[atom, axis]
+        else:
+            bra = self.overlap_bra[atom, axis]
+            ds = bra + bra.T
+        sm = c.T @ ds @ c
+        explicit, deri, djk, ejk, short_derivative = self._integral_direction(atom, axis)
         rotation = -.5 * sm[:no, :no]
         metric_change = co @ rotation
         metric = 4 * metric_change @ co.T

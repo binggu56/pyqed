@@ -6,6 +6,9 @@ translation-free directions needs four fresh electronic solves. No approximate
 point symmetry or rotational invariance of the discrete quadrature is assumed.
 OUTPUT spectrum checks the root selection with a full Casida diagonalization
 in the 4,964-dimensional transition space, without a four-index AO tensor.
+Use OUTPUT center --grid 75 302 --screened --profile for a fresh profile.
+Add --nac-first to time the opposite call order in a separate directory.
+Both orders save derivative_times in (gradient, coupling) order.
 
 Start from the idealized naphthalene in profile_cam_ri (see its references
 and doi:10.1021/acs.jpca.0c09669). The C1 distortion below is a numerical
@@ -79,23 +82,32 @@ def solve(coords, grid, screened, left=None):
     skipped = [fit['three_center_screened'] for fit in fits]
     if any(fit['metric_solver'] != 'cholesky' for fit in fits) or (not screened and any(skipped)):
         raise RuntimeError('Expected two full-rank Cholesky fits with the requested screening.')
-    residual = np.max(td.solver_info['response_residuals'])
+    lr_info = td.solver_info
+    residual = max(np.max(lr_info['response_residuals']), lr_info.get('neighbor_residual', 0.))
     _check_solution(td.e, [mf.residual, residual])
     print('setup/SCF/LR (s)', times, 'residuals', mf.residual, residual,
           'roots', td.e, 'ranks', ranks, 'screened', skipped, flush=True)
     return td, dict(times=times, scf=mf.e_tot, e=td.e, residuals=[mf.residual, residual],
-                    ranks=ranks, skipped=skipped)
+                    ranks=ranks, skipped=skipped, matvecs=lr_info.get('matvecs', 0),
+                    workers=pyqed.num_workers(), casida=bool(lr_info.get('casida')))
 
 
-def center(out, grid, screened, step):
+def center(out, grid, screened, step, *, nac_first=False):
     symbols, coords = distorted()
     td, info = solve(coords, grid, screened)
     mf = td._scf
     start = perf_counter()
-    g1 = td.grad(state=1)
-    done = perf_counter()
-    d = td.nac()
-    end = perf_counter()
+    if nac_first:
+        d = td.nac()
+        done = perf_counter()
+        g1 = td.grad(state=1)
+    else:
+        g1 = td.grad(state=1)
+        done = perf_counter()
+        d = td.nac()
+    times = np.diff([start, done, perf_counter()])
+    if nac_first:
+        times = times[::-1]
     g = np.stack((mf.grad(), g1, td.grad(state=2)))
     diagnostics = td.solver_info['derivatives'].copy()
     if diagnostics.pop('directions') != coords.size - 3:
@@ -106,10 +118,10 @@ def center(out, grid, screened, step):
     np.testing.assert_allclose(d.reshape(3, 3, -1, 3).sum(axis=2), 0., atol=1.e-10)
     np.testing.assert_allclose(d + d.swapaxes(0, 1), 0., atol=1.e-12)
     directions = np.kron(helmert(len(coords)), np.eye(3))
-    print('grad/NAC (s)', done-start, end-done, 'norms', np.linalg.norm(d, axis=2))
+    print('grad/NAC (s)', times, 'NAC first', nac_first, 'norms', np.linalg.norm(d, axis=2))
     np.savez(out/'center.npz', **info, **diagnostics, coords=coords, symbols=symbols, grid=grid,
              screened=screened, step=step, directions=directions, grad=g, nac=d,
-             derivative_times=[done-start, end-done], mo_coeff=mf.mo_coeff,
+             derivative_times=times, nac_first=nac_first, mo_coeff=mf.mo_coeff,
              mo_occ=mf.mo_occ, xy=td.xy, dm=mf.dm, mo_energy=mf.mo_energy)
 
 
@@ -269,13 +281,24 @@ def main():
     parser.add_argument('--screened', action='store_true', help='Use default RI and grid basis screening')
     parser.add_argument('--step', type=float, default=4.e-4, help='Larger step in bohr')
     parser.add_argument('--indices', nargs='+', type=int)
+    parser.add_argument('--profile', action='store_true', help='Save center.prof for pstats')
+    parser.add_argument('--nac-first', action='store_true', help='Compute couplings before gradients')
     args = parser.parse_args()
     if args.task == 'center':
         if args.step <= 0 or not np.isfinite(args.step):
             parser.error('--step must be finite and positive')
         args.out.mkdir(parents=True, exist_ok=True)
-        center(args.out, args.grid, args.screened, args.step)
+        params = args.out, args.grid, args.screened, args.step
+        if args.profile:
+            import cProfile
+            profiler = cProfile.Profile()
+            profiler.runcall(center, *params, nac_first=args.nac_first)
+            profiler.dump_stats(str(args.out/'center.prof'))
+        else:
+            center(*params, nac_first=args.nac_first)
     else:
+        if args.profile or args.nac_first:
+            parser.error('--nac-first and --profile apply to the center task')
         with np.load(args.out/'center.npz') as data:
             if args.task == 'spectrum':
                 return spectrum(args.out, data)

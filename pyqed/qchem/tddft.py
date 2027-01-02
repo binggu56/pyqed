@@ -25,7 +25,7 @@ class _Gradients:
     Notes
     -----
     Native pure-LDA TDA/TDDFT uses analytic orbital adjoints. B3LYP,
-    B3LYP5 and CAM-B3LYP use forward orbital response via
+    B3LYP5 and CAM-B3LYP use CPKS response via
     :mod:`pyqed.qchem.dft.hybrid_response`.
     Both include moving-grid and third XC derivatives. See
     ``pyqed.qchem.tddft_grad`` for restrictions and the adaptation of Furche and
@@ -288,7 +288,7 @@ class TDA:
 
     Call :meth:`nac` after :meth:`run` for current-geometry couplings. The
     attached evaluator uses pure-LDA orbital adjoints or B3LYP/B3LYP5/CAM-B3LYP
-    forward CPKS. It adapts the PWA equations of Zhang and Herbert,
+    CPKS response. It adapts the PWA equations of Zhang and Herbert,
     J. Chem. Phys. 142, 064109 (2015), doi:10.1063/1.4907376.  Analytic
     integral, grid, and orbital-response derivatives are obtained internally
     from the same electronic-structure calculation as the forces. Exact and
@@ -384,14 +384,19 @@ class TDA:
 
         For B3LYP, B3LYP5 and CAM-B3LYP, singlet TDA/TDDFT gradients adapt
         Furche and Ahlrichs (JCP 117, 7433, doi:10.1063/1.1508368) using
-        forward CPKS and Libxc third derivatives. Verified Cartesian reflections
+        CPKS and Libxc third derivatives. Verified Cartesian reflections
         reduce the XC matrix on symmetric atom-centered grids. With two
         Cholesky RI fits, the solver can build and factor CPKS in common
         reflection sectors and return the solution in the input MO basis.
-        The dense solve covers broken symmetry and unsafe sector coupling.
-        CAM-B3LYP includes the
-        analytic short-range exchange derivative at fixed omega. With
-        short-range RI, the erfc metric and moving auxiliary basis enter
+        For a few full TDDFT roots without sectors, two cached RI operators
+        can instead serve state-pair adjoints. A block GMRES adaptation
+        (Saad and Schultz, doi:10.1137/0907058) applies XC on the grid
+        and checks the original equations with independent induced fields.
+        A stalled iteration retries with dense LU. Otherwise the driver
+        uses forward CPKS for the requested nuclear directions.
+        CAM-B3LYP includes the analytic short-range exchange derivative
+        at fixed omega. With short-range RI, the erfc metric and moving
+        auxiliary basis enter
         at fixed metric rank and screening mask (Weigend RI-K adaptation,
         doi:10.1039/B204199P).
         With molecular symmetry enabled, the two-fit CAM-B3LYP driver
@@ -403,7 +408,7 @@ class TDA:
         terms of the metric response. Large state-pair adjoints use
         auxiliary panels to bound their packed weights to 768 MiB.
         Requires isolated roots and a real closed-shell, full-rank gas-phase
-        reference. Hybrid response records ``directions``, ``max_cpks_residual``
+        reference. Hybrid response records ``cpks``, ``directions``, ``max_cpks_residual``
         and ``minimum_gap`` (hartree) in ``td.solver_info['derivatives']``.
         The CPKS check scales each residual by max(1, RHS norm) and
         requires at most 1e-9. Root isolation uses a 1e-7 hartree cutoff.
@@ -473,7 +478,7 @@ class TDA:
         It adapts Zhang--Herbert Eq. (33), JCP 142, 064109 (2015),
         doi:10.1063/1.4907376, omitting quadratic transition-density terms
         and projecting out uniform translation, not implementing full ETFs.
-        Hybrids share the gradient's forward CPKS solve and include both
+        Hybrids share the gradient's CPKS response and include both
         X/Y amplitudes and moving-grid derivatives. They use the same grid
         reflection checks as :meth:`grad` for the XC matrix. CAM-B3LYP (Yanai,
         Tew and Handy, doi:10.1016/j.cplett.2004.06.011) uses 19% short-
@@ -647,15 +652,22 @@ class TDA:
         """Solve the upper neighbour with the requested roots, outside the tracked set."""
         if nstates >= self.nocc * self.nvir:
             return self.run(nstates)
-        self.run(nstates + 1, tolerance=1e-10)
+        self._run(nstates + 1, tolerance=1e-10, neighbor=False)
+        self._save_neighbor()
+        return self
+
+    def _save_neighbor(self):
+        """Keep a checked isolation energy out of the public state list."""
+        self.solver_info['neighbor_residual'] = float(self.solver_info['response_residuals'][-1])
         self._next_energy = self.e[-1]
         self.e = self.e[:-1]
         self.xy.pop()
-        self.nstates = nstates + 1
-        for key in ('response_residuals', 'residual_norms', 'projected_residual_norms'):
+        self.nstates = len(self.e) + 1
+        if 'locked_roots' in self.solver_info:
+            self.solver_info['locked_roots'] = min(len(self.e), self.solver_info['locked_roots'])
+        for key in ('response_residuals', 'residual_norms', 'projected_residual_norms', 'energy_change'):
             if key in self.solver_info:
                 self.solver_info[key] = self.solver_info[key][:-1]
-        return self
 
     def run(self, nstates=None, *, solver='davidson', tolerance=1e-9,
             iterations=200, space=None):
@@ -668,24 +680,35 @@ class TDA:
         from the SCF integral representation. Full pure-LDA TDDFT uses the
         Hermitian squared-frequency equation and requires positive gaps and
         selected squared roots. This is not a complete stability analysis.
-        TDHF and full hybrid TDDFT use nonsymmetric Davidson, without an
-        interior-root completeness guarantee. For two CAM-B3LYP RI fits,
+        TDHF and full hybrid TDDFT normally use nonsymmetric Davidson.
+        Neither solver guarantees completeness. For two CAM-B3LYP RI fits,
         reuse bounded A+B and A-B blocks when the discrete grid and both
         fits admit the same reflections. Stable sector Casida solutions seed
         one global Davidson solve. Without sectors, bounded J/K matrices
         can be shared with CPKS while XC stays matrix-free during Davidson.
+        For a few low roots, a positive A-B and positive gap-plus-J/K
+        preconditioner allow a Hermitian solve including the upper neighbor.
         Check roots with the unreduced action and use it
         throughout if the reduction is unavailable or fails this check.
         Solver failures raise without a dense or external-solver fallback.
         ``solver='dense'`` explicitly requests the reference implementation.
         ``get_ab()`` explicitly materializes matrices for diagnostics.
         """
+        return self._run(nstates, solver=solver, tolerance=tolerance,
+                         iterations=iterations, space=space, neighbor=True)
+
+    def _run(self, nstates, *, solver='davidson', tolerance, iterations=200, space=None, neighbor):
         self._clear_solution()
         self._reference_key = self._reference_state()
         if solver == 'dense':
             return self._run_dense(nstates)
         if solver != 'davidson':
             raise ValueError("solver must be 'davidson' or 'dense'")
+        if not np.isfinite(tolerance) or tolerance <= 0:
+            raise ValueError('tolerance must be finite and positive.')
+        if (isinstance(iterations, bool) or not isinstance(iterations, (int, np.integer))
+                or iterations < 1):
+            raise ValueError('iterations must be a positive integer.')
         from .transition_response import TransitionResponse, _orbital_block_action, _orbital_block_guess
         dim = self.nocc*self.nvir
         roots = min(3, dim) if nstates is None else nstates
@@ -708,20 +731,44 @@ class TDA:
             return self._solve_davidson(roots, response.gap, direct, **controls,
                                         casida=None if response.exchange else response.casida)
 
-        from .excited_orbital_response import _response_key
+        from .excited_orbital_response import (
+            _GridResponse, _ITERATIVE_MIN_VO, _ResponseBlocks, _response_key,
+        )
         gap = response.gap.reshape(self.nocc, self.nvir).T
+        key = _response_key(self._scf, response.short_range)
+
+        def check(vectors):
+            return response._check_roots(direct, vectors)
+
+        if (not sectors and not tda and dim >= _ITERATIVE_MIN_VO and np.all(gap > 0)
+                and space is None and roots <= (3 if neighbor else 4)):
+            # Share the preconditioner with CPKS. Check the upper neighbor
+            # in the same global solve as the requested roots.
+            plus = _GridResponse(self._scf, response.co, response.cv,
+                                 response.xc_hessian, gap, blocks[0])
+            target = count if neighbor else roots
+            tol = min(1.e-10, tolerance)
+            solution = plus.casida(blocks[1], target, tol, iterations)
+            plus.projections = None
+            if solution is not None:
+                solved = self._store_solution(*solution, check, direct, tol)
+                if solved is not None:
+                    if target > roots:
+                        self._save_neighbor()
+                    self._response_blocks = _ResponseBlocks(key, plus.jk, factor=plus.factor)
+                    self.solver_info['ri_response_bytes'] = plus.jk.nbytes + plus.factor[0].nbytes
+                    return self
+            del plus, solution
         guess = _orbital_block_guess(gap, *blocks, count, tda=tda) if sectors else None
         action = _orbital_block_action(gap, *blocks, tda=tda,
                                        grid=None if sectors else response._grid_action)
-        solved = self._solve_davidson(roots, response.gap, action, guess=guess,
-                                      check=lambda v: response._check_roots(direct, v), **controls)
+        solved = self._solve_davidson(roots, response.gap, action, guess=guess, check=check, **controls)
         if solved is None:
             del blocks, action, guess
             self._solve_davidson(roots, response.gap, direct, **controls)
             self.solver_info['response_blocks_rejected' if sectors else 'ri_response_rejected'] = True
             return self
-        key = _response_key(self._scf, response.short_range)
-        self._response_blocks = (key, *blocks, guess)
+        self._response_blocks = _ResponseBlocks(key, *blocks, guess)
         if sectors:
             self.solver_info['response_block_sizes'] = tuple(map(len, blocks[0].parts))
         else:
@@ -769,7 +816,12 @@ class TDA:
                 x, y = (plus+minus)/2, (plus-minus)/2
             else:
                 x, y = v, np.zeros_like(v)
-        vectors = np.vstack((x, y)) if full else x
+        return self._store_solution(e, x, y, info, check, action, tolerance)
+
+    def _store_solution(self, e, x, y, info, check, action, tolerance):
+        """Publish only roots verified in the original unsquared equations."""
+        roots = len(e)
+        vectors = np.vstack((x, y)) if self.response_method == 'tddft' else x
         residual = (action if check is None else check)(vectors) - vectors*e
         residuals = np.linalg.norm(residual, axis=0)/np.maximum(1., np.linalg.norm(vectors, axis=0))
         if check is not None and not np.all(residuals <= tolerance):
@@ -812,7 +864,10 @@ class TDDFT(TDA):
     Without those sectors, a pair of projected J/K matrices can be
     shared with the hybrid CPKS and neighboring-root calculations when
     both fit within 384 MiB. Davidson then applies XC on the grid.
-    The final residual uses the full grid and both complete RI fits.
+    With positive A-B and a positive fitted preconditioner, a few low
+    TDDFT roots and their upper neighbor can use a single Hermitian
+    Davidson solve (doi:10.1016/0021-9991(75)90065-0). The final residual
+    uses the original X/Y equations, full grid and both complete RI fits.
     This does not certify stability or the completeness of interior roots.
     These adaptations omit frequency dependence and XC memory.
     """

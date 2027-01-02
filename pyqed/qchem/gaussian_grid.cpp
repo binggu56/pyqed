@@ -380,13 +380,13 @@ PyObject* geometry_density_response(PyObject*, PyObject* args) {
     auto* grad=static_cast<const double*>(PyArray_DATA(ag.p));auto* hess=static_cast<const double*>(PyArray_DATA(ah.p));
     auto* weighted=static_cast<const double*>(PyArray_DATA(d.p));auto* grad_dm=static_cast<const double*>(PyArray_DATA(dg.p));
     Py_BEGIN_ALLOW_THREADS
-    // Reduce contiguous AO runs locally before scattering to the two owners.
-    // Keep the grid index adjacent in the output, including for unsorted AOs.
-    for (npy_intp start=0,stop;start<na;start=stop) {
-        const auto center=atom[start];
-        stop=start+1;
-        while (stop<na && atom[stop]==center) ++stop;
-        for (npy_intp g=0;g<ng;++g) {
+    // Keep all Cartesian Hessian rows for one point hot while reducing
+    // contiguous AO runs. A run can repeat for an unsorted basis.
+    for (npy_intp g=0;g<ng;++g) {
+        for (npy_intp start=0,stop;start<na;start=stop) {
+            const auto center=atom[start];
+            stop=start+1;
+            while (stop<na && atom[stop]==center) ++stop;
             if (owner[g]==center) continue;
             for (int k=0;k<3;++k) {
                 double values[4]={};

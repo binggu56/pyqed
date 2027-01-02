@@ -200,7 +200,7 @@ def _fitted_parity_blocks(factors, short, co, cv, po, pv, sectors, plus, minus,
 
 
 def _fitted_orbital_matrix(factors, co, cv, hybrid, *, mo_factors=None, coulomb=True,
-                           minus=None):
+                           minus=None, workers=1):
     """Build the J/K part of A+B, optionally accumulating exchange into A-B."""
     from ..basis import PackedRIFactors, mo_pair_factors
     from pyqed.linalg import matmul
@@ -212,13 +212,21 @@ def _fitted_orbital_matrix(factors, co, cv, hybrid, *, mo_factors=None, coulomb=
     blocks = matrix.reshape(nv, no, nv, no)
     difference = None if minus is None else minus.reshape(blocks.shape)
 
-    def exchange(term, *, crossed=False, rows=slice(None)):
-        blocks[rows] -= term
+    def accumulate(target, term, start=0, *, subtract=False):
+        # Complete the diagonal tile. Only the rectangular part below it
+        # also contributes to its transpose, with (a,i) and (b,j) exchanged.
+        stop = start + len(term)
+        update = np.subtract if subtract else np.add
+        lower = target[start:stop, :, :stop]
+        update(lower, term, out=lower)
+        if start:
+            upper = target[:start, :, start:stop]
+            update(upper, term[:, :, :start].transpose(2, 3, 0, 1), out=upper)
+
+    def exchange(term, *, crossed=False, start=0):
+        accumulate(blocks, term, start, subtract=True)
         if difference is not None:
-            if crossed:
-                difference[rows] += term
-            else:
-                difference[rows] -= term
+            accumulate(difference, term, start, subtract=not crossed)
 
     # Transform once per fit, then tile virtual rows instead of revisiting
     # the entire response matrix for each small batch of auxiliary functions.
@@ -228,22 +236,35 @@ def _fitted_orbital_matrix(factors, co, cv, hybrid, *, mo_factors=None, coulomb=
         rank = len(mo_factors)
         vo = np.ascontiguousarray(mo_factors[:, no:, :no]).reshape(rank, size)
         oo = np.ascontiguousarray(mo_factors[:, :no, :no]).reshape(rank, no*no)
-        width = max(1, _ORBITAL_TILE_BYTES // max(1, 8 * (no*size + rank*nv)))
-        for start in range(0, nv, width):
-            rows = slice(start, start + width)
-            shape = blocks[rows].shape
-            pairs = matmul(vo[:, start*no:(start+width)*no].T, vo).reshape(shape)
+        capacity = max(1, _ORBITAL_TILE_BYTES // max(1, 8 * (no*size + rank*nv)))
+        workers = min(workers, capacity, max(1, nv//4))
+        width = max(1, capacity // workers)
+
+        def tile(start):
+            stop = min(nv, start + width)
+            pairs = matmul(vo[:, start*no:stop*no].T, vo[:, :stop*no])
+            pairs = pairs.reshape(stop-start, no, stop, no)
             if coulomb:
-                np.multiply(pairs, 4., out=blocks[rows])
+                accumulate(blocks, 4. * pairs, start)
             if hybrid:
                 pairs *= hybrid
-                exchange(pairs.swapaxes(1, 3), crossed=True, rows=rows)
+                exchange(pairs.swapaxes(1, 3), crossed=True, start=start)
                 del pairs
-                vv = np.ascontiguousarray(mo_factors[:, no+start:no+start+width, no:])
+                vv = np.ascontiguousarray(mo_factors[:, no+start:no+stop, no:no+stop])
                 term = matmul(vv.reshape(rank, -1).T, oo)
                 term *= hybrid
-                exchange(term.reshape(-1, nv, no, no).swapaxes(1, 2), rows=rows)
-                del vv, term
+                exchange(term.reshape(-1, stop, no, no).swapaxes(1, 2), start=start)
+
+        # Each worker owns both halves of disjoint tiles. Start with the
+        # largest products and keep the total temporary storage bounded.
+        starts = reversed(range(0, nv, width))
+        if workers > 1 and width < nv:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(tile, starts))
+        else:
+            for start in starts:
+                tile(start)
         return matrix
     rows = factors.pair_factors if isinstance(factors, PackedRIFactors) else factors
     for start in range(0, len(rows), 32):

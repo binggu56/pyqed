@@ -82,18 +82,31 @@ fit in the 384 MiB exchange cache, the final residual check reuses them with
 each root at the requested tolerance. The first derivative call can
 reuse these operators and a candidate for the upper neighbor.
 
-Without usable reflection sectors, the two-fit solver can spend that
+Without usable reflection sectors, the two-fit solver can spend the
 384 MiB on two projected J/K matrices including orbital gaps. Davidson
-applies the GGA kernel to trial vectors. The first derivative call reuses
-the matrices and adds the XC response to a private copy of :math:`A+B`.
-If neither representation fits, the solver streams integral and grid
-actions. A failed full-response residual check also triggers a direct
-retry. If the projected J/K matrices failed this check, derivatives then
-verify CPKS solutions against independently induced fields.
+applies the GGA kernel to trial vectors. For at least 1,200 transitions,
+at most three requested full TDDFT roots and the default subspace size,
+the solver tries the Hermitian Casida reduction above. This requires
+positive orbital gaps and Cholesky factors of :math:`A-B` and of
+:math:`A+B` without the semilocal kernel. The latter factor preconditions
+both Davidson and the subsequent orbital response. Three inverse iterations
+on a deterministic trial block improve the low-frequency starting space
+without evaluating XC. The solve includes one upper neighbor when available.
+The original X/Y equations must pass the stricter of the requested tolerance
+and :math:`10^{-10}` for every root, including that neighbor.
+
+If factorization or iteration fails, or the residual check fails, the
+solver retries with nonsymmetric Davidson. A nonpositive squared frequency
+raises an error. If neither representation fits, the solver streams integral
+and grid actions. A failed projected-response check also triggers a direct
+retry. After rejecting projected J/K matrices, derivatives verify CPKS
+solutions against independently induced fields.
 
 ``td.solver_info`` reports the final ``response_residuals`` and the
 ``response_block_sizes`` for reflection sectors or ``ri_response_bytes``
-for projected J/K matrices. A new solve clears the cache.
+for projected J/K matrices and their retained factors. The Hermitian path
+reports ``casida`` and, for a saved neighbor, ``neighbor_residual``.
+A new solve clears the cache.
 
 Gradients
 ---------
@@ -111,10 +124,10 @@ state or ``td.grad(state=2, atmlst=[0, 2])`` for selected atoms in S2.
 For a root-followed finite-difference check, use
 ``td.grad(state=1, method="finite_difference", step=5e-4)`` with a step in bohr.
 
-The native path uses orbital adjoints for pure LDA and forward CPKS for
-the three hybrids. Both include analytic integral and XC derivatives and moving-grid
-response. For hybrids, the scanner solves for one additional excitation
-when available to check that the highest requested root is isolated.
+Pure LDA uses orbital adjoints. Hybrids use forward CPKS or the state-pair
+adjoints described below. Both include analytic integral and XC derivatives
+and moving-grid response. For hybrids, the scanner checks the upper neighbor
+of the highest requested root when available.
 Only the requested states enter tracking and dynamics. Gradients and
 PWA couplings share the orbital response and projected XC potentials.
 The moving-grid calculation removes uniform translation from the
@@ -219,11 +232,13 @@ For gradients alone, especially with many excited roots, set
 Restore ``td.nac_method = "pwa"`` to request analytic couplings again. A ground-state
 or partial-atom gradient requested first also skips the joint calculation.
 For hybrids, requesting a larger set after a truncated ``td.nac(nstates=...)``
-requires a new response.
+requires a new response. The larger calculation can reuse the same
+fitted LR operators and preconditioner.
 
 For native pure-LDA PWA, forces and couplings share a CPKS adjoint operator.
-For B3LYP, B3LYP5 and CAM-B3LYP, the forward CPKS solution for each coordinate
-is shared by all requested roots and pairs. The same projected derivative
+For B3LYP, B3LYP5 and CAM-B3LYP, the driver either shares each forward
+CPKS solution across roots or contracts state-pair adjoints against
+the nuclear perturbations. The same projected derivative
 gives excitation gradients on its diagonal and excited-pair numerators off
 the diagonal. The latter are divided by the signed energy gap and combined
 with occupied and virtual orbital connections. Ground–excited couplings
@@ -366,8 +381,8 @@ conditioning across sectors. If the coupling is too large or the bound
 fails, the driver uses the dense matrix. The dense path can still reduce
 the XC contribution separately.
 
-When the highest requested singlet needs an upper neighbor to check
-root isolation, the two-fit CAM-B3LYP driver reuses the CPKS matrix
+When the initial LR solve did not retain an upper neighbor to check
+root isolation, the two-fit CAM-B3LYP driver can reuse the CPKS matrix
 :math:`A+B` and accumulates :math:`A-B` from the same exchange blocks.
 Davidson uses these matrices for the extra TDA or TDDFT root and leaves
 the requested states unchanged. Each fit can reuse up to 256 MiB
@@ -377,7 +392,8 @@ If :math:`A-B` would exceed 256 MiB,
 Davidson uses the usual matrix-free response. Both paths require the
 same residual tolerance and energy separation.
 
-For hybrid derivatives, ``td.solver_info["derivatives"]`` reports the number
+For hybrid derivatives, ``td.solver_info["derivatives"]`` reports the CPKS
+method (``forward``, ``adjoint`` or ``adjoint_lu``), the number
 of independent nuclear directions, the largest CPKS residual and the
 smallest adjacent gap of a requested root in hartree. The residual is
 the Euclidean norm in the original virtual–occupied basis divided by
@@ -428,8 +444,28 @@ This path requires at least two directions per pair and a projection
 workspace estimate within 768 MiB. The block solver can also reuse
 occupied–virtual and occupied–occupied pair products for the J/K response
 to occupied overlap motion when the packed map fits within 256 MiB.
-Otherwise it applies the corresponding response directly. These are
-contraction changes to the same forward CPKS equations.
+Otherwise it applies the corresponding response directly.
+
+For full Cartesian TDDFT derivatives with projected J/K matrices, the driver
+can eliminate orbital relaxation using state-pair adjoints. This applies to
+at least 1,200 transitions and at most three excited roots, when the grid and
+pair workspaces fit and there are at least twice as many nuclear directions
+as adjoints. Two excited states require three diagonal or off-diagonal
+excitation derivatives and two ground–excited connections for PWA.
+The latter start from the converged :math:`X+Y` amplitudes. Setting
+``td.nac_method = None`` before a single excited gradient reduces the
+solve to one right-hand side.
+
+The block iteration adapts
+`Saad and Schultz's GMRES <https://doi.org/10.1137/0907058>`_.
+It applies XC to trial vectors and can cache occupied and virtual values
+and first derivatives up to 2,560 MiB. It releases those panels before
+preparing the three-center derivative planes. A stalled iteration retries
+with dense LU. Both adjoint solves check the original equations using
+independently induced fields. These checks certify the requested residuals
+only. They do not establish global nonsingularity. Ineligible calculations
+use forward CPKS. Both forms retain the same moving-grid, auxiliary-basis
+and short-range exchange terms.
 
 With molecular symmetry enabled, full moving-grid CAM-B3LYP derivatives
 can use equivalent atoms for two Cholesky RI fits. Only Cartesian sign
@@ -480,7 +516,11 @@ SCF and LR solves using nonoverlapping subsets of directions with
    python benchmarks/validate_cam_ri.py results check
 
 The center uses ``td.grad(state=1)``, ``td.nac()``, ``mf.grad()`` and
-``td.grad(state=2)`` on one solution. The spectrum check diagonalizes
+``td.grad(state=2)`` on one solution. Add ``--nac-first`` to reverse
+the first two calls. The saved ``derivative_times`` always lists the
+gradient first. Add ``--profile`` to save ``center.prof`` for pstats.
+Use separate fresh runs without profiling for wall times.
+The spectrum check diagonalizes
 the full singlet Casida problem in transition space. Each displaced
 solve targets one extra excited root. Signed overlaps of the transported
 X/Y amplitudes assign the roots and their phases. Differences of total
